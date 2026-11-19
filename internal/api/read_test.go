@@ -292,6 +292,11 @@ func TestListTranscriptsACL(t *testing.T) {
 // ingestBodyWithBlob 构造 multipart ingest 请求体；blobSHA 非空时随传 blob 文件
 // （Content-Type 固定 image/png，供 media_type 断言）。
 func ingestBodyWithBlob(t *testing.T, raw, blobSHA string, content []byte) (*bytes.Buffer, string) {
+	return ingestBodyWithBlobType(t, raw, blobSHA, content, "image/png")
+}
+
+// ingestBodyWithBlobType 同上，但可指定 blob part 的 Content-Type。
+func ingestBodyWithBlobType(t *testing.T, raw, blobSHA string, content []byte, contentType string) (*bytes.Buffer, string) {
 	t.Helper()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
@@ -300,8 +305,8 @@ func ingestBodyWithBlob(t *testing.T, raw, blobSHA string, content []byte) (*byt
 	mw.WriteField("unifiedTranscript", raw)
 	if blobSHA != "" {
 		h := textproto.MIMEHeader{}
-		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="blob:%s"; filename="p.png"`, blobSHA))
-		h.Set("Content-Type", "image/png")
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="blob:%s"; filename="p.bin"`, blobSHA))
+		h.Set("Content-Type", contentType)
 		fw, err := mw.CreatePart(h)
 		if err != nil {
 			t.Fatal(err)
@@ -417,5 +422,167 @@ func TestBlobServingAndRefACL(t *testing.T) {
 	code, _, _ = authedDo(t, ts, http.MethodGet, adminTok, "/api/blobs/not-a-sha")
 	if code != 404 {
 		t.Fatalf("malformed sha want 404, got %d", code)
+	}
+}
+
+// ---- 终审修复回归：unchanged 分支事务提交 + blob content-type 收敛 ----
+
+// TestIngestUnchangedLinksNewBlobs 回归：unchanged 早退分支必须提交事务。
+// 首传无 blob → 二传同 transcript（同 sha256）附 blob → unchanged 响应；
+// 断言 transcript_blobs 有链接、blobs 表有行、文件在盘、本人可拉取。
+// 修复前 linkTranscriptBlobs/blobs 行被 defer Rollback 回滚 → 文件孤儿 + 引用 blob_forbidden。
+func TestIngestUnchangedLinksNewBlobs(t *testing.T) {
+	s, ts := newTestServer(t)
+	createPasswordUser(t, s, "alice", testUserPassword)
+	tok := login(t, ts, "alice", testUserPassword)
+
+	content := []byte("unchanged-branch blob payload")
+	blobSum := sha256.Sum256(content)
+	blobSHA := hex.EncodeToString(blobSum[:])
+	raw := `{"v":1,"id":"sess-unchanged","source":"codex","timestamp":"2026-11-19T10:00:00Z",
+		"model":null,"cwd":null,"git":null,"blendedTokens":0,"costUsd":0,"messageCount":0,"toolCount":0,
+		"userMessageCount":0,"filesChanged":0,"linesAdded":0,"linesRemoved":0,
+		"tokenUsage":{"inputTokens":0,"cachedInputTokens":0,"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":0},
+		"messages":[]}`
+
+	// 首传：不附 blob → created
+	body, ctype := ingestBodyWithBlob(t, raw, "", nil)
+	resp := postIngest(t, ts.URL, tok, body, ctype)
+	var out struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if out.Status != "created" || out.ID == "" {
+		t.Fatalf("first ingest: %+v", out)
+	}
+
+	// 二传：同 transcript 内容（同 sha256）→ unchanged，但附传 blob X
+	body2, ctype2 := ingestBodyWithBlob(t, raw, blobSHA, content)
+	resp2 := postIngest(t, ts.URL, tok, body2, ctype2)
+	var out2 struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	json.NewDecoder(resp2.Body).Decode(&out2)
+	resp2.Body.Close()
+	if out2.Status != "unchanged" || out2.ID != out.ID {
+		t.Fatalf("second ingest: %+v vs first %+v", out2, out)
+	}
+
+	// 补链必须已提交：transcript_blobs 有链接、blobs 表有行、文件在盘
+	var links int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM transcript_blobs WHERE sha256=? AND transcript_id=?`,
+		blobSHA, out.ID).Scan(&links); err != nil || links != 1 {
+		t.Fatalf("transcript_blobs link missing: n=%d err=%v", links, err)
+	}
+	var size int
+	if err := s.DB.QueryRow(`SELECT size FROM blobs WHERE sha256=?`, blobSHA).Scan(&size); err != nil {
+		t.Fatalf("blobs row missing (tx not committed): %v", err)
+	}
+	if size != len(content) {
+		t.Fatalf("blobs size=%d want %d", size, len(content))
+	}
+	if _, err := os.Stat(filepath.Join(s.BlobDir, "blobs", blobSHA)); err != nil {
+		t.Fatalf("blob file missing: %v", err)
+	}
+	// 端到端：补链提交后本人可拉取
+	code, got, _ := authedDo(t, ts, http.MethodGet, tok, "/api/blobs/"+blobSHA)
+	if code != 200 || !bytes.Equal(got, content) {
+		t.Fatalf("GET blob after unchanged: status=%d match=%v", code, bytes.Equal(got, content))
+	}
+}
+
+// TestBlobMediaTypeHardening 回归：media_type 白名单收敛 + 安全响应头。
+// text/html 等客户端可控 Content-Type 必须收敛为 application/octet-stream（下载语义），
+// GET 响应带 nosniff 与 attachment，阻断 API 同源内联执行的存储型 XSS。
+func TestBlobMediaTypeHardening(t *testing.T) {
+	s, ts := newTestServer(t)
+	createPasswordUser(t, s, "admin", testUserPassword) // 第一个用户 = admin
+	adminTok := login(t, ts, "admin", testUserPassword)
+
+	raw := `{"v":1,"id":"sess-ct","source":"codex","timestamp":"2026-11-19T10:00:00Z",
+		"model":null,"cwd":null,"git":null,"blendedTokens":0,"costUsd":0,"messageCount":0,"toolCount":0,
+		"userMessageCount":0,"filesChanged":0,"linesAdded":0,"linesRemoved":0,
+		"tokenUsage":{"inputTokens":0,"cachedInputTokens":0,"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":0},
+		"messages":[]}`
+
+	upload := func(contentType string, content []byte) string {
+		t.Helper()
+		sum := sha256.Sum256(content)
+		sha := hex.EncodeToString(sum[:])
+		body, ctype := ingestBodyWithBlobType(t, raw, sha, content, contentType)
+		resp := postIngest(t, ts.URL, adminTok, body, ctype)
+		var out struct {
+			Status string `json:"status"`
+		}
+		json.NewDecoder(resp.Body).Decode(&out)
+		resp.Body.Close()
+		// 同一 raw 的后续上传走 unchanged 分支（修复后补链同样持久化）
+		if out.Status != "created" && out.Status != "unchanged" {
+			t.Fatalf("upload %q: %q", contentType, out.Status)
+		}
+		return sha
+	}
+	storedType := func(sha string) string {
+		t.Helper()
+		var mt string
+		if err := s.DB.QueryRow(`SELECT media_type FROM blobs WHERE sha256=?`, sha).Scan(&mt); err != nil {
+			t.Fatal(err)
+		}
+		return mt
+	}
+
+	// ① 白名单收敛：text/html、application/pdf → application/octet-stream
+	shaHTML := upload("text/html", []byte("<script>alert(1)</script>"))
+	if got := storedType(shaHTML); got != "application/octet-stream" {
+		t.Fatalf("text/html should converge to octet-stream, got %q", got)
+	}
+	shaPDF := upload("application/pdf", []byte("%PDF-1.4 fake"))
+	if got := storedType(shaPDF); got != "application/octet-stream" {
+		t.Fatalf("application/pdf should converge to octet-stream, got %q", got)
+	}
+	// 白名单内保留：image/png、text/plain（含参数形式剥参数后命中）
+	shaPNG := upload("image/png", []byte("PNGDATA"))
+	if got := storedType(shaPNG); got != "image/png" {
+		t.Fatalf("image/png should be kept, got %q", got)
+	}
+	shaText := upload("text/plain", []byte("hello plain"))
+	if got := storedType(shaText); got != "text/plain" {
+		t.Fatalf("text/plain should be kept, got %q", got)
+	}
+	shaParam := upload("text/plain; charset=utf-8", []byte("hello param"))
+	if got := storedType(shaParam); got != "text/plain" {
+		t.Fatalf("text/plain with params should be kept, got %q", got)
+	}
+
+	// ②③ GET 响应头：全局 nosniff；text/html blob → octet-stream + attachment
+	code, _, hdr := authedDo(t, ts, http.MethodGet, adminTok, "/api/blobs/"+shaHTML)
+	if code != 200 {
+		t.Fatalf("GET html-blob: status=%d", code)
+	}
+	if hdr.Get("X-Content-Type-Options") != "nosniff" {
+		t.Fatalf("missing X-Content-Type-Options nosniff: %v", hdr)
+	}
+	if ct := hdr.Get("Content-Type"); ct != "application/octet-stream" {
+		t.Fatalf("GET html-blob Content-Type = %q, want application/octet-stream", ct)
+	}
+	if cd := hdr.Get("Content-Disposition"); cd != "attachment" {
+		t.Fatalf("GET html-blob Content-Disposition = %q, want attachment", cd)
+	}
+	code, _, hdr = authedDo(t, ts, http.MethodGet, adminTok, "/api/blobs/"+shaPDF)
+	if code != 200 || hdr.Get("Content-Disposition") != "attachment" {
+		t.Fatalf("GET pdf-blob: status=%d disposition=%q", code, hdr.Get("Content-Disposition"))
+	}
+
+	// 白名单内联类型不加 attachment
+	code, _, hdr = authedDo(t, ts, http.MethodGet, adminTok, "/api/blobs/"+shaPNG)
+	if code != 200 || hdr.Get("Content-Type") != "image/png" || hdr.Get("Content-Disposition") != "" {
+		t.Fatalf("GET png-blob: status=%d ct=%q cd=%q", code, hdr.Get("Content-Type"), hdr.Get("Content-Disposition"))
+	}
+	code, _, hdr = authedDo(t, ts, http.MethodGet, adminTok, "/api/blobs/"+shaText)
+	if code != 200 || hdr.Get("Content-Type") != "text/plain" || hdr.Get("Content-Disposition") != "" {
+		t.Fatalf("GET text-blob: status=%d ct=%q cd=%q", code, hdr.Get("Content-Type"), hdr.Get("Content-Disposition"))
 	}
 }

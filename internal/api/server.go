@@ -2,6 +2,8 @@
 package api
 
 import (
+	"net/http"
+
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
@@ -20,6 +22,7 @@ func New(d *db.DB, secret string) *Server {
 	s := &Server{DB: d, Secret: secret}
 	s.router = chi.NewRouter()
 	s.router.Use(middleware.RequestID, middleware.Recoverer, middleware.Logger)
+	s.router.Use(securityHeaders)
 	s.router.Route("/api", func(r chi.Router) {
 		r.Post("/auth/password/login", s.handlePasswordLogin)
 		r.Post("/auth/logout", s.handleLogout)
@@ -52,3 +55,12 @@ func New(d *db.DB, secret string) *Server {
 // Router 返回组装好的根路由（chi.Router 实现 http.Handler）。
 // 返回具体类型以便 main 调 RegisterStatic 挂载静态资源。
 func (s *Server) Router() chi.Router { return s.router }
+
+// securityHeaders 全局安全响应头：X-Content-Type-Options: nosniff 阻断 MIME 嗅探
+// （blob 内容按存储的 media_type 回源，nosniff 是其内联渲染防线的一环）。
+func securityHeaders(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		next.ServeHTTP(w, r)
+	})
+}

@@ -17,6 +17,30 @@ import (
 
 var blobSHARe = regexp.MustCompile(`^[0-9a-f]{64}$`)
 
+// blobInlineMediaTypes 是允许原样存储并内联回放的 media_type 白名单。
+// 其余一律收敛为 application/octet-stream（下载语义）：text/html 等可执行类型
+// 在 API 同源下内联渲染会构成存储型 XSS（media_type 由客户端 Content-Type 可控）。
+var blobInlineMediaTypes = map[string]bool{
+	"image/png":  true,
+	"image/jpeg": true,
+	"image/gif":  true,
+	"image/webp": true,
+	"text/plain": true,
+}
+
+// normalizeBlobMediaType 收敛客户端声明的 Content-Type：小写化、剥参数、白名单外
+// 强制 application/octet-stream。存储与服务回放共用同一策略。
+func normalizeBlobMediaType(ct string) string {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	if blobInlineMediaTypes[ct] {
+		return ct
+	}
+	return "application/octet-stream"
+}
+
 // rowQuerier 同时被 *db.DB 与 *sql.Tx 满足，让同一可见性查询可用于事务内外。
 type rowQuerier interface {
 	QueryRow(query string, args ...any) *sql.Row
@@ -64,6 +88,11 @@ func (s *Server) handleBlobServe(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	if mediaType != "" {
 		w.Header().Set("Content-Type", mediaType)
+	}
+	// 白名单外交付下载语义。不按 image/* 前缀放行，避免 image/svg+xml 之类可执行
+	// XML 绕过（白名单外的 image 类型同样强制下载）；旧存储行可能是白名单收紧前的值。
+	if !blobInlineMediaTypes[mediaType] {
+		w.Header().Set("Content-Disposition", "attachment")
 	}
 	// ServeContent 自动处理 HEAD（只写头不写 body）与 Range/If-* 条件请求。
 	http.ServeContent(w, r, sha, time.Time{}, f)

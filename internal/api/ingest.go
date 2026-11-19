@@ -86,8 +86,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil && existingSHA == declared {
-		// unchanged 也补记 blob 关联（幂等）：M1 时代行 / 首传未附 blob 的补链
+		// unchanged 也补记 blob 关联（幂等）：M1 时代行 / 首传未附 blob 的补链。
+		// 此前该分支早退未提交事务，补链与 blobs 行被 defer Rollback 回滚（文件已落盘成孤儿）。
 		if err := linkTranscriptBlobs(tx, existingID, r); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		if err := tx.Commit(); err != nil {
 			writeErr(w, 500, "internal")
 			return
 		}
@@ -223,7 +228,8 @@ func (s *Server) storeBlobFromFile(r *http.Request, key string, tx *sql.Tx) erro
 		return err
 	}
 	_, err = tx.Exec(`INSERT INTO blobs (sha256, media_type, size, created_at) VALUES (?,?,?,?)
-		ON CONFLICT(sha256) DO NOTHING`, sha, fh.Header.Get("Content-Type"), len(data), time.Now().UnixMilli())
+		ON CONFLICT(sha256) DO NOTHING`, sha, normalizeBlobMediaType(fh.Header.Get("Content-Type")),
+		len(data), time.Now().UnixMilli())
 	return err
 }
 
