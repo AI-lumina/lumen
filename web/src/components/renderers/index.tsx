@@ -73,7 +73,9 @@ const renderers: Record<string, ToolRenderer> = {
 };
 
 // RenderTool 按 toolName 查注册表；未命中（或无名）退回 JSON 兜底。
+// hasOwn 守卫：toolName 来自上传数据（不受约束），裸索引会命中 Object.prototype
+// 上的 "constructor"/"valueOf" 等键导致详情页崩溃。
 export function RenderTool(m: Message): ReactElement {
-  const r = m.toolName ? renderers[m.toolName] : undefined;
+  const r = m.toolName && Object.hasOwn(renderers, m.toolName) ? renderers[m.toolName] : undefined;
   return r ? r(m) : <JsonView m={m} />;
 }
