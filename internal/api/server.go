@@ -31,6 +31,7 @@ func New(d *db.DB, secret string) *Server {
 			prot.Use(s.requireAuth)
 			prot.Get("/me", s.handleMe)
 			prot.Post("/ingest", s.handleIngest)
+			prot.Post("/commit-track", s.handleCommitTrack)
 		})
 	})
 	return s
