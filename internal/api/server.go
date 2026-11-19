@@ -1,0 +1,47 @@
+// Package api 组装 chi 路由、认证中间件与业务 handlers。
+package api
+
+import (
+	"net/http"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/go-chi/chi/v5/middleware"
+
+	"lumen/internal/db"
+)
+
+// Server 是 API 层的唯一组装点。Rust…不，Go 版铁律：DB 是权威状态，handler 无本地缓存。
+type Server struct {
+	DB      *db.DB
+	Secret  string
+	BlobDir string
+	router  chi.Router
+}
+
+func New(d *db.DB, secret string) *Server {
+	s := &Server{DB: d, Secret: secret}
+	s.router = chi.NewRouter()
+	s.router.Use(middleware.RequestID, middleware.Recoverer, middleware.Logger)
+	s.router.Route("/api", func(r chi.Router) {
+		r.Post("/auth/password/login", s.handlePasswordLogin)
+		r.Post("/auth/logout", s.handleLogout)
+		r.Post("/device/code", s.handleDeviceCode)
+		r.Post("/device/token", s.handleDeviceToken)
+		r.Group(func(prot chi.Router) {
+			prot.Use(s.requireAuth)
+			prot.Get("/me", s.handleMe)
+			prot.Post("/ingest", s.handleIngest)
+			prot.Post("/commit-track", s.handleCommitTrack)
+			prot.Group(func(admin chi.Router) {
+				admin.Use(s.requireAdmin)
+				admin.Get("/admin/users", s.handleAdminListUsers)
+				admin.Post("/admin/users", s.handleAdminCreateUser)
+				admin.Put("/admin/users/{id}/role", s.handleAdminSetRole)
+				admin.Delete("/admin/transcripts/{id}", s.handleAdminDeleteTranscript)
+			})
+		})
+	})
+	return s
+}
+
+func (s *Server) Router() http.Handler { return s.router }
