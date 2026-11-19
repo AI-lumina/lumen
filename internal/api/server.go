@@ -32,6 +32,13 @@ func New(d *db.DB, secret string) *Server {
 			prot.Get("/me", s.handleMe)
 			prot.Post("/ingest", s.handleIngest)
 			prot.Post("/commit-track", s.handleCommitTrack)
+			prot.Group(func(admin chi.Router) {
+				admin.Use(s.requireAdmin)
+				admin.Get("/admin/users", s.handleAdminListUsers)
+				admin.Post("/admin/users", s.handleAdminCreateUser)
+				admin.Put("/admin/users/{id}/role", s.handleAdminSetRole)
+				admin.Delete("/admin/transcripts/{id}", s.handleAdminDeleteTranscript)
+			})
 		})
 	})
 	return s
