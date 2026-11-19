@@ -14,19 +14,19 @@ import (
 // Options 预留给调用方覆盖（M2 为空：git repo 由客户端上传前解析填充）。
 type Options struct{}
 
-var errNoRecords = errors.New("claudecode: no convertible records")
+var ErrNoRecords = errors.New("claudecode: no convertible records")
 
 // Convert 把 Claude Code JSONL 会话转换为 UnifiedTranscript。
 // 记录为空或转换不出任何消息时返回错误。
 func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 	flat := parseJSONL(data)
 	if len(flat) == 0 {
-		return nil, errNoRecords
+		return nil, ErrNoRecords
 	}
 
 	messages := buildMessages(flat)
 	if len(messages) == 0 {
-		return nil, errNoRecords
+		return nil, ErrNoRecords
 	}
 
 	modelUsages := aggregateUsage(flat)

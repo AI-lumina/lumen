@@ -15,7 +15,7 @@ import (
 // Options 预留给调用方覆盖（M2 为空）。
 type Options struct{}
 
-var errNoRecords = errors.New("codex: no convertible events")
+var ErrNoRecords = errors.New("codex: no convertible events")
 
 // TOOL_NAMES 把 Codex 原生工具名映射到统一工具名（fork TOOL_NAMES）。
 var toolNames = map[string]string{
@@ -49,7 +49,7 @@ func (a *rawAccum) add(b rawAccum) {
 func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 	events := parseJSONL(data)
 	if len(events) == 0 {
-		return nil, errNoRecords
+		return nil, ErrNoRecords
 	}
 
 	var (
@@ -311,7 +311,7 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 	}
 
 	if len(messages) == 0 {
-		return nil, errNoRecords
+		return nil, ErrNoRecords
 	}
 
 	usage := transcript.TokenUsage{
