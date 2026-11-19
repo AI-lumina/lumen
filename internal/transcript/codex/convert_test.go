@@ -141,8 +141,9 @@ func TestCodexCrud(t *testing.T) {
 	if tr.BlendedTokens != 6691 {
 		t.Fatalf("blended=%d, want 6691", tr.BlendedTokens)
 	}
-	if tr.CostUSD <= 0 {
-		t.Fatal("cost not computed")
+	// reasoning 与 output 同价计费后与 fork 快照逐位一致（codex.test.ts crud.jsonl）
+	if tr.CostUSD != 0.0243885 {
+		t.Fatalf("cost=%v, want 0.0243885", tr.CostUSD)
 	}
 
 	// 元信息
@@ -197,5 +198,58 @@ func TestRgRebuildOutput(t *testing.T) {
 	}
 	if !strings.Contains(string(output), `"numMatches":2`) || !strings.Contains(string(output), `"mode":"content"`) {
 		t.Fatalf("grep output %s", output)
+	}
+}
+
+// 非 apply_patch 的 custom_tool_call 保留原工具名与原文（fork 仅对 apply_patch 强制 Edit）。
+func TestCodexCustomToolKeepsRawName(t *testing.T) {
+	lines := []string{
+		`{"timestamp":"2026-01-25T10:32:08.476Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"mcp_tool","input":"do something"}}`,
+		`{"timestamp":"2026-01-25T10:32:08.509Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"{\"result\":\"ok\"}"}}`,
+	}
+	tr, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	m := findTool(tr.Messages, "mcp_tool")
+	if m == nil {
+		t.Fatal("no mcp_tool tool-call (raw name must be kept)")
+	}
+	if !strings.Contains(string(m.Input), "do something") {
+		t.Fatalf("input %s", m.Input)
+	}
+	if m.Output == nil || !strings.Contains(string(m.Output), `"result"`) {
+		t.Fatalf("output %s", m.Output)
+	}
+}
+
+// function_call 按 type|timestamp|id|toolName 签名去重（rollout 重复项防双渲染）。
+func TestCodexFunctionCallDedup(t *testing.T) {
+	lines := []string{
+		`{"timestamp":"2026-01-25T10:32:10.281Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"ls\"}","call_id":"dup1"}}`,
+		`{"timestamp":"2026-01-25T10:32:10.281Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"ls\"}","call_id":"dup1"}}`,
+		`{"timestamp":"2026-01-25T10:32:10.376Z","type":"response_item","payload":{"type":"function_call_output","call_id":"dup1","output":"\"Output:\\nfile\\n\""}}`,
+	}
+	tr, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.ToolCount != 1 {
+		t.Fatalf("toolCount=%d, want 1 (duplicate function_call dropped)", tr.ToolCount)
+	}
+}
+
+// 无 session_meta 时 ID 兜底 codex-<最后记录时间戳毫秒>（fork createFallbackId）。
+func TestCodexIDFallback(t *testing.T) {
+	lines := []string{
+		`{"timestamp":"2026-01-25T10:32:00.708Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`,
+		`{"timestamp":"2026-01-25T10:32:11.490Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}`,
+	}
+	tr, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.ID != "codex-1769337131490" {
+		t.Fatalf("id %q, want codex-1769337131490", tr.ID)
 	}
 }

@@ -3,6 +3,7 @@ package codex
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
 	"regexp"
 	"strings"
@@ -223,6 +224,11 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 					name = p.Name
 					input = json.RawMessage(p.Arguments)
 				}
+				// 按 type|timestamp|id|toolName 签名去重（fork buildMessageSignature；
+				// rollout 偶发的重复 function_call 防双渲染）
+				if sig := "tool-call|" + ev.Timestamp + "|" + p.CallID + "|" + name; seen[sig] {
+					continue
+				}
 				messages = append(messages, transcript.Message{
 					Type:      transcript.MsgToolCall,
 					ToolName:  &name,
@@ -230,6 +236,7 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 					Model:     modelPtr(primaryModel),
 					Timestamp: ts,
 				})
+				seen["tool-call|"+ev.Timestamp+"|"+p.CallID+"|"+name] = true
 				if p.CallID != "" {
 					toolCalls[p.CallID] = toolCallRef{index: len(messages) - 1, cmd: cmd, rawName: p.Name}
 				}
@@ -255,15 +262,21 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 				if len(p.Input) > 0 {
 					_ = json.Unmarshal(p.Input, &patch)
 				}
-				// apply_patch → Edit；patch 解析失败时保留原文本（fork 语义：强制 Edit 不丢调用）
-				name := "Edit"
+				// 仅 apply_patch 强制改写为 Edit（fork sanitizeToolCall）；其余 custom 工具
+				// 保留原名与原文。patch 解析失败时保留原文本（fork 语义：不丢调用）
+				name := p.Name
 				var input json.RawMessage
-				if filePath, diff, ok := parseApplyPatch(patch, cwd); ok {
-					structured := map[string]interface{}{"diff": diff}
-					if filePath != "" {
-						structured["file_path"] = relPath(filePath, cwd)
+				if p.Name == "apply_patch" {
+					name = "Edit"
+					if filePath, diff, ok := parseApplyPatch(patch, cwd); ok {
+						structured := map[string]interface{}{"diff": diff}
+						if filePath != "" {
+							structured["file_path"] = relPath(filePath, cwd)
+						}
+						input = marshalRelativized(structured, cwd)
+					} else {
+						input = mustJSON(patch)
 					}
-					input = marshalRelativized(structured, cwd)
 				} else {
 					input = mustJSON(patch)
 				}
@@ -283,8 +296,15 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 				if !ok {
 					continue
 				}
-				if out := sanitizeApplyPatchOutput(p.Output); out != nil {
-					messages[ref.index].Output = marshalRelativized(out, cwd)
+				if ref.rawName == "apply_patch" {
+					if out := sanitizeApplyPatchOutput(p.Output); out != nil {
+						messages[ref.index].Output = marshalRelativized(out, cwd)
+					}
+					continue
+				}
+				// 其他 custom 工具：output 原样回填
+				if out := parsedJSONString(p.Output); out != nil {
+					messages[ref.index].Output = out
 				}
 			}
 		}
@@ -310,9 +330,15 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 	}
 	modelUsages := []transcript.ModelUsage{{Model: model, Usage: usage}}
 
+	// 无 session_meta 时 ID 兜底 codex-<最后记录时间戳毫秒>（fork createFallbackId）
+	id := sessionID
+	if id == "" && !latestTS.IsZero() {
+		id = fmt.Sprintf("codex-%d", latestTS.UnixMilli())
+	}
+
 	tr := &transcript.UnifiedTranscript{
 		V:             1,
-		ID:            sessionID,
+		ID:            id,
 		Source:        transcript.SourceCodex,
 		Timestamp:     latestTS,
 		Model:         &model,

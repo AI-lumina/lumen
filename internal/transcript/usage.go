@@ -114,7 +114,9 @@ func priceFor(model string) (modelPrice, bool) {
 }
 
 // CostUSD 按静态价表估算美元成本；未知模型的条目跳过（计 0）。
-// 缓存输入单独计价；reasoning 输出已含在 output 计费内，不另计。
+// 缓存输入单独计价；reasoning 输出与 output 同价（fork codex 计价语义，
+// codex.ts calculateCostFromUsage 把 output_tokens+reasoning_output_tokens
+// 一起按 output 价计；Anthropic 的 reasoning 字段实际不出现，恒为 0）。
 func CostUSD(usages []ModelUsage) float64 {
 	var total float64
 	for _, u := range usages {
@@ -124,7 +126,8 @@ func CostUSD(usages []ModelUsage) float64 {
 		}
 		total += (float64(u.Usage.InputTokens)*p.Input +
 			float64(u.Usage.CachedInputTokens)*p.CachedInput +
-			float64(u.Usage.OutputTokens)*p.Output) / 1_000_000
+			float64(u.Usage.OutputTokens)*p.Output +
+			float64(u.Usage.ReasoningOutputTokens)*p.Output) / 1_000_000
 	}
 	return total
 }

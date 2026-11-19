@@ -27,6 +27,15 @@ func TestCostUnknownModelIsZero(t *testing.T) {
 	}
 }
 
+// fork codex 计价把 reasoning 与 output 同价（codex.ts calculateCostFromUsage）。
+func TestCostIncludesReasoningTokens(t *testing.T) {
+	usd := CostUSD([]ModelUsage{{Model: "openai/gpt-5-codex",
+		Usage: TokenUsage{ReasoningOutputTokens: 1_000_000, TotalTokens: 1_000_000}}})
+	if usd != 10.0 {
+		t.Fatalf("cost %v, want 10 (reasoning at output rate)", usd)
+	}
+}
+
 // Claude Code 记录的原始 model 无 vendor 前缀且常带 8 位日期后缀
 // （claude-sonnet-4-5-20250929）；查价前必须归一，否则计价恒为 0。
 func TestCostNormalizesModelNames(t *testing.T) {

@@ -71,7 +71,8 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 // ---------------------------------------------------------------------------
 // usage
 
-// usageKey 是 usage 去重键：(messageId, requestId) 组合，退化为 messageId 或记录 uuid。
+// usageKey 是 usage 去重键：(messageId, requestId) 组合，依次退化为 messageId、
+// requestId 或记录 uuid（fork getAssistantUsageKey 语义）。
 // Claude Code 会把同一次 API 响应按 content 块拆成多条记录，usage 相同或递增。
 func usageKey(rec *record) string {
 	switch {
@@ -79,6 +80,8 @@ func usageKey(rec *record) string {
 		return rec.msgID + ":" + rec.requestID
 	case rec.msgID != "":
 		return rec.msgID
+	case rec.requestID != "":
+		return rec.requestID
 	default:
 		return rec.uuid
 	}

@@ -1,6 +1,7 @@
 package claudecode
 
 import (
+	"math"
 	"os"
 	"path/filepath"
 	"strings"
@@ -106,8 +107,10 @@ func TestClaudeCodeCrud(t *testing.T) {
 	if tr.BlendedTokens != 14126 {
 		t.Fatalf("blended=%d, want 14126", tr.BlendedTokens)
 	}
-	if tr.CostUSD <= 0 {
-		t.Fatal("cost not computed")
+	// sonnet-4-5 价表：12618×3 + 148958×0.3 + 1508×15 = 0.1051614/Mtok 折算。
+	// 148958×0.3 的浮点中间舍入可差 1 ulp，故用 1e-12 容差（即 12 位小数一致）。
+	if math.Abs(tr.CostUSD-0.1051614) > 1e-12 {
+		t.Fatalf("cost=%v, want 0.1051614 (±1e-12)", tr.CostUSD)
 	}
 
 	// 元信息
@@ -213,5 +216,39 @@ func TestClaudeCodeTodos(t *testing.T) {
 	}
 	if tr.TokenUsage.TotalTokens == 0 {
 		t.Fatal("usage not aggregated")
+	}
+}
+
+// fork claudecode.test.ts "prefers native costUSD"：记录自带 costUSD 时直接求和，
+// 无 costUSD 的记录不影响总额（价表估算仅在无原生值时兜底）。
+func TestClaudeCodeNativeCostUSDPriority(t *testing.T) {
+	lines := []string{
+		`{"uuid":"u1","type":"user","sessionId":"cost-native","cwd":"/tmp/p","gitBranch":"main","timestamp":"2026-02-05T13:00:00.000Z","message":{"role":"user","content":"hello"}}`,
+		`{"uuid":"a1","parentUuid":"u1","type":"assistant","sessionId":"cost-native","requestId":"r1","costUSD":0.123,"timestamp":"2026-02-05T13:00:01.000Z","message":{"id":"msg_1","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"hi there"}],"usage":{"input_tokens":100,"output_tokens":50}}}`,
+		`{"uuid":"a2","parentUuid":"a1","type":"assistant","sessionId":"cost-native","requestId":"r2","timestamp":"2026-02-05T13:00:02.000Z","message":{"id":"msg_2","role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"second reply"}],"usage":{"input_tokens":10,"output_tokens":5}}}`,
+	}
+	tr, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.CostUSD != 0.123 {
+		t.Fatalf("cost %v, want native 0.123 (pricing-table math would give %v)", tr.CostUSD, 150*15.0/1e6)
+	}
+}
+
+// 无 message.id 时 usage 去重键退化为 requestId（fork getAssistantUsageKey 分支）。
+func TestClaudeCodeUsageDedupByRequestIdOnly(t *testing.T) {
+	lines := []string{
+		`{"uuid":"u1","type":"user","sessionId":"s","timestamp":"2026-01-01T00:00:00.000Z","message":{"role":"user","content":"hi"}}`,
+		`{"uuid":"a1","type":"assistant","sessionId":"s","requestId":"r1","timestamp":"2026-01-01T00:00:01.000Z","message":{"role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"one"}],"usage":{"input_tokens":1,"output_tokens":1}}}`,
+		`{"uuid":"a2","type":"assistant","sessionId":"s","requestId":"r1","timestamp":"2026-01-01T00:00:02.000Z","message":{"role":"assistant","model":"claude-sonnet-4-5-20250929","content":[{"type":"text","text":"two"}],"usage":{"input_tokens":1,"output_tokens":5}}}`,
+	}
+	tr, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 同 requestId 保留块序最后一条 → output 5 而非 1+5=6
+	if tr.TokenUsage.OutputTokens != 5 {
+		t.Fatalf("outputTokens=%d, want 5 (dedup by requestId)", tr.TokenUsage.OutputTokens)
 	}
 }
