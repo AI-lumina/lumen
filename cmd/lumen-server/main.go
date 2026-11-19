@@ -51,8 +51,10 @@ func main() {
 
 	s := api.New(d, secret)
 	s.BlobDir = *dataDir
+	router := s.Router()
+	api.RegisterStatic(router) // 嵌入的前端（/ 非 /api 路径；webdist 未构建时为占位页）
 	log.Printf("lumen-server listening on %s (data: %s)", *addr, *dataDir)
-	log.Fatal(http.ListenAndServe(*addr, s.Router()))
+	log.Fatal(http.ListenAndServe(*addr, router))
 }
 
 // seedAdminUser 是 M1 bootstrap 路径：hash 密码后建用户并退出，不启动服务。

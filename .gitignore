@@ -2,3 +2,8 @@
 /dist/
 *.exe
 /lumen-server
+
+# web frontend
+/web/node_modules/
+/internal/api/webdist/*
+!/internal/api/webdist/index.html

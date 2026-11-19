@@ -2,8 +2,6 @@
 package api
 
 import (
-	"net/http"
-
 	"github.com/go-chi/chi/v5"
 	"github.com/go-chi/chi/v5/middleware"
 
@@ -51,4 +49,6 @@ func New(d *db.DB, secret string) *Server {
 	return s
 }
 
-func (s *Server) Router() http.Handler { return s.router }
+// Router 返回组装好的根路由（chi.Router 实现 http.Handler）。
+// 返回具体类型以便 main 调 RegisterStatic 挂载静态资源。
+func (s *Server) Router() chi.Router { return s.router }
