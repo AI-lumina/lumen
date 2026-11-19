@@ -1,0 +1,132 @@
+// 会话详情：头部元信息 + MessageFlow 消息流 + 右侧 commits 侧栏。
+// 响应形态（read_handlers.go handleGetTranscript）：
+//   { ...TranscriptRow 平铺字段, transcript: UnifiedTranscript, commits: [...] }
+
+import { useQuery } from "@tanstack/react-query";
+import type { ReactNode } from "react";
+import { Link, useParams } from "react-router-dom";
+import { api, ApiError } from "../api";
+import type { TranscriptDetail } from "../types";
+import MessageFlow from "../components/MessageFlow";
+import { formatCost, formatDateTime, formatTokens } from "../lib/format";
+
+function HeaderMeta({ label, children }: { label: string; children: ReactNode }) {
+  return (
+    <div>
+      <p className="text-[10px] uppercase tracking-wider text-zinc-600">{label}</p>
+      <div className="mt-0.5 text-xs text-zinc-300">{children}</div>
+    </div>
+  );
+}
+
+export default function Detail() {
+  const { id } = useParams<{ id: string }>();
+  const q = useQuery({
+    queryKey: ["transcript", id],
+    queryFn: () => api<TranscriptDetail>(`/api/transcripts/${id}`),
+    enabled: !!id,
+  });
+
+  if (!id) return <p className="py-16 text-center text-sm text-zinc-500">缺少会话 id</p>;
+  if (q.isLoading) return <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>;
+  if (q.error) {
+    const notFound = q.error instanceof ApiError && q.error.status === 404;
+    return (
+      <div className="py-16 text-center">
+        <p className="text-sm text-red-400">
+          {notFound ? "会话不存在或无权查看" : `加载失败：${q.error.message}`}
+        </p>
+        <Link to="/" className="mt-3 inline-block text-xs text-sky-400 hover:underline">
+          ← 返回列表
+        </Link>
+      </div>
+    );
+  }
+  const d = q.data;
+  if (!d) return null;
+  const git = d.transcript.git;
+
+  return (
+    <div className="mx-auto max-w-6xl px-4 py-6">
+      <div className="mb-3">
+        <Link to="/" className="text-xs text-zinc-500 hover:text-zinc-300">
+          ← 返回列表
+        </Link>
+      </div>
+
+      {/* 头部元信息 */}
+      <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 px-4 py-3">
+        <div className="flex flex-wrap items-center gap-2">
+          <span
+            className={`rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+              d.source === "claude-code"
+                ? "border-sky-800 bg-sky-950/60 text-sky-300"
+                : d.source === "codex"
+                  ? "border-emerald-800 bg-emerald-950/60 text-emerald-300"
+                  : "border-zinc-700 bg-zinc-800 text-zinc-400"
+            }`}
+          >
+            {d.source}
+          </span>
+          <h1 className="text-base font-semibold text-zinc-100">
+            {d.model ?? "未知模型"}
+          </h1>
+          <span className="text-xs text-zinc-600">by</span>
+          <span className="text-xs text-zinc-400">@{d.username}</span>
+        </div>
+        <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
+          <HeaderMeta label="仓库">
+            {git?.repo ? (
+              <span className="truncate font-mono">
+                {git.repo}
+                {git.branch ? <span className="text-zinc-500">:{git.branch}</span> : null}
+              </span>
+            ) : (
+              "—"
+            )}
+          </HeaderMeta>
+          <HeaderMeta label="Tokens">
+            {formatTokens(d.totalTokens)}{" "}
+            <span className="text-zinc-600">({formatTokens(d.blendedTokens)} 混合)</span>
+          </HeaderMeta>
+          <HeaderMeta label="费用">{formatCost(d.costUsd)}</HeaderMeta>
+          <HeaderMeta label="消息">
+            {d.messageCount} 条 / 工具 {d.toolCount} 次
+          </HeaderMeta>
+          <HeaderMeta label="开始">{formatDateTime(d.createdAt)}</HeaderMeta>
+          <HeaderMeta label="最后活动">{formatDateTime(d.updatedAt)}</HeaderMeta>
+        </div>
+      </div>
+
+      {/* 消息流 + commits 侧栏 */}
+      <div className="mt-4 flex gap-6">
+        <main className="min-w-0 flex-1">
+          <MessageFlow messages={d.transcript.messages} />
+        </main>
+        <aside className="hidden w-64 shrink-0 lg:block">
+          <div className="sticky top-6 rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-3">
+            <p className="mb-2 text-[10px] uppercase tracking-wider text-zinc-600">
+              Commits ({d.commits.length})
+            </p>
+            {d.commits.length === 0 && (
+              <p className="text-xs text-zinc-600">无关联 commit</p>
+            )}
+            <ul className="space-y-2">
+              {d.commits.map((c) => (
+                <li key={c.id} className="text-xs leading-5">
+                  <p className="truncate text-zinc-300" title={c.title ?? ""}>
+                    {c.title ?? "(无标题)"}
+                  </p>
+                  <p className="font-mono text-[10px] text-zinc-500">
+                    {c.branch && <span className="text-sky-400">[{c.branch}] </span>}
+                    {c.sha ? c.sha.slice(0, 7) : "—"}
+                  </p>
+                </li>
+              ))}
+            </ul>
+          </div>
+        </aside>
+      </div>
+    </div>
+  );
+}
