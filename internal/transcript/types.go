@@ -85,6 +85,8 @@ type Message struct {
 }
 
 // UnmarshalJSON 按 type 判别并校验；未知消息类型直接报错（宁可失败不可静默丢语义）。
+// JSON null 同样被拒：null 反序列化后 Type 为零值，落入下方 valid() 检查报错，
+// 不会静默产生一条无类型消息。
 func (m *Message) UnmarshalJSON(b []byte) error {
 	// 通过类型别名剥掉方法集，避免递归调用自身。
 	type message Message
