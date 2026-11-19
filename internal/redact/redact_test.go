@@ -96,3 +96,65 @@ func TestRedactStringPreservesJSONStructure(t *testing.T) {
 		t.Fatalf("token body not fully masked: %s", out)
 	}
 }
+
+// 匹配跨 JSON 转义序列时必须逐字复制转义序列：指示字节被掩码会产生非法转义
+// （\n→\*、\uXXXX→\u****），破坏 JSON 合法性。
+func TestRedactStringPreservesEscapes(t *testing.T) {
+	for _, in := range []string{
+		`{"log":"password=abcdef1234\nmore text here"}`,
+		`{"log":"password=abcdef1234\u003ctag\u003e"}`,
+		`{"log":"password=abcdef1234\\tail"}`,
+	} {
+		out := RedactString(in)
+		if len(out) != len(in) {
+			t.Fatalf("length changed: %d -> %d\n in: %s\nout: %s", len(in), len(out), in, out)
+		}
+		var v map[string]any
+		if err := json.Unmarshal([]byte(out), &v); err != nil {
+			t.Fatalf("not valid JSON after redaction: %v\n in: %s\nout: %s", err, in, out)
+		}
+		if strings.Contains(out, "abcdef1234") {
+			t.Fatalf("secret survived: %s", out)
+		}
+	}
+}
+
+// 回归（Task 11 上传管线的真实形状）：含 \n 转义 stdout 的多行输出经 Redact 后，
+// 整份 transcript 必须仍可 json.Marshal 且往返解析成功。
+func TestRedactTranscriptMultilineRoundTrip(t *testing.T) {
+	tr := &transcript.UnifiedTranscript{Source: transcript.SourceClaudeCode, Messages: []transcript.Message{
+		{Type: transcript.MsgToolCall, ToolName: str("Bash"),
+			Input:  raw(`{"command":"echo hello"}`),
+			Output: raw(`{"stdout":"password=abcdef1234\nmore text here"}`)},
+	}}
+	Redact(tr)
+	b, err := json.Marshal(tr)
+	if err != nil {
+		t.Fatalf("marshal redacted transcript: %v\noutput: %s", err, tr.Messages[0].Output)
+	}
+	var back transcript.UnifiedTranscript
+	if err := json.Unmarshal(b, &back); err != nil {
+		t.Fatalf("round-trip parse: %v\n%s", err, b)
+	}
+	out := string(tr.Messages[0].Output)
+	if strings.Contains(out, "abcdef1234") {
+		t.Fatalf("secret survived: %s", out)
+	}
+	if !strings.Contains(out, `\n`) {
+		t.Fatalf("escape sequence lost: %s", out)
+	}
+}
+
+// 负例：普通散文不触发密钥模式。
+func TestContainsSecretNegatives(t *testing.T) {
+	for _, s := range []string{
+		"hello world 12345",
+		"the password should be strong",
+		"rotate your ghp_ style tokens regularly",
+		"see docs/token-setup.md for details",
+	} {
+		if ContainsSecret(s) {
+			t.Errorf("%q should not be flagged as secret", s)
+		}
+	}
+}

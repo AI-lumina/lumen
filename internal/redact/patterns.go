@@ -5,7 +5,7 @@
 //     保留 JSON 结构字符与空白，保证替换后的 JSON 仍可解析。
 //
 // 模式来源：agentlogs fork 的 redact-sensitive-files.ts（文件规则照抄）与
-// secret-patterns.ts（1648 条中精选 26 条高频，见下方 secretPatterns）。
+// secret-patterns.ts（1648 条中精选 27 条高频，见下方 secretPatterns）。
 package redact
 
 import "regexp"
@@ -55,9 +55,9 @@ var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)token['"\s:=]+[a-zA-Z0-9\-_.]{16,}`),
 }
 
-// preserveJSONBytes 是等长替换时保留的字节：全部空白 + JSON 结构字符（含转义符 \，
-// 否则跨转义序列的匹配会破坏 JSON 合法性）。与 fork redact.ts 的 PRESERVE_CHARS
-// 一致，另按计划规格补入空格。
+// preserveJSONBytes 是等长替换时保留的字节：全部空白 + JSON 结构字符。
+// 与 fork redact.ts 的 PRESERVE_CHARS 一致，另按计划规格补入空格。
+// 转义符 \ 与整个转义序列由 RedactString 的转义分支单独处理（优先于本表）。
 var preserveJSONBytes = func() [256]bool {
 	var t [256]bool
 	for _, c := range []byte(" \t\n\v\f\r\"':,{}[]\\") {
@@ -80,16 +80,43 @@ func ContainsSecret(s string) bool {
 // 保留字符（空白 + JSON 结构）原样，其余改写为 '*'。
 // 字节级替换保证 len(out) == len(s)；多字节 UTF-8 字符按字节展开为多个 '*'，
 // 结果仍是合法 UTF-8，可直接应用于原始 JSON 文本。
+//
+// 命中片段内的 JSON 转义序列逐字复制：转义指示字节若被掩码会产生非法转义
+// （\n→\*、\uXXXX→\u****），破坏 JSON 合法性。泄漏面 ≤ 每转义 2-4 个指示字节，
+// 可接受。匹配边界截断的转义序列（如片段止于 \u12）同样逐字复制，
+// 片段外未触及的字节补全序列，整体仍是合法转义。
 func RedactString(s string) string {
 	for _, re := range secretPatterns {
 		s = re.ReplaceAllStringFunc(s, func(match string) string {
-			out := make([]byte, len(match))
-			for i := 0; i < len(match); i++ {
-				if preserveJSONBytes[match[i]] {
-					out[i] = match[i]
-				} else {
-					out[i] = '*'
+			out := make([]byte, 0, len(match))
+			for i := 0; i < len(match); {
+				c := match[i]
+				if c == '\\' {
+					// \X 两字节；\u 再带 4 字节。合法 JSON 转义仅
+					// \" \\ \/ \b \f \n \r \t \uXXXX，输入为合法 JSON 时
+					// 逐字复制即保持合法。
+					out = append(out, '\\')
+					i++
+					if i >= len(match) {
+						break
+					}
+					isUnicodeEscape := match[i] == 'u'
+					out = append(out, match[i])
+					i++
+					if isUnicodeEscape {
+						for k := 0; k < 4 && i < len(match); k++ {
+							out = append(out, match[i])
+							i++
+						}
+					}
+					continue
 				}
+				if preserveJSONBytes[c] {
+					out = append(out, c)
+				} else {
+					out = append(out, '*')
+				}
+				i++
 			}
 			return string(out)
 		})
