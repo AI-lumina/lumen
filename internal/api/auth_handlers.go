@@ -2,7 +2,9 @@ package api
 
 import (
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"lumen/internal/auth"
@@ -73,6 +75,55 @@ func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
 	default:
 		writeJSON(w, 400, map[string]any{"error": "expired_token"})
 	}
+}
+
+// handleDeviceApprove / handleDeviceDeny 是 /device 页的批准与拒绝端点（requireAuth）。
+// body: {"user_code":"XXXXXXXX"}；批准失败的未知/过期码统一 400 expired_token。
+
+func (s *Server) handleDeviceApprove(w http.ResponseWriter, r *http.Request) {
+	code, ok := decodeUserCode(w, r)
+	if !ok {
+		return
+	}
+	if err := auth.ApproveDeviceCode(s.DB, UserFrom(r).ID, code); err != nil {
+		if errors.Is(err, auth.ErrDeviceExpired) {
+			writeErr(w, 400, "expired_token")
+			return
+		}
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handleDeviceDeny(w http.ResponseWriter, r *http.Request) {
+	code, ok := decodeUserCode(w, r)
+	if !ok {
+		return
+	}
+	if err := auth.DenyDeviceCode(s.DB, code); err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// decodeUserCode 解析并规范化 user_code（去空白、转大写）；为空时直接写 400。
+func decodeUserCode(w http.ResponseWriter, r *http.Request) (string, bool) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	var in struct {
+		UserCode string `json:"user_code"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, 400, "bad_request")
+		return "", false
+	}
+	code := strings.ToUpper(strings.TrimSpace(in.UserCode))
+	if code == "" {
+		writeErr(w, 400, "bad_request")
+		return "", false
+	}
+	return code, true
 }
 
 func publicUser(u *db.User) map[string]any {
