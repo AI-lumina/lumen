@@ -1,0 +1,292 @@
+package watcher
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"os"
+	"regexp"
+	"strings"
+	"time"
+)
+
+// commitTimeout 与上传对齐的单请求硬超时。
+const commitTimeout = 10 * time.Second
+
+// Commit 是从会话流水回读出的一次成功 git commit。
+type Commit struct {
+	Sha       string
+	Title     string
+	Branch    string
+	Timestamp string // RFC3339/ISO；记录缺失时间时取扫描时刻
+}
+
+// 正则族照 fork hooks-shared 的 parse*FromOutput：[branch (注记) sha] title，
+// 分支可含斜杠，(root-commit) 等括注可选。
+var (
+	reCommitSha    = regexp.MustCompile(`\[[\w/-]+(?:\s+\([^)]+\))?\s+([a-f0-9]{7,40})\]`)
+	reCommitTitle  = regexp.MustCompile(`\[[\w/-]+(?:\s+\([^)]+\))?\s+[a-f0-9]{7,40}\]\s+(.+)`)
+	reCommitBranch = regexp.MustCompile(`\[([\w/-]+)(?:\s+\([^)]+\))?\s+[a-f0-9]{7,40}\]`)
+	reGitCommitCmd = regexp.MustCompile(`\bgit\s+commit\b`)
+)
+
+// parseCommitFromOutput 从 git commit 成功输出解析 commit；三要素
+// （sha/title/branch）任一缺失即为失败输出，忽略（fork 语义：失败 commit 不上报）。
+func parseCommitFromOutput(output string, timestamp string) (Commit, bool) {
+	sha := reCommitSha.FindStringSubmatch(output)
+	title := reCommitTitle.FindStringSubmatch(output)
+	branch := reCommitBranch.FindStringSubmatch(output)
+	if sha == nil || title == nil || branch == nil {
+		return Commit{}, false
+	}
+	return Commit{
+		Sha:       sha[1],
+		Title:     strings.TrimSpace(title[1]),
+		Branch:    branch[1],
+		Timestamp: timestamp,
+	}, true
+}
+
+// claudeContentBlock 是 Claude 记录 message.content 数组的块超集。
+type claudeContentBlock struct {
+	Type  string `json:"type"`
+	ID    string `json:"id"` // tool_use
+	Input struct {
+		Command string `json:"command"`
+	} `json:"input"`
+	ToolUseID string          `json:"tool_use_id"` // tool_result
+	Content   json.RawMessage `json:"content"`     // tool_result：字符串或文本块数组
+}
+
+// ScanClaudeCommits 从 Claude Code JSONL 回读成功的 git commit：
+// assistant 的 tool_use（command 含 git commit）与后续 user 的同 id tool_result
+// 配对，从结果文本解析 [branch sha] title。
+func ScanClaudeCommits(path string) ([]Commit, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var commits []Commit
+	pending := make(map[string]bool) // tool_use_id → 等待结果
+
+	for _, line := range strings.Split(string(data), "\n") {
+		var rec struct {
+			Type      string `json:"type"`
+			Timestamp string `json:"timestamp"`
+			Message   struct {
+				Content json.RawMessage `json:"content"`
+			} `json:"message"`
+		}
+		if !jsonLine(line, &rec) {
+			continue
+		}
+		var blocks []claudeContentBlock
+		if json.Unmarshal(rec.Message.Content, &blocks) != nil {
+			continue // content 为字符串（普通消息）或坏块：与 commit 无关
+		}
+
+		switch rec.Type {
+		case "assistant":
+			for _, b := range blocks {
+				if b.Type == "tool_use" && b.ID != "" && reGitCommitCmd.MatchString(b.Input.Command) {
+					pending[b.ID] = true
+				}
+			}
+		case "user":
+			for _, b := range blocks {
+				if b.Type != "tool_result" || !pending[b.ToolUseID] {
+					continue
+				}
+				delete(pending, b.ToolUseID) // 一次调用至多消费一个结果
+				if c, ok := parseCommitFromOutput(toolResultText(b.Content), recordTime(rec.Timestamp)); ok {
+					commits = append(commits, c)
+				}
+			}
+		}
+	}
+	return commits, nil
+}
+
+// toolResultText 归一化 tool_result content：字符串直取；文本块数组拼接 text。
+func toolResultText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var s string
+	if json.Unmarshal(raw, &s) == nil {
+		return s
+	}
+	var blocks []struct {
+		Text string `json:"text"`
+	}
+	if json.Unmarshal(raw, &blocks) == nil {
+		var sb strings.Builder
+		for i, b := range blocks {
+			if i > 0 {
+				sb.WriteByte('\n')
+			}
+			sb.WriteString(b.Text)
+		}
+		return sb.String()
+	}
+	return string(raw)
+}
+
+// recordTime 用记录自带时间；缺失取扫描时刻（fork record.timestamp ?? now）。
+func recordTime(ts string) string {
+	if ts != "" {
+		return ts
+	}
+	return time.Now().UTC().Format(time.RFC3339)
+}
+
+// ScanCodexCommits 从 Codex rollout JSONL 回读成功的 git commit：
+// function_call（arguments 的 cmd/command 含 git commit）与同 call_id 的
+// function_call_output 配对解析。失败输出（fatal 等）不匹配即忽略。
+func ScanCodexCommits(path string) ([]Commit, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+	var commits []Commit
+	pending := make(map[string]bool) // call_id → 等待结果
+
+	for _, line := range strings.Split(string(data), "\n") {
+		var rec struct {
+			Timestamp string `json:"timestamp"`
+			Payload   struct {
+				Type      string          `json:"type"`
+				CallID    string          `json:"call_id"`
+				Arguments string          `json:"arguments"`
+				Output    json.RawMessage `json:"output"`
+			} `json:"payload"`
+		}
+		if !jsonLine(line, &rec) {
+			continue
+		}
+		p := rec.Payload
+
+		if p.Type == "function_call" && p.CallID != "" && p.Arguments != "" {
+			if reGitCommitCmd.MatchString(execCommandText(p.Arguments)) {
+				pending[p.CallID] = true
+			}
+			continue
+		}
+		if p.Type == "function_call_output" && p.CallID != "" && pending[p.CallID] {
+			delete(pending, p.CallID) // 一次调用至多消费一个结果
+			if c, ok := parseCommitFromOutput(codexOutputText(p.Output), recordTime(rec.Timestamp)); ok {
+				commits = append(commits, c)
+			}
+		}
+	}
+	return commits, nil
+}
+
+// execCommandText 从 function_call arguments JSON 取 cmd/command 字符串。
+func execCommandText(arguments string) string {
+	var args map[string]any
+	if json.Unmarshal([]byte(arguments), &args) != nil {
+		return ""
+	}
+	for _, key := range []string{"cmd", "command"} {
+		if s, ok := args[key].(string); ok {
+			return s
+		}
+	}
+	return ""
+}
+
+// codexOutputText 归一化 function_call_output 为命令输出文本（对照
+// sanitizeExecOutput 的格式覆盖）：JSON 字符串内层可解析为对象时取
+// stdout/output 字段（旧 shell 格式），否则文本本身（新 exec 文本格式）；
+// 直接对象同样取字段；其余退化为原始 JSON 文本。
+func codexOutputText(raw json.RawMessage) string {
+	if len(raw) == 0 {
+		return ""
+	}
+	var text string
+	if json.Unmarshal(raw, &text) == nil && text != "" {
+		var obj map[string]any
+		if json.Unmarshal([]byte(text), &obj) == nil {
+			return execObjectText(obj)
+		}
+		return text
+	}
+	var obj map[string]any
+	if json.Unmarshal(raw, &obj) == nil {
+		return execObjectText(obj)
+	}
+	return string(raw)
+}
+
+// execObjectText 从 exec 结果对象取实际输出文本（stdout 优先，兼容 output）。
+func execObjectText(obj map[string]any) string {
+	if s, ok := obj["stdout"].(string); ok && s != "" {
+		return s
+	}
+	if s, ok := obj["output"].(string); ok && s != "" {
+		return s
+	}
+	return ""
+}
+
+// ReportCommits 逐条上报 commit 到 /api/commit-track（Bearer；transcript_id 用
+// agent 会话 id，服务端按它回链 transcript 行）。已上报的 sha（KnownCommit）跳过；
+// 服务端成功后才 AddCommit —— 失败的 sha 留待下轮重试。
+func ReportCommits(ctx context.Context, serverURL, token, sessionID, repoPath string, commits []Commit, store *LocalStore) error {
+	for _, c := range commits {
+		if c.Sha == "" || store.KnownCommit(c.Sha) {
+			continue
+		}
+		if err := postCommitTrack(ctx, serverURL, token, sessionID, repoPath, c); err != nil {
+			return err
+		}
+		if err := store.AddCommit(c.Sha); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// postCommitTrack 发送单条 commit-track 请求。
+func postCommitTrack(ctx context.Context, serverURL, token, sessionID, repoPath string, c Commit) error {
+	timestamp := c.Timestamp
+	if timestamp == "" {
+		timestamp = time.Now().UTC().Format(time.RFC3339)
+	}
+	payload, err := json.Marshal(map[string]string{
+		"transcript_id": sessionID,
+		"repo_path":     repoPath,
+		"timestamp":     timestamp,
+		"commit_sha":    c.Sha,
+		"commit_title":  c.Title,
+		"branch":        c.Branch,
+	})
+	if err != nil {
+		return err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, commitTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(serverURL, "/")+"/api/commit-track", bytes.NewReader(payload))
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return fmt.Errorf("commit-track %s: status %d: %s", c.Sha, resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+	return nil
+}
