@@ -43,12 +43,61 @@ type TokenUsage struct {
 	TotalTokens           int64 `json:"totalTokens"`
 }
 
-// Message 在 M1 是原始 JSON（仅校验为数组元素）；M2 引入强类型联合。
-// 注意：类型定义不继承底层方法集，需自带 UnmarshalJSON。
-type Message json.RawMessage
+// MessageType 判别 Message 联合的六种消息形态。
+type MessageType string
 
+const (
+	MsgUser              MessageType = "user"
+	MsgAgent             MessageType = "agent"
+	MsgThinking          MessageType = "thinking"
+	MsgToolCall          MessageType = "tool-call"
+	MsgCommand           MessageType = "command"
+	MsgCompactionSummary MessageType = "compaction-summary"
+)
+
+func (t MessageType) valid() bool {
+	switch t {
+	case MsgUser, MsgAgent, MsgThinking, MsgToolCall, MsgCommand, MsgCompactionSummary:
+		return true
+	}
+	return false
+}
+
+// ImageRef 以内容寻址方式引用消息内嵌图片（图片字节作为 blob 随 transcript 上传）。
+type ImageRef struct {
+	Sha256    string `json:"sha256"`
+	MediaType string `json:"mediaType"`
+}
+
+// Message 是强类型消息联合：按 Type 判别其余字段的语义。
+// 不同消息形态共用一套扁平字段，未参与该形态的字段保持零值并在序列化时省略。
+type Message struct {
+	Type      MessageType     `json:"type"`
+	Text      string          `json:"text,omitempty"`
+	Variant   string          `json:"variant,omitempty"`
+	ToolName  *string         `json:"toolName,omitempty"`
+	Input     json.RawMessage `json:"input,omitempty"`
+	Output    json.RawMessage `json:"output,omitempty"`
+	Error     *string         `json:"error,omitempty"`
+	Images    []ImageRef      `json:"images,omitempty"`
+	Timestamp *time.Time      `json:"timestamp,omitempty"`
+	Model     *string         `json:"model,omitempty"`
+}
+
+// UnmarshalJSON 按 type 判别并校验；未知消息类型直接报错（宁可失败不可静默丢语义）。
+// JSON null 同样被拒：null 反序列化后 Type 为零值，落入下方 valid() 检查报错，
+// 不会静默产生一条无类型消息。
 func (m *Message) UnmarshalJSON(b []byte) error {
-	*m = Message(append((*m)[:0], b...))
+	// 通过类型别名剥掉方法集，避免递归调用自身。
+	type message Message
+	var p message
+	if err := json.Unmarshal(b, &p); err != nil {
+		return err
+	}
+	if !p.Type.valid() {
+		return fmt.Errorf("transcript: invalid message type %q", string(p.Type))
+	}
+	*m = Message(p)
 	return nil
 }
 

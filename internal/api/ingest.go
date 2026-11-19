@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"time"
 
@@ -63,8 +64,8 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// blob 预检：请求引用但未随传的 sha，必须已可访问（M1：已存在即可，M2 接 ACL）
-	if err := checkBlobRefs(tx, r); err != nil {
+	// blob 引用 ACL 预检：请求引用但未随传的 sha，必须存在且对当前用户可见
+	if err := checkBlobRefs(tx, user.ID, raw, r); err != nil {
 		writeErr(w, 403, err.Error())
 		return
 	}
@@ -85,6 +86,16 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err == nil && existingSHA == declared {
+		// unchanged 也补记 blob 关联（幂等）：M1 时代行 / 首传未附 blob 的补链。
+		// 此前该分支早退未提交事务，补链与 blobs 行被 defer Rollback 回滚（文件已落盘成孤儿）。
+		if err := linkTranscriptBlobs(tx, existingID, r); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		if err := tx.Commit(); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
 		writeJSON(w, 200, map[string]any{"id": existingID, "status": "unchanged"})
 		return
 	}
@@ -113,6 +124,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		tr.TokenUsage.InputTokens, tr.TokenUsage.CachedInputTokens, tr.TokenUsage.OutputTokens,
 		tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, now, now)
 	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	// 记录 blob ↔ transcript 关联（blob 可见性凭此判定）
+	if err := linkTranscriptBlobs(tx, id, r); err != nil {
 		writeErr(w, 500, "internal")
 		return
 	}
@@ -147,10 +163,46 @@ func upsertRepo(tx *sql.Tx, git *transcript.GitContext) (*string, error) {
 	return &id, nil
 }
 
-func checkBlobRefs(tx *sql.Tx, r *http.Request) error {
-	// M1：transcript 里引用的 blob 未随请求上传时，若 DB 也无记录则拒绝。
-	// 完整 ACL 化校验在 M2（需要 blob 关联查询）。此处校验顶层 raw 中出现的 "sha256" 引用数。
-	return nil // M1 事务内不阻塞；M2 实现
+// blobRefRe 匹配 transcript JSON 中全部内容寻址 blob 引用（如 ImageRef.Sha256）。
+var blobRefRe = regexp.MustCompile(`"sha256"\s*:\s*"([0-9a-fA-F]{64})"`)
+
+// checkBlobRefs 校验 transcript JSON 引用的每个 blob：未随请求上传的 sha，
+// 必须已存在且通过 CanSee 谓词可见（有可见 transcript 关联），否则 blob_forbidden。
+// 随请求上传的 sha 由 multipart sha 校验自证，无需可见性。
+func checkBlobRefs(tx *sql.Tx, userID, raw string, r *http.Request) error {
+	attached := map[string]bool{}
+	for key := range r.MultipartForm.File {
+		if sha, ok := strings.CutPrefix(key, "blob:"); ok {
+			attached[strings.ToLower(sha)] = true
+		}
+	}
+	seen := map[string]bool{}
+	for _, m := range blobRefRe.FindAllStringSubmatch(raw, -1) {
+		sha := strings.ToLower(m[1])
+		if attached[sha] || seen[sha] {
+			continue
+		}
+		seen[sha] = true
+		if !blobVisible(tx, userID, sha) {
+			return errors.New("blob_forbidden")
+		}
+	}
+	return nil
+}
+
+// linkTranscriptBlobs 幂等记录本次上传 blob 与 transcript 行的关联。
+func linkTranscriptBlobs(tx *sql.Tx, rowID string, r *http.Request) error {
+	for key := range r.MultipartForm.File {
+		sha, ok := strings.CutPrefix(key, "blob:")
+		if !ok {
+			continue
+		}
+		if _, err := tx.Exec(`INSERT INTO transcript_blobs (transcript_id, sha256) VALUES (?,?)
+			ON CONFLICT DO NOTHING`, rowID, strings.ToLower(sha)); err != nil {
+			return err
+		}
+	}
+	return nil
 }
 
 func (s *Server) storeBlobFromFile(r *http.Request, key string, tx *sql.Tx) error {
@@ -176,7 +228,8 @@ func (s *Server) storeBlobFromFile(r *http.Request, key string, tx *sql.Tx) erro
 		return err
 	}
 	_, err = tx.Exec(`INSERT INTO blobs (sha256, media_type, size, created_at) VALUES (?,?,?,?)
-		ON CONFLICT(sha256) DO NOTHING`, sha, fh.Header.Get("Content-Type"), len(data), time.Now().UnixMilli())
+		ON CONFLICT(sha256) DO NOTHING`, sha, normalizeBlobMediaType(fh.Header.Get("Content-Type")),
+		len(data), time.Now().UnixMilli())
 	return err
 }
 

@@ -1,0 +1,99 @@
+package api
+
+import (
+	"database/sql"
+	"errors"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"lumen/internal/db"
+)
+
+var blobSHARe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// blobInlineMediaTypes 是允许原样存储并内联回放的 media_type 白名单。
+// 其余一律收敛为 application/octet-stream（下载语义）：text/html 等可执行类型
+// 在 API 同源下内联渲染会构成存储型 XSS（media_type 由客户端 Content-Type 可控）。
+var blobInlineMediaTypes = map[string]bool{
+	"image/png":  true,
+	"image/jpeg": true,
+	"image/gif":  true,
+	"image/webp": true,
+	"text/plain": true,
+}
+
+// normalizeBlobMediaType 收敛客户端声明的 Content-Type：小写化、剥参数、白名单外
+// 强制 application/octet-stream。存储与服务回放共用同一策略。
+func normalizeBlobMediaType(ct string) string {
+	ct = strings.ToLower(strings.TrimSpace(ct))
+	if i := strings.IndexByte(ct, ';'); i >= 0 {
+		ct = strings.TrimSpace(ct[:i])
+	}
+	if blobInlineMediaTypes[ct] {
+		return ct
+	}
+	return "application/octet-stream"
+}
+
+// rowQuerier 同时被 *db.DB 与 *sql.Tx 满足，让同一可见性查询可用于事务内外。
+type rowQuerier interface {
+	QueryRow(query string, args ...any) *sql.Row
+}
+
+// blobVisible 判断 sha 是否关联到至少一条 userID 可见的 transcript
+// （EXISTS(transcript_blobs JOIN transcripts 按 CanSee 谓词)）。
+func blobVisible(q rowQuerier, userID, sha string) bool {
+	var one int
+	args := append([]any{sha}, db.CanSeeArgs(userID)...)
+	err := q.QueryRow(`SELECT 1 FROM transcript_blobs tb
+		JOIN transcripts t ON t.id = tb.transcript_id
+		WHERE tb.sha256 = ? AND `+db.TranscriptCanSeeSQL+` LIMIT 1`, args...).Scan(&one)
+	return err == nil
+}
+
+// handleBlobServe 服务 GET/HEAD /api/blobs/{sha}：
+// 未知 sha → 404；存在但无可见关联 transcript → 403；可见 → 按存的 media_type 回源文件。
+func (s *Server) handleBlobServe(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	sha := strings.ToLower(chi.URLParam(r, "sha"))
+	if !blobSHARe.MatchString(sha) {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	var mediaType string
+	err := s.DB.QueryRow(`SELECT media_type FROM blobs WHERE sha256 = ?`, sha).Scan(&mediaType)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	if !blobVisible(s.DB, user.ID, sha) {
+		writeErr(w, 403, "forbidden")
+		return
+	}
+	f, err := os.Open(filepath.Join(s.BlobDir, "blobs", sha))
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	defer f.Close()
+	if mediaType != "" {
+		w.Header().Set("Content-Type", mediaType)
+	}
+	// 白名单外交付下载语义。不按 image/* 前缀放行，避免 image/svg+xml 之类可执行
+	// XML 绕过（白名单外的 image 类型同样强制下载）；旧存储行可能是白名单收紧前的值。
+	if !blobInlineMediaTypes[mediaType] {
+		w.Header().Set("Content-Disposition", "attachment")
+	}
+	// ServeContent 自动处理 HEAD（只写头不写 body）与 Range/If-* 条件请求。
+	http.ServeContent(w, r, sha, time.Time{}, f)
+}

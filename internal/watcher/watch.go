@@ -1,0 +1,342 @@
+package watcher
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log"
+	"net"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"time"
+
+	"lumen/internal/client"
+	"lumen/internal/redact"
+	"lumen/internal/transcript"
+	"lumen/internal/transcript/claudecode"
+	"lumen/internal/transcript/codex"
+)
+
+// 单例锁端口（status 命令也用它探测 watcher 是否在跑）。
+const SingletonAddr = "127.0.0.1:49731"
+
+const (
+	defaultInterval = 10 * time.Second // 主循环轮询间隔（spec §5.1）
+	discoverLimit   = 200              // 每来源 mtime 倒序截断；--backfill 时不限
+	oncePasses      = 3                // --once：3 轮快速扫描（record→wait→ready 需 3 轮才能出手）
+	onceGap         = 1500 * time.Millisecond
+	backoffBase     = 10 * time.Second // 连续失败退避起点
+	backoffCap      = 60 * time.Second
+	stateDBName     = "state.db" // 指纹 + commit sha 本地状态库
+)
+
+// Config 是 watcher 主循环的运行配置。Token 为空时拒绝启动（登录由 CLI 层保证）。
+type Config struct {
+	ServerURL string
+	Token     string
+	CodexDir  string // ~/.codex；空则按家目录推导
+	ClaudeDir string // ~/.claude；空则按家目录推导
+	Interval  time.Duration
+	Once      bool // 三轮快速扫描后退出
+	Backfill  bool // 全量发现（忽略每来源 limit）
+	Quiet     bool // 静默进度输出（后台自启模式；错误仍输出到 stderr）
+}
+
+// Run 是 watcher 主循环：单例锁 → 反复「发现 → 去抖决策 → 转换/脱敏/上传 →
+// commit 回读」。连续失败整轮指数退避 10s→2^n→60s 封顶；ctx 取消即干净退出。
+// 端口被占（已有实例）时打印提示并返回 nil。
+func Run(ctx context.Context, cfg Config) error {
+	if cfg.Token == "" {
+		return errors.New("watcher: not logged in (token required)")
+	}
+	if cfg.ServerURL == "" {
+		return errors.New("watcher: server URL required")
+	}
+	if cfg.Interval <= 0 {
+		cfg.Interval = defaultInterval
+	}
+	if err := fillHomeDirs(&cfg); err != nil {
+		return err
+	}
+
+	listener, err := net.Listen("tcp", SingletonAddr)
+	if err != nil {
+		cfg.logf("lumen watcher already running (port %s busy), exiting", SingletonAddr)
+		return nil
+	}
+	defer listener.Close()
+
+	store, err := openStateStore()
+	if err != nil {
+		return fmt.Errorf("open local state store: %w", err)
+	}
+	defer store.Close()
+
+	cfg.logf("watching codex=%s claude=%s server=%s interval=%s (once=%v backfill=%v)",
+		cfg.CodexDir, cfg.ClaudeDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
+
+	states := make(map[string]FileState)
+	deniedSeen := make(map[string]bool) // deny 跳过只记一次日志
+	failStreak := 0                     // 连续含失败轮数 → 退避指数
+
+	for pass := 0; ; pass++ {
+		if ctx.Err() != nil {
+			return nil
+		}
+		errCount := runPass(ctx, cfg, store, states, deniedSeen)
+		if errCount > 0 {
+			failStreak++
+			cfg.logErrf("round %d finished with %d failure(s) (streak %d)", pass+1, errCount, failStreak)
+		} else {
+			failStreak = 0
+		}
+
+		if cfg.Once && pass+1 >= oncePasses {
+			cfg.logf("--once: %d passes done, exiting", oncePasses)
+			return nil
+		}
+
+		sleep := cfg.Interval
+		if cfg.Once {
+			sleep = onceGap
+		} else if failStreak > 0 {
+			sleep = backoffBase << (failStreak - 1) // 10s, 20s, 40s, ... 封顶 60s
+			if sleep <= 0 || sleep > backoffCap {
+				sleep = backoffCap
+			}
+		}
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(sleep):
+		}
+	}
+}
+
+// runPass 跑一轮：发现 → 逐文件 processFile，返回本轮失败数。
+func runPass(ctx context.Context, cfg Config, store *LocalStore, states map[string]FileState, deniedSeen map[string]bool) int {
+	files := Discover(DiscoverConfig{
+		CodexDir:  cfg.CodexDir,
+		ClaudeDir: cfg.ClaudeDir,
+		Limit:     discoverLimit,
+		All:       cfg.Backfill,
+	})
+	failures := 0
+	for _, f := range files {
+		if ctx.Err() != nil {
+			return failures
+		}
+		if err := processFile(ctx, cfg, store, states, f, deniedSeen); err != nil {
+			failures++
+			cfg.logErrf("%v", err)
+		}
+	}
+	return failures
+}
+
+// processFile 对单个文件执行去抖决策与（就绪时的）上传管线。
+// 指纹只在成功上传后记录；失败时文件保持未标记，下一轮重试（退避保护）。
+func processFile(ctx context.Context, cfg Config, store *LocalStore, states map[string]FileState, f DiscoveredFile, deniedSeen map[string]bool) error {
+	info, err := os.Stat(f.Path)
+	if err != nil {
+		return fmt.Errorf("stat %s: %w", f.Path, err)
+	}
+	cur := FileState{MtimeMs: info.ModTime().UnixMilli(), Size: info.Size()}
+
+	var prev *FileState
+	if st, ok := states[f.Path]; ok {
+		prev = &st
+	}
+	persistedFp, err := store.GetFingerprint(f.Path)
+	if err != nil {
+		return fmt.Errorf("read fingerprint %s: %w", f.Path, err)
+	}
+	d := DecideFileAction(prev, cur, persistedFp)
+	states[f.Path] = d.State
+
+	switch d.Action {
+	case Record, Wait, Reset, SkipUploaded:
+		return nil
+	case Ready:
+		// deny 跳过不记指纹：之后 lumen allow 无需等文件变动即可恢复上传。
+		if skippedBySettings(cfg, f, deniedSeen) {
+			return nil
+		}
+		if err := processReady(ctx, cfg, store, f); err != nil {
+			return fmt.Errorf("%s: %w", f.Path, err)
+		}
+		return store.SetFingerprint(f.Path, Fingerprint(d.State))
+	default:
+		return nil
+	}
+}
+
+// processReady 是 Ready 文件的完整管线：按来源转换 → 脱敏 → 上传 →
+// commit 回读。返回错误时调用方不记录指纹（下轮重试）。
+func processReady(ctx context.Context, cfg Config, store *LocalStore, f DiscoveredFile) error {
+	data, err := os.ReadFile(f.Path)
+	if err != nil {
+		return fmt.Errorf("read: %w", err)
+	}
+
+	tr, err := convert(f, data)
+	if err != nil {
+		// 尚无可转换内容（新会话文件只有 meta 等）不算失败：下轮文件增长后自然重评。
+		if errors.Is(err, claudecode.ErrNoRecords) || errors.Is(err, codex.ErrNoRecords) {
+			cfg.logf("no records yet in %s, skipping", filepath.Base(f.Path))
+			return nil
+		}
+		return fmt.Errorf("convert: %w", err)
+	}
+	if tr.ID == "" {
+		tr.ID = f.SessionID // 解析器缺 id 时兜底用 discovery 提取的会话 id
+	}
+	redact.Redact(tr)
+
+	// repo 归属：用 discovery 的原始 cwd（transcript 内是 ~ 折叠展示格式）。
+	if repo := ResolveRepoID(f.Cwd); repo != nil {
+		if tr.Git == nil {
+			tr.Git = &transcript.GitContext{}
+		}
+		if tr.Git.Repo == nil || *tr.Git.Repo == "" {
+			tr.Git.Repo = repo
+		}
+	}
+
+	res, err := Upload(ctx, cfg.ServerURL, cfg.Token, tr, nil) // M2：图片未入 blob，nil
+	if err != nil {
+		return fmt.Errorf("upload: %w", err)
+	}
+	cfg.logf("uploaded %s [%s] id=%s status=%s (%d messages)",
+		filepath.Base(f.Path), f.Source, res.ID, res.Status, tr.MessageCount)
+
+	// commit 回读与上报（sha 去重幂等；失败则返回错误 → 本轮不记指纹，下轮连同重传一起重试）。
+	// transcript_id 用 tr.ID（上传体里的会话 id，前面已兜底为 f.SessionID），
+	// 服务端按它回链 ingest 行——文件名推断 id 与 converter 兜底 id（codex 无
+	// session_meta 时 codex-<ts>）可能不同，用错会永久 404 重试。
+	if err := scanAndReportCommits(ctx, cfg, store, f, tr.ID); err != nil {
+		return fmt.Errorf("commit-track: %w", err)
+	}
+	return nil
+}
+
+// skippedBySettings 按 allow/deny 设置过滤：能从 cwd 解析出 repo id 且被设置
+// 拒绝时跳过（不记指纹，允许后无需等文件变动即可恢复上传）。
+func skippedBySettings(cfg Config, f DiscoveredFile, deniedSeen map[string]bool) bool {
+	if f.Cwd == "" {
+		return false
+	}
+	repo := ResolveRepoID(f.Cwd)
+	if repo == nil {
+		return false // 非 git / 无 origin → 私有会话，不受 repo 设置影响
+	}
+	settings, err := client.LoadSettings()
+	if err != nil {
+		cfg.logErrf("load settings: %v (allow/deny filter skipped)", err)
+		return false
+	}
+	if settings.IsAllowed(*repo) {
+		return false
+	}
+	if !deniedSeen[f.Path] {
+		deniedSeen[f.Path] = true
+		cfg.logf("skipping %s (repo %s denied by settings)", filepath.Base(f.Path), *repo)
+	}
+	return true
+}
+
+// convert 按 discovery 的来源分发到对应解析器。
+func convert(f DiscoveredFile, data []byte) (*transcript.UnifiedTranscript, error) {
+	switch f.Source {
+	case transcript.SourceClaudeCode:
+		return claudecode.Convert(data, claudecode.Options{})
+	case transcript.SourceCodex:
+		return codex.Convert(data, codex.Options{})
+	default:
+		return nil, fmt.Errorf("unknown source %q", f.Source)
+	}
+}
+
+// scanAndReportCommits 从会话文件回读 commit 并上报（按来源分发）。
+// sessionID 是上传体的会话 id（tr.ID），与服务端 ingest 行对齐。
+func scanAndReportCommits(ctx context.Context, cfg Config, store *LocalStore, f DiscoveredFile, sessionID string) error {
+	var commits []Commit
+	var err error
+	switch f.Source {
+	case transcript.SourceClaudeCode:
+		commits, err = ScanClaudeCommits(f.Path)
+	case transcript.SourceCodex:
+		commits, err = ScanCodexCommits(f.Path)
+	}
+	if err != nil {
+		cfg.logErrf("commit scan %s: %v (upload kept)", filepath.Base(f.Path), err)
+		return nil // 扫描失败不回滚上传；sha 未入库，文件变动后会重扫
+	}
+	if len(commits) == 0 {
+		return nil
+	}
+	return ReportCommits(ctx, cfg.ServerURL, cfg.Token, sessionID, f.Cwd, commits, store)
+}
+
+// openStateStore 打开本地状态库（指纹 + commit sha）。
+// Windows 在 %LOCALAPPDATA%\lumen，其他平台 os.UserConfigDir()/lumen；
+// LUMEN_CONFIG_DIR 可覆盖（测试用）。
+func openStateStore() (*LocalStore, error) {
+	dir, err := stateDir()
+	if err != nil {
+		return nil, err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return nil, err
+	}
+	return Open(filepath.Join(dir, stateDBName))
+}
+
+func stateDir() (string, error) {
+	if d := strings.TrimSpace(os.Getenv("LUMEN_CONFIG_DIR")); d != "" {
+		return d, nil
+	}
+	if runtime.GOOS == "windows" {
+		if d := strings.TrimSpace(os.Getenv("LOCALAPPDATA")); d != "" {
+			return filepath.Join(d, "lumen"), nil
+		}
+	}
+	base, err := os.UserConfigDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "lumen"), nil
+}
+
+// fillHomeDirs 为空的会话目录按家目录补默认值。
+func fillHomeDirs(cfg *Config) error {
+	if cfg.CodexDir != "" && cfg.ClaudeDir != "" {
+		return nil
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		return fmt.Errorf("resolve home dir: %w", err)
+	}
+	if cfg.CodexDir == "" {
+		cfg.CodexDir = filepath.Join(home, ".codex")
+	}
+	if cfg.ClaudeDir == "" {
+		cfg.ClaudeDir = filepath.Join(home, ".claude")
+	}
+	return nil
+}
+
+// logf 输出进度日志（Quiet 模式抑制）。
+func (c Config) logf(format string, args ...any) {
+	if c.Quiet {
+		return
+	}
+	log.Printf("[watcher] "+format, args...)
+}
+
+// logErrf 输出错误日志（任何模式都输出——异常必须可见）。
+func (c Config) logErrf(format string, args ...any) {
+	log.Printf("[watcher] "+format, args...)
+}

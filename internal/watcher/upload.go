@@ -1,0 +1,253 @@
+package watcher
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"mime/multipart"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strings"
+	"time"
+
+	"lumen/internal/transcript"
+)
+
+// uploadTimeout 与 fork 对齐：上传请求硬超时 10s。
+const uploadTimeout = 10 * time.Second
+
+// UploadResult 是 /api/ingest 的响应体（三态幂等：created/updated/unchanged）。
+type UploadResult struct {
+	ID     string `json:"id"`
+	Status string `json:"status"`
+}
+
+// Upload 把 UnifiedTranscript 以 multipart POST 到服务端 /api/ingest：
+// sha256 字段 = transcript JSON 的 sha256（服务端校验一致性），
+// unifiedTranscript 字段 = JSON 字符串，blob:<sha> 文件字段 = 内容寻址字节。
+// tr.Git.Repo 为空时按 tr.Cwd 的 .git/config origin 归一化填充（无 git/origin
+// 保持私有会话语义）。10s 超时；Bearer 认证。
+func Upload(ctx context.Context, serverURL, token string, tr *transcript.UnifiedTranscript, blobs map[string][]byte) (UploadResult, error) {
+	fillGitRepo(tr)
+
+	body, err := json.Marshal(tr)
+	if err != nil {
+		return UploadResult{}, fmt.Errorf("marshal transcript: %w", err)
+	}
+	sum := sha256.Sum256(body)
+	shaHex := hex.EncodeToString(sum[:])
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("sha256", shaHex); err != nil {
+		return UploadResult{}, err
+	}
+	if err := mw.WriteField("unifiedTranscript", string(body)); err != nil {
+		return UploadResult{}, err
+	}
+	for sha, data := range blobs {
+		key := "blob:" + strings.ToLower(sha)
+		h := make(map[string][]string)
+		h["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name=%q; filename=%q`, key, key)}
+		h["Content-Type"] = []string{"application/octet-stream"}
+		fw, err := mw.CreatePart(h)
+		if err != nil {
+			return UploadResult{}, err
+		}
+		if _, err := fw.Write(data); err != nil {
+			return UploadResult{}, err
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return UploadResult{}, err
+	}
+
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(serverURL, "/")+"/api/ingest", &buf)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return UploadResult{}, err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return UploadResult{}, fmt.Errorf("ingest: status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+	}
+	var res UploadResult
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return UploadResult{}, fmt.Errorf("decode ingest response: %w", err)
+	}
+	return res, nil
+}
+
+// fillGitRepo 在 tr.Git.Repo 缺失时按 tr.Cwd 解析 origin 归一化 repo id。
+// converter 已带的 repo 值统一小写（与服务端 UNIQUE BINARY 比较对齐，覆盖
+// 未来 converter 路径）；tilde 折叠的 cwd 不参与归属（ResolveRepoID 拒绝，
+// 否则 Abs 后相对进程 cwd 向上找 .git 会误命中 watcher 所在仓库）→ 保持
+// 空 → 服务端按私有会话处理。
+func fillGitRepo(tr *transcript.UnifiedTranscript) {
+	if tr == nil {
+		return
+	}
+	if tr.Git != nil && tr.Git.Repo != nil && *tr.Git.Repo != "" {
+		lowered := strings.ToLower(*tr.Git.Repo)
+		tr.Git.Repo = &lowered
+		return
+	}
+	if tr.Cwd == nil || *tr.Cwd == "" {
+		return
+	}
+	repo := ResolveRepoID(*tr.Cwd)
+	if repo == nil {
+		return
+	}
+	if tr.Git == nil {
+		tr.Git = &transcript.GitContext{}
+	}
+	tr.Git.Repo = repo
+}
+
+var (
+	reRemoteSSH   = regexp.MustCompile(`git@([^:]+):(.+?)(?:\.git)?$`)
+	reRemoteHTTPS = regexp.MustCompile(`https?://([^/]+)/(.+?)(?:\.git)?$`)
+	reGitdirLine  = regexp.MustCompile(`(?m)^gitdir:\s*(.+)$`)
+)
+
+// ResolveRepoID 从 cwd（或其祖先目录）的 .git/config 读取 origin remote，
+// 归一化为小写 host/owner/repo（如 "github.com/owner/repo"）。
+// tilde 折叠路径（converter 展示格式）直接拒绝：Abs 后是相对进程 cwd 的
+// 伪路径，向上定位会误命中 watcher 进程所在仓库 → 返回 nil（→ 私有会话）。
+// 非 git 目录 / 无 origin / URL 无法识别时同样返回 nil。
+func ResolveRepoID(cwd string) *string {
+	if strings.HasPrefix(cwd, "~") {
+		return nil
+	}
+	root := locateGitRoot(cwd)
+	if root == "" {
+		return nil
+	}
+	id := parseRemoteURL(readOriginURL(root))
+	if id == "" {
+		return nil
+	}
+	return &id
+}
+
+// locateGitRoot 自 cwd 向上定位 .git 所在目录；.git 为目录或 worktree 指针
+// 文件均成立。不可读的祖先按 fork 语义仍视为命中（由后续读取失败兜底）。
+func locateGitRoot(start string) string {
+	current, err := filepath.Abs(start)
+	if err != nil {
+		return ""
+	}
+	for {
+		_, statErr := os.Stat(filepath.Join(current, ".git"))
+		if statErr == nil {
+			return current
+		}
+		if !errors.Is(statErr, os.ErrNotExist) && !errors.Is(statErr, os.ErrPermission) {
+			return current // 不可读的 .git 不作为"无仓库"处理（fork locateGitRoot）
+		}
+		parent := filepath.Dir(current)
+		if parent == current {
+			return ""
+		}
+		current = parent
+	}
+}
+
+// readOriginURL 解析 .git（含 worktree 指针 / commondir）定位共享 config，
+// 返回 origin remote 的 URL；任何失败返回空串。
+func readOriginURL(root string) string {
+	gitPath := filepath.Join(root, ".git")
+	gitDir := gitPath
+	if info, err := os.Stat(gitPath); err == nil && !info.IsDir() {
+		// worktree：.git 是文本指针文件（gitdir: <path>）
+		pointer, err := os.ReadFile(gitPath)
+		if err != nil {
+			return ""
+		}
+		m := reGitdirLine.FindSubmatch(pointer)
+		if m == nil {
+			return ""
+		}
+		gitDir = filepath.Join(root, strings.TrimSpace(string(m[1])))
+	}
+	configDir := gitDir
+	if common, err := os.ReadFile(filepath.Join(gitDir, "commondir")); err == nil {
+		if s := strings.TrimSpace(string(common)); s != "" {
+			configDir = filepath.Join(gitDir, s)
+		}
+	}
+	config, err := os.ReadFile(filepath.Join(configDir, "config"))
+	if err != nil {
+		return ""
+	}
+	return originRemoteURL(string(config))
+}
+
+// originRemoteURL 手写 INI 解析（fork readGitRemotes 语义）：逐行找
+// [remote "origin"] 段（其他段头终止当前段），取该段第一个 url = 值。
+func originRemoteURL(config string) string {
+	var inOrigin, haveURL bool
+	var url string
+	for _, raw := range strings.Split(config, "\n") {
+		line := strings.TrimSpace(strings.TrimSuffix(raw, "\r"))
+		if line == "" {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			header := strings.TrimSpace(line[1 : len(line)-1])
+			if strings.HasPrefix(strings.ToLower(header), `remote "`) && strings.HasSuffix(header, `"`) {
+				name := strings.TrimSuffix(strings.TrimPrefix(header[len(`remote "`):], ""), `"`)
+				inOrigin = strings.EqualFold(name, "origin")
+			} else {
+				inOrigin = false
+			}
+			continue
+		}
+		if inOrigin && !haveURL {
+			eq := strings.Index(line, "=")
+			if eq < 0 {
+				continue
+			}
+			if strings.EqualFold(strings.TrimSpace(line[:eq]), "url") {
+				if v := strings.TrimSpace(line[eq+1:]); v != "" {
+					url = v
+					haveURL = true // fork：取到 url 后结束当前段的匹配
+				}
+			}
+		}
+	}
+	return url
+}
+
+// parseRemoteURL 把 SSH / HTTPS remote URL 归一化为小写 host/owner/repo。
+func parseRemoteURL(url string) string {
+	url = strings.TrimSpace(url)
+	if url == "" {
+		return ""
+	}
+	if m := reRemoteSSH.FindStringSubmatch(url); m != nil {
+		return strings.ToLower(m[1] + "/" + m[2])
+	}
+	if m := reRemoteHTTPS.FindStringSubmatch(url); m != nil {
+		return strings.ToLower(m[1] + "/" + m[2])
+	}
+	return ""
+}

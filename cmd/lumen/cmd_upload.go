@@ -1,0 +1,81 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"lumen/internal/redact"
+	"lumen/internal/transcript"
+	"lumen/internal/transcript/claudecode"
+	"lumen/internal/transcript/codex"
+	"lumen/internal/watcher"
+)
+
+// cmdUpload 实现 lumen upload <file>：手动上传单个会话文件
+// （按路径判定来源 → 转换 → 脱敏 → /api/ingest）。
+func cmdUpload(args []string) error {
+	if len(args) != 1 {
+		return errors.New("用法：lumen upload <会话文件路径>")
+	}
+	path := args[0]
+
+	src, err := detectSource(path)
+	if err != nil {
+		return err
+	}
+	host, token, err := requireAuth()
+	if err != nil {
+		return err
+	}
+
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	tr, err := convertBySource(src, data)
+	if err != nil {
+		return fmt.Errorf("转换失败：%v", err)
+	}
+	redact.Redact(tr)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	res, err := watcher.Upload(ctx, host, token, tr, nil)
+	if err != nil {
+		return fmt.Errorf("上传失败：%v", err)
+	}
+
+	fmt.Printf("上传成功：id=%s status=%s\n查看：%s/t/%s\n",
+		res.ID, res.Status, strings.TrimRight(host, "/"), res.ID)
+	return nil
+}
+
+// convertBySource 按来源分发到对应解析器。
+func convertBySource(src transcript.Source, data []byte) (*transcript.UnifiedTranscript, error) {
+	switch src {
+	case transcript.SourceCodex:
+		return codex.Convert(data, codex.Options{})
+	case transcript.SourceClaudeCode:
+		return claudecode.Convert(data, claudecode.Options{})
+	default:
+		return nil, fmt.Errorf("未知来源 %q", src)
+	}
+}
+
+// detectSource 按文件路径判定来源：含 .codex + sessions → Codex；
+// 含 .claude + projects → Claude Code；其余报错。
+func detectSource(path string) (transcript.Source, error) {
+	p := strings.ToLower(filepath.ToSlash(path))
+	switch {
+	case strings.Contains(p, ".codex") && strings.Contains(p, "sessions"):
+		return transcript.SourceCodex, nil
+	case strings.Contains(p, ".claude") && strings.Contains(p, "projects"):
+		return transcript.SourceClaudeCode, nil
+	}
+	return "", errors.New("无法识别来源：路径需位于 .codex/sessions/（Codex）或 .claude/projects/（Claude Code）之下")
+}
