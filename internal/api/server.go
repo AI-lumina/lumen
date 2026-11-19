@@ -30,6 +30,7 @@ func New(d *db.DB, secret string) *Server {
 		r.Group(func(prot chi.Router) {
 			prot.Use(s.requireAuth)
 			prot.Get("/me", s.handleMe)
+			prot.Post("/ingest", s.handleIngest)
 		})
 	})
 	return s
