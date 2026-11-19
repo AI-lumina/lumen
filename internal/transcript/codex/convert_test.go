@@ -30,6 +30,30 @@ func findTool(msgs []transcript.Message, name string) *transcript.Message {
 	return nil
 }
 
+// session_meta 的 git.repository_url 混合大小写 → Git.Repo 必须全小写：
+// watcher 侧 parseRemoteURL 产出小写，服务端 repo id 按 BINARY 比较，
+// 大小写分裂会导致同一仓库两行 + ACL 判断分裂。
+func TestCodexRepoURLLowercased(t *testing.T) {
+	data := []byte(strings.Join([]string{
+		`{"timestamp":"2026-11-19T10:00:00Z","type":"session_meta","payload":{"id":"sess-1","cwd":"/work/x","git":{"branch":"main","repository_url":"git@GitHub.com:Owner/Repo.git"}}}`,
+		`{"timestamp":"2026-11-19T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}`,
+	}, "\n"))
+
+	tr, err := Convert(data, Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if tr.ID != "sess-1" {
+		t.Fatalf("id = %q, want sess-1", tr.ID)
+	}
+	if tr.Git == nil || tr.Git.Repo == nil {
+		t.Fatalf("git.repo missing: %+v", tr.Git)
+	}
+	if *tr.Git.Repo != "github.com/owner/repo" {
+		t.Fatalf("repo = %q, want github.com/owner/repo (lowercased)", *tr.Git.Repo)
+	}
+}
+
 // TestCodexCrud 是 codex-crud.jsonl 的 golden 行为规格：消息序列、shell 工具重建、
 // token_count 聚合与元信息全部按 agentlogs fork 语义核对。
 func TestCodexCrud(t *testing.T) {

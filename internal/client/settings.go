@@ -76,7 +76,8 @@ func LoadSettings() (*Settings, error) {
 	return s, nil
 }
 
-// Save 把 settings 写回 settings.json（自动创建目录）。
+// Save 把 settings 写回 settings.json（自动创建目录）。临时文件 + rename
+// 原子替换：进程中断不会留下截断的 settings.json。
 func (s *Settings) Save() error {
 	dir, err := configDir()
 	if err != nil {
@@ -89,16 +90,27 @@ func (s *Settings) Save() error {
 	if err != nil {
 		return err
 	}
-	return os.WriteFile(filepath.Join(dir, "settings.json"), data, 0o644)
+	path := filepath.Join(dir, "settings.json")
+	tmp := path + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o644); err != nil {
+		return err
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		os.Remove(tmp)
+		return err
+	}
+	return nil
 }
 
 // IsAllowed 判断 repo 是否可上传：
 // 显式条目永远以条目为准；无条目时 denylist 默认允许、allowlist 默认拒绝。
+// mode 按大小写不敏感比较（手改 "Allowlist" 等变体仍识别为 allowlist，
+// 不 fail-open 到 denylist 语义）；未知 mode 按 denylist 处理。
 func (s *Settings) IsAllowed(repoID string) bool {
 	if rs, ok := s.Repos[repoID]; ok {
 		return rs.Allowed
 	}
-	return s.Mode != ModeAllowlist
+	return !strings.EqualFold(s.Mode, ModeAllowlist)
 }
 
 // Allow 把 repo 标记为允许（upsert）并立即落盘。

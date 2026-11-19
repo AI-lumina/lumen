@@ -94,6 +94,72 @@ func TestSettingsAllowDenyRoundtrip(t *testing.T) {
 	}
 }
 
+// mode 大小写变体必须识别为 allowlist（手改配置不应 fail-open 到 denylist
+// 语义）；未知 mode 按 denylist 处理，显式条目始终优先。
+func TestSettingsModeVariants(t *testing.T) {
+	cases := []struct {
+		mode              string
+		wantNoEntry       bool // 无条目时的 IsAllowed
+		wantExplicitAllow bool
+		wantExplicitDeny  bool
+	}{
+		{"denylist", true, true, false},
+		{"allowlist", false, true, false},
+		{"Allowlist", false, true, false},
+		{"allowList", false, true, false},
+		{"ALLOWLIST", false, true, false},
+		{"weird-mode", true, true, false}, // 未知 → denylist 语义
+		{"", true, true, false},
+	}
+	for _, tc := range cases {
+		t.Run("mode="+tc.mode, func(t *testing.T) {
+			s := &Settings{Mode: tc.mode, Repos: map[string]RepoSetting{}}
+			if got := s.IsAllowed("github.com/o/r"); got != tc.wantNoEntry {
+				t.Fatalf("no-entry IsAllowed = %v, want %v", got, tc.wantNoEntry)
+			}
+			s.Repos["github.com/o/r"] = RepoSetting{Allowed: true}
+			if got := s.IsAllowed("github.com/o/r"); got != tc.wantExplicitAllow {
+				t.Fatalf("explicit allow IsAllowed = %v, want %v", got, tc.wantExplicitAllow)
+			}
+			s.Repos["github.com/o/r"] = RepoSetting{Allowed: false}
+			if got := s.IsAllowed("github.com/o/r"); got != tc.wantExplicitDeny {
+				t.Fatalf("explicit deny IsAllowed = %v, want %v", got, tc.wantExplicitDeny)
+			}
+		})
+	}
+}
+
+// Save 走临时文件 + rename：目录里除 settings.json 外不残留 *.tmp / *.new。
+func TestSettingsSaveNoTempLeftovers(t *testing.T) {
+	dir := useConfigDir(t)
+	s, err := LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Allow("github.com/o/r"); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Deny("github.com/x/y"); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range entries {
+		if e.Name() != "settings.json" {
+			t.Fatalf("temp file left behind: %s", e.Name())
+		}
+	}
+	reloaded, err := LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reloaded.IsAllowed("github.com/o/r") != true || reloaded.IsAllowed("github.com/x/y") != false {
+		t.Fatalf("roundtrip semantics broken: %+v", reloaded.Repos)
+	}
+}
+
 func TestLoadSettingsBadJSONIsError(t *testing.T) {
 	dir := useConfigDir(t)
 	if err := os.WriteFile(filepath.Join(dir, "settings.json"), []byte("{not json"), 0o644); err != nil {

@@ -535,16 +535,17 @@ func standardizeModelName(model string) string {
 var reGitSSH = regexp.MustCompile(`git@([^:]+):(.+?)(?:\.git)?$`)
 var reGitHTTPS = regexp.MustCompile(`https?://([^/]+)/(.+?)(?:\.git)?$`)
 
-// parseGitRemoteURL 从 SSH/HTTPS remote URL 提取 host/owner/repo。
+// parseGitRemoteURL 从 SSH/HTTPS remote URL 提取 host/owner/repo（统一小写：
+// 服务端 repo id 按 BINARY 比较，watcher parseRemoteURL 亦产出小写）。
 func parseGitRemoteURL(url string) string {
 	if url == "" {
 		return ""
 	}
 	if m := reGitSSH.FindStringSubmatch(url); m != nil {
-		return m[1] + "/" + m[2]
+		return strings.ToLower(m[1] + "/" + m[2])
 	}
 	if m := reGitHTTPS.FindStringSubmatch(url); m != nil {
-		return m[1] + "/" + m[2]
+		return strings.ToLower(m[1] + "/" + m[2])
 	}
 	return ""
 }

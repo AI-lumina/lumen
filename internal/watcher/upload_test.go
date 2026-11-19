@@ -157,6 +157,86 @@ func TestUploadFillsRepoFromGitConfig(t *testing.T) {
 	}
 }
 
+// chdirGitTree 造一个带 origin remote 的 git 树并把测试进程 chdir 进其深层
+// 子目录，用于验证 tilde / 相对路径不会向上误命中仓库（Important 1 回归钉）。
+func chdirGitTree(t *testing.T) {
+	t.Helper()
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	config := "[remote \"origin\"]\n\turl = git@github.com:Owner/Repo.git\n"
+	if err := os.WriteFile(filepath.Join(dir, ".git", "config"), []byte(config), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	inner := filepath.Join(dir, "deep", "nested")
+	if err := os.MkdirAll(inner, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Chdir(inner)
+}
+
+// tilde 折叠的 cwd 绝不能参与 repo 归属：Abs 后会落在进程 cwd 附近，向上找
+// .git 会命中 watcher 进程所在仓库 → 本应私有的会话被归到错误仓库。
+func TestUploadTildeCwdStaysPrivate(t *testing.T) {
+	chdirGitTree(t)
+
+	var gotRepo *string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_ = r.ParseMultipartForm(16 << 20)
+		var got transcript.UnifiedTranscript
+		if err := json.Unmarshal([]byte(r.FormValue("unifiedTranscript")), &got); err != nil {
+			t.Errorf("decode transcript: %v", err)
+		}
+		if got.Git != nil {
+			gotRepo = got.Git.Repo
+		}
+		_, _ = w.Write([]byte(`{"id":"x","status":"created"}`))
+	}))
+	defer srv.Close()
+
+	cwd := "~/work/secret"
+	tr := &transcript.UnifiedTranscript{
+		V:        1,
+		ID:       "sess-1",
+		Source:   transcript.SourceClaudeCode,
+		Git:      &transcript.GitContext{},
+		Cwd:      &cwd,
+		Messages: []transcript.Message{{Type: transcript.MsgUser, Text: "hi"}},
+	}
+	if _, err := Upload(context.Background(), srv.URL, "tok", tr, nil); err != nil {
+		t.Fatal(err)
+	}
+	if gotRepo != nil {
+		t.Fatalf("tilde cwd must stay private, got repo %q", *gotRepo)
+	}
+}
+
+// ResolveRepoID 直接拒绝 tilde 路径（settings 过滤等调用方同样受保护）。
+func TestResolveRepoIDTildeReturnsNil(t *testing.T) {
+	chdirGitTree(t)
+	if got := ResolveRepoID("~/work/secret"); got != nil {
+		t.Fatalf("tilde cwd: got %q, want nil", *got)
+	}
+	if got := ResolveRepoID("~"); got != nil {
+		t.Fatalf("bare tilde: got %q, want nil", *got)
+	}
+}
+
+// converter 产出的 repo（codex repository_url）经 fillGitRepo 时统一小写，
+// 与 watcher parseRemoteURL 的输出对齐，避免服务端 UNIQUE BINARY 分裂。
+func TestFillGitRepoNormalizesRepoCase(t *testing.T) {
+	tr := &transcript.UnifiedTranscript{
+		ID:  "sess-1",
+		Git: &transcript.GitContext{Repo: strPtr("GitHub.com/Owner/Repo")},
+		Cwd: strPtr("/work/x"),
+	}
+	fillGitRepo(tr)
+	if tr.Git.Repo == nil || *tr.Git.Repo != "github.com/owner/repo" {
+		t.Fatalf("repo = %v, want github.com/owner/repo", tr.Git.Repo)
+	}
+}
+
 // ResolveRepoID：SSH/HTTPS URL 归一化（小写 host/owner/repo，去 .git 后缀）；
 // 无 origin / 非 git 目录返回 nil。
 func TestResolveRepoID(t *testing.T) {

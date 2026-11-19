@@ -212,8 +212,11 @@ func processReady(ctx context.Context, cfg Config, store *LocalStore, f Discover
 	cfg.logf("uploaded %s [%s] id=%s status=%s (%d messages)",
 		filepath.Base(f.Path), f.Source, res.ID, res.Status, tr.MessageCount)
 
-	// commit 回读与上报（sha 去重幂等；失败则返回错误 → 本轮不记指纹，下轮连同重传一起重试）
-	if err := scanAndReportCommits(ctx, cfg, store, f); err != nil {
+	// commit 回读与上报（sha 去重幂等；失败则返回错误 → 本轮不记指纹，下轮连同重传一起重试）。
+	// transcript_id 用 tr.ID（上传体里的会话 id，前面已兜底为 f.SessionID），
+	// 服务端按它回链 ingest 行——文件名推断 id 与 converter 兜底 id（codex 无
+	// session_meta 时 codex-<ts>）可能不同，用错会永久 404 重试。
+	if err := scanAndReportCommits(ctx, cfg, store, f, tr.ID); err != nil {
 		return fmt.Errorf("commit-track: %w", err)
 	}
 	return nil
@@ -257,7 +260,8 @@ func convert(f DiscoveredFile, data []byte) (*transcript.UnifiedTranscript, erro
 }
 
 // scanAndReportCommits 从会话文件回读 commit 并上报（按来源分发）。
-func scanAndReportCommits(ctx context.Context, cfg Config, store *LocalStore, f DiscoveredFile) error {
+// sessionID 是上传体的会话 id（tr.ID），与服务端 ingest 行对齐。
+func scanAndReportCommits(ctx context.Context, cfg Config, store *LocalStore, f DiscoveredFile, sessionID string) error {
 	var commits []Commit
 	var err error
 	switch f.Source {
@@ -273,7 +277,7 @@ func scanAndReportCommits(ctx context.Context, cfg Config, store *LocalStore, f 
 	if len(commits) == 0 {
 		return nil
 	}
-	return ReportCommits(ctx, cfg.ServerURL, cfg.Token, f.SessionID, f.Cwd, commits, store)
+	return ReportCommits(ctx, cfg.ServerURL, cfg.Token, sessionID, f.Cwd, commits, store)
 }
 
 // openStateStore 打开本地状态库（指纹 + commit sha）。

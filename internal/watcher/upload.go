@@ -96,12 +96,17 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 }
 
 // fillGitRepo 在 tr.Git.Repo 缺失时按 tr.Cwd 解析 origin 归一化 repo id。
-// 解析不到（非 git / 无 origin / cwd 为 ~ 格式）保持空 → 服务端按私有会话处理。
+// converter 已带的 repo 值统一小写（与服务端 UNIQUE BINARY 比较对齐，覆盖
+// 未来 converter 路径）；tilde 折叠的 cwd 不参与归属（ResolveRepoID 拒绝，
+// 否则 Abs 后相对进程 cwd 向上找 .git 会误命中 watcher 所在仓库）→ 保持
+// 空 → 服务端按私有会话处理。
 func fillGitRepo(tr *transcript.UnifiedTranscript) {
 	if tr == nil {
 		return
 	}
 	if tr.Git != nil && tr.Git.Repo != nil && *tr.Git.Repo != "" {
+		lowered := strings.ToLower(*tr.Git.Repo)
+		tr.Git.Repo = &lowered
 		return
 	}
 	if tr.Cwd == nil || *tr.Cwd == "" {
@@ -125,8 +130,13 @@ var (
 
 // ResolveRepoID 从 cwd（或其祖先目录）的 .git/config 读取 origin remote，
 // 归一化为小写 host/owner/repo（如 "github.com/owner/repo"）。
-// 非 git 目录 / 无 origin / URL 无法识别时返回 nil（→ 私有会话）。
+// tilde 折叠路径（converter 展示格式）直接拒绝：Abs 后是相对进程 cwd 的
+// 伪路径，向上定位会误命中 watcher 进程所在仓库 → 返回 nil（→ 私有会话）。
+// 非 git 目录 / 无 origin / URL 无法识别时同样返回 nil。
 func ResolveRepoID(cwd string) *string {
+	if strings.HasPrefix(cwd, "~") {
+		return nil
+	}
 	root := locateGitRoot(cwd)
 	if root == "" {
 		return nil
