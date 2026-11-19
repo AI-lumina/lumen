@@ -86,8 +86,8 @@ func (d *DB) ListVisibleTranscripts(userID string, repoID *string, cursor string
 	q := `SELECT ` + transcriptCols + `, u.username
 		FROM transcripts t
 		JOIN users u ON u.id = t.user_id
-		WHERE ` + transcriptCanSeeSQL
-	args := canSeeArgs(userID)
+		WHERE ` + TranscriptCanSeeSQL
+	args := CanSeeArgs(userID)
 	if repoID != nil {
 		q += ` AND t.repo_id = ?`
 		args = append(args, *repoID)
@@ -121,11 +121,11 @@ func (d *DB) ListVisibleTranscripts(userID string, repoID *string, cursor string
 
 // GetTranscriptForUser 按 CanSee 谓词取单条 transcript；不可见/不存在均返回 ErrNotFound。
 func (d *DB) GetTranscriptForUser(userID, rowID string) (*TranscriptRow, error) {
-	args := append([]any{rowID}, canSeeArgs(userID)...)
+	args := append([]any{rowID}, CanSeeArgs(userID)...)
 	row := d.QueryRow(`SELECT `+transcriptCols+`, u.username
 		FROM transcripts t
 		JOIN users u ON u.id = t.user_id
-		WHERE t.id = ? AND `+transcriptCanSeeSQL+` LIMIT 1`, args...)
+		WHERE t.id = ? AND `+TranscriptCanSeeSQL+` LIMIT 1`, args...)
 	return scanTranscriptRowWithUser(row.Scan)
 }
 
@@ -142,8 +142,8 @@ func (d *DB) ListVisibleRepos(userID string) ([]RepoRow, error) {
 	rows, err := d.Query(`SELECT r.id, r.repo, r.last_activity, r.created_at
 		FROM repos r
 		WHERE EXISTS (SELECT 1 FROM transcripts t
-			WHERE t.repo_id = r.id AND `+transcriptCanSeeSQL+`)
-		ORDER BY r.last_activity DESC, r.created_at DESC`, canSeeArgs(userID)...)
+			WHERE t.repo_id = r.id AND `+TranscriptCanSeeSQL+`)
+		ORDER BY r.last_activity DESC, r.created_at DESC`, CanSeeArgs(userID)...)
 	if err != nil {
 		return nil, err
 	}

@@ -1,10 +1,16 @@
 package api
 
 import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
+	"mime/multipart"
 	"net/http"
 	"net/http/httptest"
+	"net/textproto"
 	"os"
 	"path/filepath"
 	"strings"
@@ -81,10 +87,10 @@ func loginAs(t *testing.T, ts *httptest.Server, u *db.User) string {
 	return token
 }
 
-// authedGet 带 Bearer 发 GET，返回 (status, body)。
-func authedGet(t *testing.T, ts *httptest.Server, token, path string) (int, string) {
+// authedDo 带 Bearer 发任意方法请求，返回 (status, body, headers)。
+func authedDo(t *testing.T, ts *httptest.Server, method, token, path string) (int, []byte, http.Header) {
 	t.Helper()
-	req, err := http.NewRequest(http.MethodGet, ts.URL+path, nil)
+	req, err := http.NewRequest(method, ts.URL+path, nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -94,16 +100,18 @@ func authedGet(t *testing.T, ts *httptest.Server, token, path string) (int, stri
 		t.Fatal(err)
 	}
 	defer resp.Body.Close()
-	buf := make([]byte, 0, 4096)
-	tmp := make([]byte, 4096)
-	for {
-		n, err := resp.Body.Read(tmp)
-		buf = append(buf, tmp[:n]...)
-		if err != nil {
-			break
-		}
+	body, err := io.ReadAll(resp.Body)
+	if err != nil {
+		t.Fatal(err)
 	}
-	return resp.StatusCode, string(buf)
+	return resp.StatusCode, body, resp.Header
+}
+
+// authedGet 带 Bearer 发 GET，返回 (status, body)。
+func authedGet(t *testing.T, ts *httptest.Server, token, path string) (int, string) {
+	t.Helper()
+	code, body, _ := authedDo(t, ts, http.MethodGet, token, path)
+	return code, string(body)
 }
 
 type listTranscriptsResp struct {
@@ -276,5 +284,138 @@ func TestListTranscriptsACL(t *testing.T) {
 	code, _ = authedGet(t, ts, otherTok, "/api/transcripts/no-such-id")
 	if code != 404 {
 		t.Fatalf("unknown detail want 404, got %d", code)
+	}
+}
+
+// ---- Task 7：blob 服务 + 引用 ACL ----
+
+// ingestBodyWithBlob 构造 multipart ingest 请求体；blobSHA 非空时随传 blob 文件
+// （Content-Type 固定 image/png，供 media_type 断言）。
+func ingestBodyWithBlob(t *testing.T, raw, blobSHA string, content []byte) (*bytes.Buffer, string) {
+	t.Helper()
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	sum := sha256.Sum256([]byte(raw))
+	mw.WriteField("sha256", hex.EncodeToString(sum[:]))
+	mw.WriteField("unifiedTranscript", raw)
+	if blobSHA != "" {
+		h := textproto.MIMEHeader{}
+		h.Set("Content-Disposition", fmt.Sprintf(`form-data; name="blob:%s"; filename="p.png"`, blobSHA))
+		h.Set("Content-Type", "image/png")
+		fw, err := mw.CreatePart(h)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fw.Write(content); err != nil {
+			t.Fatal(err)
+		}
+	}
+	mw.Close()
+	return &buf, mw.FormDataContentType()
+}
+
+func TestBlobServingAndRefACL(t *testing.T) {
+	s, ts := newTestServer(t)
+	createPasswordUser(t, s, "admin", testUserPassword) // 第一个用户 = admin
+	userA := mustCreateUser(t, s, "usera")
+	userB := mustCreateUser(t, s, "userb")
+
+	content := []byte("lumen blob payload X")
+	blobSum := sha256.Sum256(content)
+	blobSHA := hex.EncodeToString(blobSum[:])
+	raw := fmt.Sprintf(`{"v":1,"id":"sess-blob","source":"codex","timestamp":"2026-11-19T10:00:00Z",
+		"model":null,"cwd":null,"git":null,"blendedTokens":0,"costUsd":0,"messageCount":1,"toolCount":0,
+		"userMessageCount":1,"filesChanged":0,"linesAdded":0,"linesRemoved":0,
+		"tokenUsage":{"inputTokens":0,"cachedInputTokens":0,"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":0},
+		"messages":[{"type":"user","images":[{"sha256":"%s","mediaType":"image/png"}]}]}`, blobSHA)
+
+	// userA 上传引用 blob X 的 transcript 并随传 blob X → created
+	tokA := loginAs(t, ts, userA)
+	body, ctype := ingestBodyWithBlob(t, raw, blobSHA, content)
+	resp := postIngest(t, ts.URL, tokA, body, ctype)
+	var out struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if out.Status != "created" {
+		t.Fatalf("userA ingest: %q", out.Status)
+	}
+
+	// userB（无 ACL）GET/HEAD → 403
+	tokB := loginAs(t, ts, userB)
+	code, got, _ := authedDo(t, ts, http.MethodGet, tokB, "/api/blobs/"+blobSHA)
+	if code != 403 {
+		t.Fatalf("userB GET blob want 403, got %d", code)
+	}
+	code, _, _ = authedDo(t, ts, http.MethodHead, tokB, "/api/blobs/"+blobSHA)
+	if code != 403 {
+		t.Fatalf("userB HEAD blob want 403, got %d", code)
+	}
+
+	// admin GET → 200 且逐字节一致、Content-Type 为存储的 media_type
+	adminTok := login(t, ts, "admin", testUserPassword)
+	code, got, hdr := authedDo(t, ts, http.MethodGet, adminTok, "/api/blobs/"+blobSHA)
+	if code != 200 {
+		t.Fatalf("admin GET blob want 200, got %d", code)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("admin blob content mismatch: %q", got)
+	}
+	if ct := hdr.Get("Content-Type"); ct != "image/png" {
+		t.Fatalf("admin blob content-type = %q, want image/png", ct)
+	}
+	// admin HEAD → 200 无 body
+	code, got, _ = authedDo(t, ts, http.MethodHead, adminTok, "/api/blobs/"+blobSHA)
+	if code != 200 || len(got) != 0 {
+		t.Fatalf("admin HEAD blob: status=%d bodyLen=%d", code, len(got))
+	}
+	// owner userA GET → 200
+	code, got, _ = authedDo(t, ts, http.MethodGet, tokA, "/api/blobs/"+blobSHA)
+	if code != 200 || !bytes.Equal(got, content) {
+		t.Fatalf("owner GET blob: status=%d match=%v", code, bytes.Equal(got, content))
+	}
+
+	// userB 二次 ingest 引用 X 不随传 → 403 blob_forbidden（checkBlobRefs ACL 化）
+	body2, ctype2 := ingestBodyWithBlob(t, raw, "", nil)
+	resp2 := postIngest(t, ts.URL, tokB, body2, ctype2)
+	var errOut struct {
+		Error string `json:"error"`
+	}
+	json.NewDecoder(resp2.Body).Decode(&errOut)
+	resp2.Body.Close()
+	if resp2.StatusCode != 403 || errOut.Error != "blob_forbidden" {
+		t.Fatalf("userB ref-only ingest: status=%d err=%q", resp2.StatusCode, errOut.Error)
+	}
+	// 未落任何 blob 文件 / 未建行
+	if err := s.DB.QueryRow(`SELECT 1 FROM transcripts WHERE user_id=?`, userB.ID).Scan(new(int)); err == nil {
+		t.Fatal("forbidden ingest should not create transcript row")
+	}
+
+	// userB 随传 blob X → 允许（自含引用校验通过），且此后 userB 可见该 blob
+	body3, ctype3 := ingestBodyWithBlob(t, raw, blobSHA, content)
+	resp3 := postIngest(t, ts.URL, tokB, body3, ctype3)
+	var out3 struct {
+		Status string `json:"status"`
+	}
+	json.NewDecoder(resp3.Body).Decode(&out3)
+	resp3.Body.Close()
+	if resp3.StatusCode != 200 || out3.Status != "created" {
+		t.Fatalf("userB ingest with blob: status=%d body=%+v", resp3.StatusCode, out3)
+	}
+	code, got, _ = authedDo(t, ts, http.MethodGet, tokB, "/api/blobs/"+blobSHA)
+	if code != 200 || !bytes.Equal(got, content) {
+		t.Fatalf("userB GET blob after attach: status=%d match=%v", code, bytes.Equal(got, content))
+	}
+
+	// 未知合法 sha → 404；非法 sha → 404
+	code, _, _ = authedDo(t, ts, http.MethodGet, adminTok, "/api/blobs/"+strings.Repeat("ab", 32))
+	if code != 404 {
+		t.Fatalf("unknown sha want 404, got %d", code)
+	}
+	code, _, _ = authedDo(t, ts, http.MethodGet, adminTok, "/api/blobs/not-a-sha")
+	if code != 404 {
+		t.Fatalf("malformed sha want 404, got %d", code)
 	}
 }

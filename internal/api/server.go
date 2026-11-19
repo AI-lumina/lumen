@@ -33,6 +33,8 @@ func New(d *db.DB, secret string) *Server {
 			prot.Get("/repos", s.handleListRepos)
 			prot.Get("/transcripts", s.handleListTranscripts)
 			prot.Get("/transcripts/{id}", s.handleGetTranscript)
+			prot.Get("/blobs/{sha}", s.handleBlobServe)
+			prot.Head("/blobs/{sha}", s.handleBlobServe)
 			prot.Post("/ingest", s.handleIngest)
 			prot.Post("/commit-track", s.handleCommitTrack)
 			prot.Group(func(admin chi.Router) {
