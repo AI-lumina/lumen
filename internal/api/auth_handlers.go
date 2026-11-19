@@ -1,0 +1,85 @@
+package api
+
+import (
+	"encoding/json"
+	"net/http"
+	"time"
+
+	"lumen/internal/auth"
+	"lumen/internal/db"
+)
+
+func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		Username string `json:"username"`
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Username == "" {
+		http.Error(w, `{"error":"bad_request"}`, 400)
+		return
+	}
+	user, err := s.DB.GetUserByLogin(in.Username)
+	if err != nil || user.PasswordHash == nil || !auth.VerifyPassword(*user.PasswordHash, in.Password) {
+		http.Error(w, `{"error":"invalid_credentials"}`, 401)
+		return
+	}
+	token, err := auth.CreateSession(s.DB, user.ID, 30*24*time.Hour)
+	if err != nil {
+		http.Error(w, `{"error":"internal"}`, 500)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{Name: "lumen_session", Value: token, Path: "/",
+		HttpOnly: true, MaxAge: 30 * 24 * 3600, SameSite: http.SameSiteLaxMode})
+	writeJSON(w, 200, map[string]any{"token": token, "user": publicUser(user)})
+}
+
+func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
+	// M1：客户端直接丢弃 token；服务端清除 cookie 即可
+	http.SetCookie(w, &http.Cookie{Name: "lumen_session", Value: "", Path: "/", MaxAge: -1})
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, 200, map[string]any{"user": publicUser(UserFrom(r))})
+}
+
+func (s *Server) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
+	dk, err := auth.IssueDeviceCode(s.DB, 10*time.Minute)
+	if err != nil {
+		http.Error(w, `{"error":"internal"}`, 500)
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"device_code": dk.DeviceCode, "user_code": dk.UserCode,
+		"verification_uri": dk.VerificationURL, "interval": 5,
+	})
+}
+
+func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
+	var in struct {
+		DeviceCode string `json:"device_code"`
+	}
+	json.NewDecoder(r.Body).Decode(&in)
+	token, err := auth.PollDeviceToken(s.DB, in.DeviceCode)
+	switch err {
+	case nil:
+		writeJSON(w, 200, map[string]any{"token": token})
+	case auth.ErrDevicePending:
+		writeJSON(w, 400, map[string]any{"error": "authorization_pending"})
+	case auth.ErrDeviceDenied:
+		writeJSON(w, 400, map[string]any{"error": "access_denied"})
+	default:
+		writeJSON(w, 400, map[string]any{"error": "expired_token"})
+	}
+}
+
+func publicUser(u *db.User) map[string]any {
+	return map[string]any{"id": u.ID, "username": u.Username,
+		"displayName": u.DisplayName, "email": u.Email, "role": u.Role}
+}
+
+func writeJSON(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(v)
+}
