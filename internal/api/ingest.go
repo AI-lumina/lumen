@@ -17,52 +17,61 @@ import (
 	"lumen/internal/transcript"
 )
 
+const maxIngestBody = 128 << 20 // multipart 总量上限（含 blob 文件）
+
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
+	r.Body = http.MaxBytesReader(w, r.Body, maxIngestBody)
 	if err := r.ParseMultipartForm(64 << 20); err != nil {
-		http.Error(w, `{"error":"bad_multipart"}`, 400)
+		var mbe *http.MaxBytesError
+		if errors.As(err, &mbe) {
+			writeErr(w, 413, "body_too_large")
+			return
+		}
+		writeErr(w, 400, "bad_multipart")
 		return
 	}
 	raw := r.FormValue("unifiedTranscript")
 	declared := r.FormValue("sha256")
 	if raw == "" || declared == "" {
-		http.Error(w, `{"error":"missing_fields"}`, 400)
+		writeErr(w, 400, "missing_fields")
 		return
 	}
 	sum := sha256.Sum256([]byte(raw))
 	if hex.EncodeToString(sum[:]) != declared {
-		http.Error(w, `{"error":"sha256_mismatch"}`, 400)
+		writeErr(w, 400, "sha256_mismatch")
 		return
 	}
 	var tr transcript.UnifiedTranscript
 	if err := json.Unmarshal([]byte(raw), &tr); err != nil {
-		http.Error(w, `{"error":"invalid_transcript"}`, 400)
-		return
-	}
-
-	repoID, err := s.upsertRepo(tr.Git)
-	if err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 400, "invalid_transcript")
 		return
 	}
 
 	now := time.Now().UnixMilli()
 	tx, err := s.DB.Begin()
 	if err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	defer tx.Rollback()
 
+	// repo upsert 与 transcript 写入同一事务：无 TOCTOU，回滚不残留孤儿 repo
+	repoID, err := upsertRepo(tx, tr.Git)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+
 	// blob 预检：请求引用但未随传的 sha，必须已可访问（M1：已存在即可，M2 接 ACL）
 	if err := checkBlobRefs(tx, r); err != nil {
-		http.Error(w, `{"error":"`+err.Error()+`"}`, 403)
+		writeErr(w, 403, err.Error())
 		return
 	}
 	for key := range r.MultipartForm.File {
 		// key 形如 "blob:<sha256>"；写 blob 文件 + 记录
 		if err := s.storeBlobFromFile(r, key, tx); err != nil {
-			http.Error(w, `{"error":"blob_store"}`, 400)
+			writeErr(w, 400, "blob_store")
 			return
 		}
 	}
@@ -72,7 +81,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	err = tx.QueryRow(`SELECT id, sha256 FROM transcripts WHERE user_id=? AND transcript_id=?`,
 		user.ID, tr.ID).Scan(&existingID, &existingSHA)
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	if err == nil && existingSHA == declared {
@@ -104,34 +113,38 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		tr.TokenUsage.InputTokens, tr.TokenUsage.CachedInputTokens, tr.TokenUsage.OutputTokens,
 		tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, now, now)
 	if err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	// 完整 transcript JSON 落盘（内容寻址存储）
 	if err := s.storeTranscriptJSON(id, user.ID, raw); err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	if err := tx.Commit(); err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"id": id, "status": status})
 }
 
-func (s *Server) upsertRepo(git *transcript.GitContext) (*string, error) {
+// upsertRepo 在事务内 upsert repo 并返回其 id（git 无 repo 信息时返回 nil）。
+// INSERT..ON CONFLICT 消除并发首写同一 repo 的 TOCTOU，再 SELECT 取实际行 id。
+func upsertRepo(tx *sql.Tx, git *transcript.GitContext) (*string, error) {
 	if git == nil || git.Repo == nil || *git.Repo == "" {
 		return nil, nil
 	}
-	var id string
-	err := s.DB.QueryRow(`SELECT id FROM repos WHERE repo=?`, *git.Repo).Scan(&id)
-	if errors.Is(err, sql.ErrNoRows) {
-		id = db.NewID()
-		now := time.Now().UnixMilli()
-		_, err = s.DB.Exec(`INSERT INTO repos (id, repo, last_activity, created_at) VALUES (?,?,?,?)`,
-			id, *git.Repo, now, now)
+	now := time.Now().UnixMilli()
+	if _, err := tx.Exec(`INSERT INTO repos (id, repo, last_activity, created_at) VALUES (?,?,?,?)
+		ON CONFLICT(repo) DO UPDATE SET last_activity=excluded.last_activity`,
+		db.NewID(), *git.Repo, now, now); err != nil {
+		return nil, err
 	}
-	return &id, err
+	var id string
+	if err := tx.QueryRow(`SELECT id FROM repos WHERE repo=?`, *git.Repo).Scan(&id); err != nil {
+		return nil, err
+	}
+	return &id, nil
 }
 
 func checkBlobRefs(tx *sql.Tx, r *http.Request) error {

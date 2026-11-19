@@ -8,6 +8,8 @@ import (
 	"io"
 	"mime/multipart"
 	"net/http"
+	"os"
+	"path/filepath"
 	"testing"
 )
 
@@ -140,5 +142,82 @@ func TestIngestRequiresAuth(t *testing.T) {
 	defer resp.Body.Close()
 	if resp.StatusCode != 401 {
 		t.Fatalf("want 401, got %d", resp.StatusCode)
+	}
+}
+
+func TestIngestBlobUpload(t *testing.T) {
+	s, tsrv := newTestServer(t)
+	createPasswordUser(t, s, "alice", "pw123456")
+	token := login(t, tsrv, "alice", "pw123456")
+
+	content := []byte("lumen blob payload")
+	blobSum := sha256.Sum256(content)
+	blobSHA := hex.EncodeToString(blobSum[:])
+	trSum := sha256.Sum256([]byte(sampleTranscript))
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	mw.WriteField("sha256", hex.EncodeToString(trSum[:]))
+	mw.WriteField("unifiedTranscript", sampleTranscript)
+	fw, err := mw.CreateFormFile("blob:"+blobSHA, "payload.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fw.Write(content); err != nil {
+		t.Fatal(err)
+	}
+	mw.Close()
+
+	resp := postIngest(t, tsrv.URL, token, &buf, mw.FormDataContentType())
+	var out struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if out.Status != "created" {
+		t.Fatalf("status: %q", out.Status)
+	}
+
+	// blob 文件落盘且内容一致
+	got, err := os.ReadFile(filepath.Join(s.BlobDir, "blobs", blobSHA))
+	if err != nil {
+		t.Fatalf("blob file missing: %v", err)
+	}
+	if !bytes.Equal(got, content) {
+		t.Fatalf("blob content mismatch: %q", got)
+	}
+	// blobs 表有记录
+	var size int
+	if err := s.DB.QueryRow(`SELECT size FROM blobs WHERE sha256=?`, blobSHA).Scan(&size); err != nil {
+		t.Fatalf("blobs row missing: %v", err)
+	}
+	if size != len(content) {
+		t.Fatalf("blobs size = %d, want %d", size, len(content))
+	}
+}
+
+func TestIngestBlobShaMismatch(t *testing.T) {
+	s, tsrv := newTestServer(t)
+	createPasswordUser(t, s, "alice", "pw123456")
+	token := login(t, tsrv, "alice", "pw123456")
+
+	trSum := sha256.Sum256([]byte(sampleTranscript))
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	mw.WriteField("sha256", hex.EncodeToString(trSum[:]))
+	mw.WriteField("unifiedTranscript", sampleTranscript)
+	fw, _ := mw.CreateFormFile("blob:deadbeef", "payload.bin")
+	fw.Write([]byte("different content"))
+	mw.Close()
+
+	resp := postIngest(t, tsrv.URL, token, &buf, mw.FormDataContentType())
+	defer resp.Body.Close()
+	if resp.StatusCode != 400 {
+		t.Fatalf("want 400, got %d", resp.StatusCode)
+	}
+	// 未落任何文件
+	if _, err := os.Stat(filepath.Join(s.BlobDir, "blobs", "deadbeef")); !os.IsNotExist(err) {
+		t.Fatalf("blob deadbeef should not exist, err=%v", err)
 	}
 }

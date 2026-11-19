@@ -10,22 +10,23 @@ import (
 )
 
 func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var in struct {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Username == "" {
-		http.Error(w, `{"error":"bad_request"}`, 400)
+		writeErr(w, 400, "bad_request")
 		return
 	}
 	user, err := s.DB.GetUserByLogin(in.Username)
 	if err != nil || user.PasswordHash == nil || !auth.VerifyPassword(*user.PasswordHash, in.Password) {
-		http.Error(w, `{"error":"invalid_credentials"}`, 401)
+		writeErr(w, 401, "invalid_credentials")
 		return
 	}
 	token, err := auth.CreateSession(s.DB, user.ID, 30*24*time.Hour)
 	if err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	http.SetCookie(w, &http.Cookie{Name: "lumen_session", Value: token, Path: "/",
@@ -46,7 +47,7 @@ func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
 	dk, err := auth.IssueDeviceCode(s.DB, 10*time.Minute)
 	if err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	writeJSON(w, 200, map[string]any{
@@ -56,6 +57,7 @@ func (s *Server) handleDeviceCode(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleDeviceToken(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var in struct {
 		DeviceCode string `json:"device_code"`
 	}
@@ -83,3 +85,13 @@ func writeJSON(w http.ResponseWriter, code int, v any) {
 	w.WriteHeader(code)
 	json.NewEncoder(w).Encode(v)
 }
+
+// writeErr 统一错误响应：application/json + {"error":"..."}。
+func writeErr(w http.ResponseWriter, code int, errCode string) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	json.NewEncoder(w).Encode(map[string]string{"error": errCode})
+}
+
+// maxJSONBody 是 JSON 端点（login/device/commit-track）的请求体上限。
+const maxJSONBody = 1 << 20

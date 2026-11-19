@@ -12,6 +12,7 @@ import (
 
 func (s *Server) handleCommitTrack(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var in struct {
 		TranscriptID string `json:"transcript_id"`
 		RepoPath     string `json:"repo_path"`
@@ -22,17 +23,17 @@ func (s *Server) handleCommitTrack(w http.ResponseWriter, r *http.Request) {
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil ||
 		in.TranscriptID == "" || in.RepoPath == "" || in.Timestamp == "" {
-		http.Error(w, `{"error":"bad_request"}`, 400)
+		writeErr(w, 400, "bad_request")
 		return
 	}
 	var rowID string
 	err := s.DB.QueryRow(`SELECT id FROM transcripts WHERE user_id=? AND transcript_id=?`,
 		user.ID, in.TranscriptID).Scan(&rowID)
 	if errors.Is(err, sql.ErrNoRows) {
-		http.Error(w, `{"error":"not_found"}`, 404)
+		writeErr(w, 404, "not_found")
 		return
 	} else if err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	ts, err := time.Parse(time.RFC3339, in.Timestamp)
@@ -44,7 +45,7 @@ func (s *Server) handleCommitTrack(w http.ResponseWriter, r *http.Request) {
 		db.NewID(), rowID, in.RepoPath, in.CommitSha, in.CommitTitle, in.Branch,
 		ts.UnixMilli(), time.Now().UnixMilli())
 	if err != nil {
-		http.Error(w, `{"error":"internal"}`, 500)
+		writeErr(w, 500, "internal")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"ok": true})

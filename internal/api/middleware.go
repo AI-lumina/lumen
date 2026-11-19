@@ -23,12 +23,12 @@ func (s *Server) requireAuth(next http.Handler) http.Handler {
 			}
 		}
 		if token == "" {
-			http.Error(w, `{"error":"unauthorized"}`, 401)
+			writeErr(w, 401, "unauthorized")
 			return
 		}
 		user, err := auth.ValidateSession(s.DB, token)
 		if err != nil {
-			http.Error(w, `{"error":"unauthorized"}`, 401)
+			writeErr(w, 401, "unauthorized")
 			return
 		}
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), userKey, user)))
@@ -52,7 +52,7 @@ func UserFrom(r *http.Request) *db.User {
 func (s *Server) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if UserFrom(r).Role != "admin" {
-			http.Error(w, `{"error":"forbidden"}`, 403)
+			writeErr(w, 403, "forbidden")
 			return
 		}
 		next.ServeHTTP(w, r)
