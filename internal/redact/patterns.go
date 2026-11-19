@@ -1,0 +1,98 @@
+// Package redact 对 UnifiedTranscript 做两层脱敏：
+//
+//  1. 敏感文件（.env / 私钥 / 云凭证等）：Read/Write/Edit/Bash 触及时整段遮蔽（保留空白）；
+//  2. 密钥正则（AI 供应商 token、云平台凭证、URI 内嵌凭证等）：全树等长替换为 '*'，
+//     保留 JSON 结构字符与空白，保证替换后的 JSON 仍可解析。
+//
+// 模式来源：agentlogs fork 的 redact-sensitive-files.ts（文件规则照抄）与
+// secret-patterns.ts（1648 条中精选 26 条高频，见下方 secretPatterns）。
+package redact
+
+import "regexp"
+
+// 精选高频密钥模式（RE2 语法，无 lookahead/lookbehind）。
+// 逐条对照 agentlogs secret-patterns.ts；与原库的差异：
+//   - 长度锚定放宽为下界（ghp_/gho_/ghr_/xoxb-/xoxp-）：脱敏宁可多遮不可漏遮，
+//     且 ContainsSecret/等长替换语义下不会引入 JSON 结构破坏；
+//   - Private Key 块增加 ECDSA 变体。
+//
+// 应用顺序即切片顺序：具体前缀（sk-ant-/sk-proj-）在泛化模式（sk-）之前，
+// 等长替换后的 '*' 不在任何 token 字符类中，重复应用幂等。
+var secretPatterns = []*regexp.Regexp{
+	// AI 供应商
+	regexp.MustCompile(`sk-ant-[a-zA-Z0-9\-_]{20,}`),  // Anthropic
+	regexp.MustCompile(`sk-proj-[a-zA-Z0-9\-_]{20,}`), // OpenAI project key
+	regexp.MustCompile(`sk-[a-zA-Z0-9]{20,}`),         // OpenAI
+	regexp.MustCompile(`AIza[0-9a-z\-_]{35}`),         // Google API key
+	regexp.MustCompile(`hf_[a-zA-Z0-9]{34,}`),         // HuggingFace
+	// GitHub / GitLab
+	regexp.MustCompile(`github_pat_[0-9a-zA-Z_]{20,}`), // fine-grained PAT
+	regexp.MustCompile(`ghp_[0-9a-zA-Z]{36,}`),         // classic PAT
+	regexp.MustCompile(`gho_[0-9a-zA-Z]{36,}`),         // OAuth token
+	regexp.MustCompile(`ghr_[0-9a-zA-Z]{40,}`),         // refresh token
+	regexp.MustCompile(`glpat-[a-zA-Z0-9_\-]{16,}`),    // GitLab PAT
+	regexp.MustCompile(`glrt-[a-zA-Z0-9_\-]{16,}`),     // GitLab runner
+	// 通用 HTTP 凭证
+	regexp.MustCompile(`eyJ[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_]+\.[A-Za-z0-9\-_.+/=]*`), // JWT
+	regexp.MustCompile(`Bearer\s+[a-zA-Z0-9\-._~+/]+=*`),                           // Bearer 后接 token
+	// 数据库 URI（user:pass@ 内嵌凭证）
+	regexp.MustCompile(`mongodb(\+srv)?://[^\s'"]+`),
+	regexp.MustCompile(`postgres(?:ql)?://[^\s'"]+`),
+	regexp.MustCompile(`mysql://[^\s'"]+`),
+	regexp.MustCompile(`redis://[^\s'"]+`),
+	// 云 / IM 平台
+	regexp.MustCompile(`AKIA[0-9A-Z]{16}`),                                        // AWS access key id
+	regexp.MustCompile(`(A3T[A-Z0-9]|AGPA|AROA|AIPA|ANPA|ANVA|ASIA)[A-Z0-9]{16}`), // AWS 其他变体
+	regexp.MustCompile(`xoxb-[0-9A-Za-z\-]{20,}`),                                 // Slack bot token
+	regexp.MustCompile(`xoxp-[0-9A-Za-z\-]{20,}`),                                 // Slack user token
+	regexp.MustCompile(`SG\.[\w\d\-_]{22}\.[\w\d\-_]{43}`),                        // SendGrid
+	regexp.MustCompile(`[MN][A-Za-z\d]{23}\.[\w\-]{6}\.[\w\-]{27}`),               // Discord bot
+	// 私钥块
+	regexp.MustCompile(`-----BEGIN (RSA|DSA|EC|ECDSA|OPENSSH|PGP)?\s*PRIVATE\s+KEY`),
+	// 泛化键值对（key 名 + 分隔符 + 长值）
+	regexp.MustCompile(`(?i)(api[_\-]?key)['"\s:=]+[a-zA-Z0-9\-_.]{16,}`),
+	regexp.MustCompile(`(?i)(secret|password|passwd|pwd)['"\s:=]+[^\s'"]{8,}`),
+	regexp.MustCompile(`(?i)token['"\s:=]+[a-zA-Z0-9\-_.]{16,}`),
+}
+
+// preserveJSONBytes 是等长替换时保留的字节：全部空白 + JSON 结构字符（含转义符 \，
+// 否则跨转义序列的匹配会破坏 JSON 合法性）。与 fork redact.ts 的 PRESERVE_CHARS
+// 一致，另按计划规格补入空格。
+var preserveJSONBytes = func() [256]bool {
+	var t [256]bool
+	for _, c := range []byte(" \t\n\v\f\r\"':,{}[]\\") {
+		t[c] = true
+	}
+	return t
+}()
+
+// ContainsSecret 报告 s 是否命中任一密钥模式。
+func ContainsSecret(s string) bool {
+	for _, re := range secretPatterns {
+		if re.MatchString(s) {
+			return true
+		}
+	}
+	return false
+}
+
+// RedactString 等长替换 s 中的密钥：命中片段逐字节检查，
+// 保留字符（空白 + JSON 结构）原样，其余改写为 '*'。
+// 字节级替换保证 len(out) == len(s)；多字节 UTF-8 字符按字节展开为多个 '*'，
+// 结果仍是合法 UTF-8，可直接应用于原始 JSON 文本。
+func RedactString(s string) string {
+	for _, re := range secretPatterns {
+		s = re.ReplaceAllStringFunc(s, func(match string) string {
+			out := make([]byte, len(match))
+			for i := 0; i < len(match); i++ {
+				if preserveJSONBytes[match[i]] {
+					out[i] = match[i]
+				} else {
+					out[i] = '*'
+				}
+			}
+			return string(out)
+		})
+	}
+	return s
+}
