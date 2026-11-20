@@ -5,10 +5,14 @@
 //     保留 JSON 结构字符与空白，保证替换后的 JSON 仍可解析。
 //
 // 模式来源：agentlogs fork 的 redact-sensitive-files.ts（文件规则照抄）与
-// secret-patterns.ts（1648 条中精选 27 条高频，见下方 secretPatterns）。
+// secret-patterns.ts（1647 条：27 条精选见 curatedSecretPatterns，其余长尾经
+// tools/genredact 生成到 patterns_full.go，在包初始化时合并加载）。
 package redact
 
-import "regexp"
+import (
+	"log"
+	"regexp"
+)
 
 // 精选高频密钥模式（RE2 语法，无 lookahead/lookbehind）。
 // 逐条对照 agentlogs secret-patterns.ts；与原库的差异：
@@ -18,7 +22,7 @@ import "regexp"
 //
 // 应用顺序即切片顺序：具体前缀（sk-ant-/sk-proj-）在泛化模式（sk-）之前，
 // 等长替换后的 '*' 不在任何 token 字符类中，重复应用幂等。
-var secretPatterns = []*regexp.Regexp{
+var curatedSecretPatterns = []*regexp.Regexp{
 	// AI 供应商
 	regexp.MustCompile(`sk-ant-[a-zA-Z0-9\-_]{20,}`),  // Anthropic
 	regexp.MustCompile(`sk-proj-[a-zA-Z0-9\-_]{20,}`), // OpenAI project key
@@ -54,6 +58,28 @@ var secretPatterns = []*regexp.Regexp{
 	regexp.MustCompile(`(?i)(secret|password|passwd|pwd)['"\s:=]+[^\s'"]{8,}`),
 	regexp.MustCompile(`(?i)token['"\s:=]+[a-zA-Z0-9\-_.]{16,}`),
 }
+
+// compileFullPatterns 编译全量长尾模式表（patterns_full.go，tools/genredact 生成产物）。
+// 生成器已保证条目全部可编译；此处编译失败仅在上游改动产物时出现——
+// 跳过该条并记日志，绝不 panic（agentlogs 上游本就可能有坏模式）。
+func compileFullPatterns() []*regexp.Regexp {
+	out := make([]*regexp.Regexp, 0, len(fullPatternsSrc))
+	for i, src := range fullPatternsSrc {
+		re, err := regexp.Compile(src)
+		if err != nil {
+			log.Printf("redact: skip longtail pattern #%d: %v (%.80s)", i, err, src)
+			continue
+		}
+		out = append(out, re)
+	}
+	return out
+}
+
+// secretPatterns 是完整密钥模式表：精选在前、全量长尾（patterns_full.go）追加在后。
+// 应用顺序即切片顺序：具体前缀（sk-ant-/sk-proj-）先于泛化模式（sk-）应用；
+// 等长替换后的 '*' 不在任何 token 字符类中，重复应用幂等。
+// 包初始化时求值；compileFullPatterns 的编译失败条目被跳过并打日志。
+var secretPatterns = append(curatedSecretPatterns, compileFullPatterns()...)
 
 // preserveJSONBytes 是等长替换时保留的字节：全部空白 + JSON 结构字符。
 // 与 fork redact.ts 的 PRESERVE_CHARS 一致，另按计划规格补入空格。
