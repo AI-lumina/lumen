@@ -29,3 +29,14 @@ export function formatCost(usd: number): string {
   if (usd > 0 && usd < 0.01) return `$${usd.toFixed(4)}`;
   return `$${usd.toFixed(2)}`;
 }
+
+// 工具输出渲染的字符截断上限（MB 级输出不进 DOM）。
+export const MAX_RENDER_CHARS = 100_000;
+
+export function clampOutput(
+  s: string,
+  max = MAX_RENDER_CHARS,
+): { text: string; truncated: boolean } {
+  if (s.length <= max) return { text: s, truncated: false };
+  return { text: s.slice(0, max), truncated: true };
+}

@@ -114,3 +114,34 @@ export interface CommitItem {
   branch: string | null;
   committedAt: number | null;
 }
+
+// ---- admin（internal/api/admin_handlers.go）----
+
+// GET /api/admin/users → handleAdminListUsers（adminUserRow）
+export interface AdminUserRow {
+  id: string;
+  username: string;
+  displayName: string;
+  email: string | null;
+  role: "admin" | "member";
+  createdAt: number; // unix 毫秒
+}
+
+// GET /api/admin/acl → handleAdminGetACL（aclUserRow / aclRepoRow，grants 为 [uid,rid] 对）
+export interface AclUserRow {
+  id: string;
+  username: string;
+  role: "admin" | "member";
+}
+
+export interface AclRepoRow {
+  id: string;
+  repo: string;
+  lastActivity: number | null;
+}
+
+export interface AclMatrix {
+  users: AclUserRow[];
+  repos: AclRepoRow[];
+  grants: [string, string][];
+}

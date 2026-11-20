@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
-import { api } from "../api";
+import { api, fetchMe } from "../api";
 import type { RepoRow, TranscriptRow } from "../types";
 import { formatCost, formatRelativeTime, formatTokens } from "../lib/format";
 
@@ -44,6 +44,9 @@ export default function List() {
     queryKey: ["repos"],
     queryFn: () => api<{ repos: RepoRow[] }>("/api/repos"),
   });
+
+  // 登录态 / 角色（仅用于 admin 导航入口的显隐）
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe });
 
   const tq = useInfiniteQuery({
     queryKey: ["transcripts", repo],
@@ -103,6 +106,14 @@ export default function List() {
       <div className="mb-4 flex items-end justify-between gap-4">
         <h1 className="text-xl font-semibold tracking-tight">lumen</h1>
         <div className="flex items-center gap-2">
+          {meQ.data?.user.role === "admin" && (
+            <Link
+              to="/admin"
+              className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
+            >
+              管理
+            </Link>
+          )}
           <input
             type="search"
             placeholder="搜索模型 / 用户…"

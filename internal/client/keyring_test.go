@@ -90,3 +90,30 @@ func TestLoadAuth(t *testing.T) {
 		t.Fatalf("auth = %q %q %v", host, token, err)
 	}
 }
+
+// LUMEN_TOKEN 环境变量在 keyring 无 token 时作为回退（调试/CI 注入口）。
+func TestLoadAuthEnvTokenFallback(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("LUMEN_CONFIG_DIR", dir)
+	t.Setenv("LUMEN_TOKEN", "env-token-123")
+	if err := SaveServerConfig(ServerConfig{Host: "test.local"}); err != nil {
+		t.Fatal(err)
+	}
+	// MemoryStore 为空 → 走 env 回退
+	host, token, err := LoadAuthWith(&MemoryStore{secrets: map[string]string{}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if host != "test.local" || token != "env-token-123" {
+		t.Fatalf("got %s/%s", host, token)
+	}
+	// keyring 有 token 时优先于 env
+	mem := &MemoryStore{secrets: map[string]string{"test.local": "keyring-token"}}
+	_, token2, err := LoadAuthWith(mem)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token2 != "keyring-token" {
+		t.Fatalf("keyring should take priority, got %s", token2)
+	}
+}

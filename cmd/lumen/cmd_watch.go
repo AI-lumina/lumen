@@ -30,7 +30,7 @@ func cmdWatch(args []string) error {
 
 	host, token, err := client.LoadAuth()
 	if err != nil {
-		return errors.New("尚未登录，无法启动采集：请先运行 lumen login <服务器地址>")
+		return errors.New("尚未登录，无法启动采集：请先运行 lumen login <服务器地址>（调试/CI 可改用 LUMEN_TOKEN 环境变量）")
 	}
 
 	home, err := os.UserHomeDir()

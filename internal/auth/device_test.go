@@ -41,3 +41,17 @@ func TestDeviceFlowExpiry(t *testing.T) {
 		t.Fatal("expected expired error")
 	}
 }
+
+// DenyDeviceCode 必须传播底层 Exec 错误（曾吞错恒返 nil，DB 故障时调用方误以为 deny 成功）。
+func TestDenyDeviceCodePropagatesExecError(t *testing.T) {
+	d := newDB(t)
+	dk, err := IssueDeviceCode(d, 10*time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 关闭连接池后任何 Exec 都报 ErrConnDone —— 制造底层故障最直接的方式
+	d.Close()
+	if err := DenyDeviceCode(d, dk.UserCode); err == nil {
+		t.Fatal("DenyDeviceCode swallowed Exec error, want propagated error")
+	}
+}
