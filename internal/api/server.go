@@ -46,6 +46,8 @@ func New(d *db.DB, secret string) *Server {
 				admin.Post("/admin/users", s.handleAdminCreateUser)
 				admin.Put("/admin/users/{id}/role", s.handleAdminSetRole)
 				admin.Delete("/admin/transcripts/{id}", s.handleAdminDeleteTranscript)
+				admin.Get("/admin/acl", s.handleAdminGetACL)
+				admin.Put("/admin/acl", s.handleAdminPutACL)
 			})
 		})
 	})
