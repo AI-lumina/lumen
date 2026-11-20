@@ -12,11 +12,12 @@ import (
 var ErrBadCursor = errors.New("db: bad cursor")
 
 // TranscriptRow 是 transcripts 表的读模型（列表/详情共用）。
-// UserID 同时用于服务端定位落盘 JSON（BlobDir/transcripts/<userID>/<rowID>.json）。
+// UserID 同时用于服务端定位落盘 JSON（BlobDir/transcripts/<userID>/<rowID>.json），
+// 仅内部使用，不序列化到 wire（避免向观看者暴露 owner 内部 ID）。
 type TranscriptRow struct {
 	ID                string  `json:"id"`
 	RepoID            *string `json:"repoId"`
-	UserID            string  `json:"userId"`
+	UserID            string  `json:"-"`
 	TranscriptID      string  `json:"transcriptId"`
 	Source            string  `json:"source"`
 	Sha256            string  `json:"sha256"`

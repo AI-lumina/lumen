@@ -586,3 +586,21 @@ func TestBlobMediaTypeHardening(t *testing.T) {
 		t.Fatalf("GET text-blob: status=%d ct=%q cd=%q", code, hdr.Get("Content-Type"), hdr.Get("Content-Disposition"))
 	}
 }
+
+// owner 的内部 userId 不应出现在任何 wire 响应里（M3 隐私收紧）。
+func TestTranscriptRowHidesOwnerUserID(t *testing.T) {
+	s, ts := newTestServer(t)
+	admin := mustCreateUser(t, s, "admin") // 首个用户即 admin
+	token := login(t, ts, "admin", testUserPassword)
+	repo := mustCreateRepo(t, s, "github.com/o/hide")
+	tid := mustCreateTranscript(t, s, repo, admin.ID)
+
+	_, body := authedGet(t, ts, token, "/api/transcripts")
+	if strings.Contains(body, "userId") {
+		t.Fatal("list response leaks userId")
+	}
+	_, detail := authedGet(t, ts, token, "/api/transcripts/"+tid)
+	if strings.Contains(detail, "\"userId\"") {
+		t.Fatal("detail response leaks userId")
+	}
+}
