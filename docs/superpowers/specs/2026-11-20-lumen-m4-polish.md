@@ -63,7 +63,7 @@ SQL 全部为单条聚合（GROUP BY date/model/repo/user），走既有 `Transc
 - **版本注入**：`-ldflags "-X main.version=$(git describe --tags --always) -X main.commit=$(git rev-parse --short HEAD)"`；`lumen --version`；`lumen-server` 启动横幅含版本
 - **`scripts/release.sh`**（Git Bash 可跑）：全量测试 → web build → 交叉编译（win/amd64 客户端+服务端，linux/amd64 服务端）→ 组装三个 zip（含 DEPLOY.md）→ 输出校验和 sha256
 - **Dockerfile**：多阶段（golang build → distroless/base 或 alpine 运行静态二进制），暴露 3000，VOLUME /data，~15 行
-- **DEPLOY.md**：环境变量表（LUMEN_SECRET/LUMEN_ADDR/LUMEN_DATA/GITHUB_* 不存在——密码模式）、首次 `-seed-admin`、数据目录持久化、升级 = 停止 → 覆盖 → 启动（迁移自动跑）
+- **DEPLOY.md**：环境变量表（LUMEN_SECRET/LUMEN_ADDR/LUMEN_DATA——纯密码模式，无 OAuth 配置项）、首次 `-seed-admin`、数据目录持久化、升级 = 停止 → 覆盖 → 启动（迁移自动跑）
 - 更新方式：覆盖 exe；watcher 单例锁下先停进程（文档写明）
 
 ## 6. 遗留清尾
