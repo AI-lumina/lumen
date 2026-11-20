@@ -70,8 +70,8 @@ func ApproveDeviceCode(d *db.DB, userID, userCode string) error {
 }
 
 func DenyDeviceCode(d *db.DB, userCode string) error {
-	d.Exec(`UPDATE device_codes SET status='denied' WHERE user_code=? AND status='pending'`, userCode)
-	return nil
+	_, err := d.Exec(`UPDATE device_codes SET status='denied' WHERE user_code=? AND status='pending'`, userCode)
+	return err
 }
 
 // PollDeviceToken 由 CLI 轮询；authorized 时创建 session 并返回 token。
