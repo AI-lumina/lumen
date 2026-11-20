@@ -135,7 +135,8 @@ func SaveServerConfig(sc ServerConfig) error {
 }
 
 // LoadAuthWith 用给定 SecretStore 读取登录态：host 来自 server.json。
-// 任一缺失返回 ErrNoToken。
+// 任一缺失返回 ErrNoToken。keyring 无 token 时回退 LUMEN_TOKEN 环境变量
+// （调试/CI 用；优先级低于 keyring）。
 func LoadAuthWith(store SecretStore) (host, token string, err error) {
 	sc, err := LoadServerConfig()
 	if err != nil {
@@ -145,6 +146,11 @@ func LoadAuthWith(store SecretStore) (host, token string, err error) {
 		return "", "", ErrNoToken
 	}
 	token, err = store.Load(sc.Host)
+	if errors.Is(err, ErrNoToken) {
+		if env := os.Getenv("LUMEN_TOKEN"); env != "" {
+			return sc.Host, env, nil
+		}
+	}
 	if err != nil {
 		return "", "", err
 	}
