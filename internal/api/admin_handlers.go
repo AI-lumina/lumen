@@ -275,3 +275,70 @@ func (s *Server) existingIDs(table string, ids []string) (map[string]bool, error
 	}
 	return out, rows.Err()
 }
+
+// ---- 用户管理：重置密码 / 删除用户 ----
+
+// handleAdminResetPassword admin 直接设置目标用户密码（≥8 位；未知 id → 404）。
+func (s *Server) handleAdminResetPassword(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	var in struct {
+		Password string `json:"password"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || len(in.Password) < 8 {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	if _, err := s.DB.GetUser(id); errors.Is(err, db.ErrNotFound) {
+		writeErr(w, 404, "not_found")
+		return
+	} else if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	hash, err := auth.HashPassword(in.Password)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	if err := s.DB.UpdatePassword(id, hash); err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// handleAdminDeleteUser 删除用户：自删 → 400 cannot_delete_self；目标为 admin 且
+// 仅剩一名 admin → 400 last_admin；未知 id → 404。sessions/repo_acl 由 FK 级联清理。
+func (s *Server) handleAdminDeleteUser(w http.ResponseWriter, r *http.Request) {
+	id := chi.URLParam(r, "id")
+	if UserFrom(r).ID == id {
+		writeErr(w, 400, "cannot_delete_self")
+		return
+	}
+	target, err := s.DB.GetUser(id)
+	if errors.Is(err, db.ErrNotFound) {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	if target.Role == "admin" {
+		n, err := s.DB.CountAdmins()
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		if n <= 1 {
+			writeErr(w, 400, "last_admin")
+			return
+		}
+	}
+	if err := s.DB.DeleteUser(id); err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}

@@ -147,3 +147,82 @@ func TestAdminACLGetPutMatrix(t *testing.T) {
 	authedPut(t, ts, token, "/api/admin/acl", `{"grants":"x"}`, 400)
 	authedPut(t, ts, token, "/api/admin/acl", `{"grants":[["only-one"]]}`, 400)
 }
+
+// ---- Task 2：重置密码 + 删除用户 ----
+
+func TestAdminResetAndDeleteUser(t *testing.T) {
+	s, ts := newTestServer(t)
+	admin := mustCreateUser(t, s, "admin") // 第一个用户 = admin（密码 testUserPassword）
+	member := mustCreateUser(t, s, "victim")
+	token := loginAs(t, ts, admin)
+	victimTok := loginAs(t, ts, member) // victim 登录产生 session，供删除级联断言
+
+	// member 无权重置/删除 → 403
+	authedPost(t, ts, victimTok, "/api/admin/users/"+member.ID+"/reset-password",
+		`{"password":"newpass99"}`, 403)
+	authedDelete(t, ts, victimTok, "/api/admin/users/"+admin.ID, 403)
+
+	// reset-password：设新密码 → victim 可用新密码登录，旧密码失效
+	authedPost(t, ts, token, "/api/admin/users/"+member.ID+"/reset-password",
+		`{"password":"newpass99"}`, 200)
+	if login(t, ts, "victim", "newpass99") == "" {
+		t.Fatal("new password not effective")
+	}
+	if tok := login(t, ts, "victim", testUserPassword); tok != "" {
+		t.Fatal("old password should be invalidated")
+	}
+
+	// 短密码 400；未知用户 404
+	authedPost(t, ts, token, "/api/admin/users/"+member.ID+"/reset-password",
+		`{"password":"short"}`, 400)
+	authedPost(t, ts, token, "/api/admin/users/no-such-id/reset-password",
+		`{"password":"newpass99"}`, 404)
+
+	// 删除保护：删自己 → 400 cannot_delete_self
+	if body := authedDelete(t, ts, token, "/api/admin/users/"+admin.ID, 400); !strings.Contains(body, "cannot_delete_self") {
+		t.Fatalf("self delete: %s", body)
+	}
+
+	// victim 有 repo_acl grant → 删除后随 FK 级联清理
+	repo := mustCreateRepo(t, s, "github.com/o/r")
+	if err := s.DB.GrantRepoAccess(member.ID, repo); err != nil {
+		t.Fatal(err)
+	}
+	authedDelete(t, ts, token, "/api/admin/users/"+member.ID, 200)
+	var n int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM sessions WHERE user_id=?`, member.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("victim sessions should cascade, n=%d err=%v", n, err)
+	}
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM repo_acl WHERE user_id=?`, member.ID).Scan(&n); err != nil || n != 0 {
+		t.Fatalf("victim repo_acl should cascade, n=%d err=%v", n, err)
+	}
+
+	// 再删 → 404
+	authedDelete(t, ts, token, "/api/admin/users/"+member.ID, 404)
+
+	// 列表只剩 admin
+	_, body := authedGet(t, ts, token, "/api/admin/users")
+	var list struct {
+		Users []map[string]any `json:"users"`
+	}
+	if err := json.Unmarshal([]byte(body), &list); err != nil {
+		t.Fatalf("bad list json: %v\n%s", err, body)
+	}
+	if len(list.Users) != 1 || list.Users[0]["username"] != "admin" {
+		t.Fatalf("list should only have admin: %s", body)
+	}
+}
+
+func TestDeleteLastAdminProtected(t *testing.T) {
+	s, ts := newTestServer(t)
+	admin := mustCreateUser(t, s, "root") // 第一个 = admin，也是唯一 admin
+	token := loginAs(t, ts, admin)
+	// 仅剩 admin 时删除被拒：唯一 admin 删自己，自删守卫与最后 admin 守卫同时成立
+	// （自删检查在前 → 报 cannot_delete_self；last_admin 为纵深防御，防守卫顺序变动）
+	if body := authedDelete(t, ts, token, "/api/admin/users/"+admin.ID, 400); !strings.Contains(body, "cannot_delete_self") {
+		t.Fatalf("last admin delete: %s", body)
+	}
+	if n, err := s.DB.CountAdmins(); err != nil || n != 1 {
+		t.Fatalf("admin should survive, n=%d err=%v", n, err)
+	}
+}

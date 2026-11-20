@@ -81,3 +81,22 @@ func (d *DB) SetUserRole(id, role string) error {
 	_, err := d.Exec(`UPDATE users SET role=? WHERE id=?`, role, id)
 	return err
 }
+
+// UpdatePassword 设置用户密码哈希（admin 重置密码；总是覆盖）。
+func (d *DB) UpdatePassword(id, hash string) error {
+	_, err := d.Exec(`UPDATE users SET password_hash=? WHERE id=?`, hash, id)
+	return err
+}
+
+// DeleteUser 删除用户；sessions / repo_acl 由 FK ON DELETE CASCADE 级联清理。
+func (d *DB) DeleteUser(id string) error {
+	_, err := d.Exec(`DELETE FROM users WHERE id=?`, id)
+	return err
+}
+
+// CountAdmins 返回 role=admin 的用户数（删除用户时的最后一名 admin 保护用）。
+func (d *DB) CountAdmins() (int, error) {
+	var n int
+	err := d.QueryRow(`SELECT COUNT(*) FROM users WHERE role = 'admin'`).Scan(&n)
+	return n, err
+}
