@@ -11,6 +11,7 @@ import { Link } from "react-router-dom";
 import { api, ApiError, fetchMe } from "../api";
 import type { AdminUserRow } from "../types";
 import { formatDateTime } from "../lib/format";
+import AclMatrix from "../components/AclMatrix";
 
 type Tab = "users" | "acl";
 
@@ -57,13 +58,9 @@ export default function Admin() {
         </TabButton>
       </div>
 
-      {tab === "users" ? <UsersTab /> : <AclMatrixPlaceholder />}
+      {tab === "users" ? <UsersTab /> : <AclMatrix />}
     </div>
   );
-}
-
-function AclMatrixPlaceholder() {
-  return <p className="py-16 text-center text-sm text-zinc-500">权限矩阵（建设中）</p>;
 }
 
 function TabButton({
