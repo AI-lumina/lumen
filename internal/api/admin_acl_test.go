@@ -226,3 +226,24 @@ func TestDeleteLastAdminProtected(t *testing.T) {
 		t.Fatalf("admin should survive, n=%d err=%v", n, err)
 	}
 }
+
+// 唯一 admin 把自己降级为 member → 400 last_admin（防止全系统锁死）。
+func TestSetRoleCannotDemoteLastAdmin(t *testing.T) {
+	s, ts := newTestServer(t)
+	admin := mustCreateUser(t, s, "root") // 首个 = admin，唯一
+	token := login(t, ts, "root", testUserPassword)
+
+	putRole := func(uid, role string, want int) string {
+		return authedSend(t, ts, http.MethodPut, token,
+			"/api/admin/users/"+uid+"/role", `{"role":"`+role+`"}`, want)
+	}
+
+	body := putRole(admin.ID, "member", 400)
+	if !strings.Contains(body, "last_admin") {
+		t.Fatalf("want last_admin, got %s", body)
+	}
+	// 有第二个 admin 时，降级第一个应成功
+	second := mustCreateUser(t, s, "second")
+	s.DB.SetUserRole(second.ID, "admin")
+	putRole(admin.ID, "member", 200)
+}

@@ -92,6 +92,25 @@ func (s *Server) handleAdminSetRole(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 404, "not_found")
 		return
 	}
+	// 唯一 admin 降级为 member 会让系统失去全部 admin（bootstrap 不可恢复）——拒绝。
+	if in.Role == "member" {
+		target, err := s.DB.GetUser(id)
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		if target.Role == "admin" {
+			n, err := s.DB.CountAdmins()
+			if err != nil {
+				writeErr(w, 500, "internal")
+				return
+			}
+			if n <= 1 {
+				writeErr(w, 400, "last_admin")
+				return
+			}
+		}
+	}
 	if err := s.DB.SetUserRole(id, in.Role); err != nil {
 		writeErr(w, 500, "internal")
 		return
