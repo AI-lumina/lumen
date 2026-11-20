@@ -4,6 +4,7 @@ import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import Detail from "./pages/Detail";
 import Device from "./pages/Device";
+import Admin from "./pages/Admin";
 import List from "./pages/List";
 import Login from "./pages/Login";
 import "./index.css";
@@ -16,6 +17,7 @@ createRoot(document.getElementById("root")!).render(
       <BrowserRouter>
         <Routes>
           <Route path="/" element={<List />} />
+          <Route path="/admin" element={<Admin />} />
           <Route path="/t/:id" element={<Detail />} />
           <Route path="/login" element={<Login />} />
           <Route path="/device" element={<Device />} />
