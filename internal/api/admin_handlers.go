@@ -19,10 +19,11 @@ type adminUserRow struct {
 	DisplayName string  `json:"displayName"`
 	Email       *string `json:"email"`
 	Role        string  `json:"role"`
+	CreatedAt   int64   `json:"createdAt"` // unix 毫秒
 }
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.Query(`SELECT id, username, display_name, email, role FROM users ORDER BY created_at`)
+	rows, err := s.DB.Query(`SELECT id, username, display_name, email, role, created_at FROM users ORDER BY created_at`)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -31,7 +32,7 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	users := []adminUserRow{}
 	for rows.Next() {
 		var u adminUserRow
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Role); err != nil {
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Role, &u.CreatedAt); err != nil {
 			writeErr(w, 500, "internal")
 			return
 		}
