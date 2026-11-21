@@ -17,13 +17,18 @@ interface FileContent {
 }
 
 // 从结构化 output 提取 {file:{content}}（兼容 Claude Code 的 numLines/startLine 形态）。
+// startLine>1 的 Read：内容通常自带 cat -n 编号前缀（走下方编号剥离路径，天然正确）；
+// 内容无前缀时回退用结构化 startLine 起编，避免从 1 误编。
 function extractFileContent(m: Message): FileContent | null {
   if (!m.output || typeof m.output !== "object") return null;
   const o = m.output as Record<string, unknown>;
   if (!o.file || typeof o.file !== "object") return null;
   const f = o.file as Record<string, unknown>;
   if (typeof f.content !== "string") return null;
-  return { content: f.content, startLine: 0 };
+  return {
+    content: f.content,
+    startLine: typeof f.startLine === "number" && Number.isFinite(f.startLine) ? f.startLine : 0,
+  };
 }
 
 const NUM_PREFIX_RE = /^(\s*\d+)\t/;
