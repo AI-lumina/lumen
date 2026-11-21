@@ -206,7 +206,7 @@ func processReady(ctx context.Context, cfg Config, store *LocalStore, f Discover
 		}
 	}
 
-	res, err := Upload(ctx, cfg.ServerURL, cfg.Token, tr, nil) // M2：图片未入 blob，nil
+	res, err := Upload(ctx, cfg.ServerURL, cfg.Token, tr, converted.Blobs) // 图片 blob 随传，HEAD 去重见 upload.go
 	if err != nil {
 		return fmt.Errorf("upload: %w", err)
 	}

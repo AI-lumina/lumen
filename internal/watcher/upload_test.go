@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 
 	"lumen/internal/transcript"
@@ -44,6 +45,10 @@ func TestUploadBuildsMultipart(t *testing.T) {
 	)
 
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/blobs/") {
+			w.WriteHeader(http.StatusNotFound) // HEAD 去重探测：服务端尚无该 blob
+			return
+		}
 		gotMethod, gotPath = r.Method, r.URL.Path
 		gotAuth = r.Header.Get("Authorization")
 		if err := r.ParseMultipartForm(16 << 20); err != nil {
@@ -289,5 +294,133 @@ func TestResolveRepoID(t *testing.T) {
 	}
 	if got := ResolveRepoID(nested); got == nil || *got != "github.com/owner/repo" {
 		t.Fatalf("nested cwd: got %v, want github.com/owner/repo", got)
+	}
+}
+
+// HEAD 去重：服务端已有的 blob（HEAD /api/blobs/<sha> 200）跳过上传，
+// 不存在的（404/其他）保留；multipart 文件字段只含需上传的部分。
+func TestUploadSkipsExistingBlobs(t *testing.T) {
+	blobA := []byte("blob-a-bytes")
+	blobB := []byte("blob-b-bytes")
+	sumA := sha256.Sum256(blobA)
+	sumB := sha256.Sum256(blobB)
+	shaA, shaB := hex.EncodeToString(sumA[:]), hex.EncodeToString(sumB[:])
+
+	var mu sync.Mutex
+	headHits := map[string]bool{}
+	var postedFiles []string
+	postedBodies := map[string][]byte{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodHead:
+			sha := strings.TrimPrefix(r.URL.Path, "/api/blobs/")
+			mu.Lock()
+			headHits[sha] = true
+			mu.Unlock()
+			if sha == shaA {
+				w.WriteHeader(http.StatusOK)
+			} else {
+				w.WriteHeader(http.StatusNotFound)
+			}
+		case http.MethodPost:
+			if err := r.ParseMultipartForm(16 << 20); err != nil {
+				t.Errorf("parse multipart: %v", err)
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			mu.Lock()
+			for key := range r.MultipartForm.File {
+				postedFiles = append(postedFiles, key)
+				f, err := r.MultipartForm.File[key][0].Open()
+				if err != nil {
+					t.Errorf("open blob part: %v", err)
+					mu.Unlock()
+					return
+				}
+				postedBodies[key], _ = io.ReadAll(f)
+				f.Close()
+			}
+			mu.Unlock()
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = w.Write([]byte(`{"id":"x","status":"created"}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	res, err := Upload(context.Background(), srv.URL, "tok", testTranscript(),
+		map[string][]byte{shaA: blobA, shaB: blobB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "created" {
+		t.Fatalf("status = %q", res.Status)
+	}
+	if !headHits[shaA] || !headHits[shaB] {
+		t.Fatalf("HEAD probes missing: %v", headHits)
+	}
+	if len(postedFiles) != 1 || postedFiles[0] != "blob:"+shaB {
+		t.Fatalf("posted file fields = %v, want only blob:%s", postedFiles, shaB)
+	}
+	if string(postedBodies["blob:"+shaB]) != string(blobB) {
+		t.Fatalf("blob body = %q, want %q", postedBodies["blob:"+shaB], blobB)
+	}
+}
+
+// 端到端：含图片的 codex 会话文件经 processReady 上传后，假服务器收到的
+// ingest multipart 带对应 blob:<sha> 文件字段（watch.go 把转换结果 Blobs
+// 接进 Upload），且 transcript JSON 里的 images 引用与服务端收到的 sha 一致。
+func TestProcessReadyCarriesBlobs(t *testing.T) {
+	const pngB64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+	var mu sync.Mutex
+	var blobKeys []string
+	blobBytes := map[string][]byte{}
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead && strings.HasPrefix(r.URL.Path, "/api/blobs/"):
+			w.WriteHeader(http.StatusNotFound) // 服务端尚无该 blob
+		case r.Method == http.MethodPost && r.URL.Path == "/api/ingest":
+			if err := r.ParseMultipartForm(16 << 20); err != nil {
+				t.Errorf("parse multipart: %v", err)
+				return
+			}
+			mu.Lock()
+			for key := range r.MultipartForm.File {
+				blobKeys = append(blobKeys, key)
+				f, _ := r.MultipartForm.File[key][0].Open()
+				blobBytes[key], _ = io.ReadAll(f)
+				f.Close()
+			}
+			mu.Unlock()
+			_, _ = w.Write([]byte(`{"id":"db1","status":"created"}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+
+	file := writeTemp(t, []string{
+		`{"timestamp":"2026-11-19T10:00:00Z","type":"session_meta","payload":{"id":"sess-img","cwd":"C:/work/repo","git":{"branch":"main"}}}`,
+		`{"timestamp":"2026-11-19T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"look"},{"type":"input_image","image_url":"data:image/png;base64,` + pngB64 + `"}]}}`,
+	})
+
+	store := openTestStore(t)
+	cfg := Config{ServerURL: srv.URL, Token: "tok", Quiet: true}
+	f := DiscoveredFile{Path: file, Source: transcript.SourceCodex, SessionID: "sess-img", Cwd: "C:/work/repo"}
+
+	if err := processReady(context.Background(), cfg, store, f); err != nil {
+		t.Fatal(err)
+	}
+	if len(blobKeys) != 1 {
+		t.Fatalf("blob file fields = %v, want exactly one", blobKeys)
+	}
+	sum := sha256.Sum256(blobBytes[blobKeys[0]])
+	shaHex := hex.EncodeToString(sum[:])
+	if blobKeys[0] != "blob:"+shaHex {
+		t.Fatalf("blob key %q does not match content sha %s", blobKeys[0], shaHex)
 	}
 }

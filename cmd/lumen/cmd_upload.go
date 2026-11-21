@@ -46,7 +46,7 @@ func cmdUpload(args []string) error {
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	res, err := watcher.Upload(ctx, host, token, tr, nil)
+	res, err := watcher.Upload(ctx, host, token, tr, converted.Blobs)
 	if err != nil {
 		return fmt.Errorf("上传失败：%v", err)
 	}
