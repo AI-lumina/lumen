@@ -36,6 +36,7 @@ func New(d *db.DB, secret string) *Server {
 			prot.Get("/repos", s.handleListRepos)
 			prot.Get("/transcripts", s.handleListTranscripts)
 			prot.Get("/transcripts/{id}", s.handleGetTranscript)
+			prot.Get("/stats/overview", s.handleStatsOverview)
 			prot.Get("/blobs/{sha}", s.handleBlobServe)
 			prot.Head("/blobs/{sha}", s.handleBlobServe)
 			prot.Post("/ingest", s.handleIngest)
