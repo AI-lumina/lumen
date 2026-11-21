@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lumen/internal/client"
+	"lumen/internal/version"
 	"lumen/internal/watcher"
 )
 
@@ -36,6 +37,12 @@ func main() {
 	for len(args) >= 2 && args[0] == "--host" {
 		guidedHost = args[1]
 		args = args[2:]
+	}
+
+	// --version：打印构建注入的版本后退出（放在子命令分发前）。
+	if len(args) > 0 && (args[0] == "--version" || args[0] == "-version") {
+		fmt.Printf("lumen %s\n", version.String())
+		return
 	}
 
 	if len(args) == 0 {

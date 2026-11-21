@@ -13,6 +13,7 @@ import (
 	"lumen/internal/api"
 	"lumen/internal/auth"
 	"lumen/internal/db"
+	"lumen/internal/version"
 )
 
 func main() {
@@ -53,7 +54,7 @@ func main() {
 	s.BlobDir = *dataDir
 	router := s.Router()
 	api.RegisterStatic(router) // 嵌入的前端（/ 非 /api 路径；webdist 未构建时为占位页）
-	log.Printf("lumen-server listening on %s (data: %s)", *addr, *dataDir)
+	log.Printf("lumen-server %s listening on %s (data: %s)", version.String(), *addr, *dataDir)
 	log.Fatal(http.ListenAndServe(*addr, router))
 }
 
