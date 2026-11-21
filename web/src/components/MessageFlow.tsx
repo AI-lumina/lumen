@@ -6,6 +6,7 @@
 import { useMemo, useState } from "react";
 import type { Message } from "../types";
 import { RenderTool } from "./renderers";
+import { ImagesView } from "./renderers/images";
 import { Markdown, ThinkingBlock } from "./renderers/markdown";
 
 type SegmentKind = "user" | "command" | "steering" | "agent-run" | "steps" | "compaction";
@@ -42,6 +43,11 @@ function segment(messages: Message[]): Segment[] {
     }
   }
   return segs;
+}
+
+// 消息级图片（用户粘贴/agent 输出/工具结果携带），非空才渲染。
+function MsgImages({ m }: { m: Message }) {
+  return m.images && m.images.length > 0 ? <ImagesView imgs={m.images} /> : null;
 }
 
 // 工具卡头部的一句话摘要（能提取就提，提取不到只显示工具名）。
@@ -92,6 +98,7 @@ export default function MessageFlow({ messages }: { messages: Message[] }) {
                 <div className="whitespace-pre-wrap break-words text-sm text-zinc-100">
                   {first.text}
                 </div>
+                <MsgImages m={first} />
               </div>
             );
           case "command":
@@ -105,6 +112,7 @@ export default function MessageFlow({ messages }: { messages: Message[] }) {
                 <pre className="overflow-x-auto font-mono text-xs text-amber-300">
                   {first.text}
                 </pre>
+                <MsgImages m={first} />
               </div>
             );
           case "steering":
@@ -114,6 +122,7 @@ export default function MessageFlow({ messages }: { messages: Message[] }) {
                   <span className="mr-1 select-none text-zinc-600 not-italic">↳</span>
                   {first.text}
                 </p>
+                <MsgImages m={first} />
               </div>
             );
           case "agent-run": {
@@ -131,6 +140,7 @@ export default function MessageFlow({ messages }: { messages: Message[] }) {
                           <p className="whitespace-pre-wrap break-words">{messages[mi].text}</p>
                         )}
                       </div>
+                      <MsgImages m={messages[mi]} />
                     </div>
                   );
                 })}

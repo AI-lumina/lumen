@@ -78,7 +78,7 @@ type rawUsage struct {
 	ReasoningOutputTokens *int64 `json:"reasoning_output_tokens"`
 }
 
-// contentBlock 是 message.content 数组里的一块（text/thinking/tool_use/tool_result）。
+// contentBlock 是 message.content 数组里的一块（text/thinking/tool_use/tool_result/image）。
 type contentBlock struct {
 	Type      string          `json:"type"`
 	Text      string          `json:"text"`
@@ -88,8 +88,17 @@ type contentBlock struct {
 	Input     json.RawMessage `json:"input"`
 	ToolUseID string          `json:"tool_use_id"`
 	Content   json.RawMessage `json:"content"`
+	Source    *imageSource    `json:"source,omitempty"`
 	Error     string          `json:"error"`
 	IsError   bool            `json:"is_error"`
+}
+
+// imageSource 是 image 块的内联 base64 来源（Claude Code 形态：
+// {type:"base64", media_type, data}）。
+type imageSource struct {
+	Type      string `json:"type"`
+	MediaType string `json:"media_type"`
+	Data      string `json:"data"`
 }
 
 // parseJSONL 逐行解析并做记录级清洗：

@@ -158,3 +158,25 @@ func TestContainsSecretNegatives(t *testing.T) {
 		}
 	}
 }
+
+// Images（内容寻址引用：sha256 + mediaType）不参与密钥遮蔽——blob 地址是
+// 随上传自证的字节哈希，遮蔽会破坏引用与服务端 blob 对账（M4 Task 3 回归钉）。
+func TestRedactSkipsImages(t *testing.T) {
+	refs := []transcript.ImageRef{{Sha256: "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b", MediaType: "image/png"}}
+	tr := &transcript.UnifiedTranscript{
+		ID:     "t",
+		Source: transcript.SourceClaudeCode,
+		Messages: []transcript.Message{
+			{Type: transcript.MsgUser, Text: "token ghp_AAAABBBBCCCCDDDDEEEEFFFF11112222 look", Images: refs},
+		},
+	}
+	Redact(tr)
+	if len(tr.Messages[0].Images) != 1 ||
+		tr.Messages[0].Images[0].Sha256 != refs[0].Sha256 ||
+		tr.Messages[0].Images[0].MediaType != refs[0].MediaType {
+		t.Fatalf("images mutated by redact: %+v", tr.Messages[0].Images)
+	}
+	if !strings.Contains(tr.Messages[0].Text, "****") {
+		t.Fatalf("text secret not masked: %q", tr.Messages[0].Text)
+	}
+}

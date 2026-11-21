@@ -120,3 +120,11 @@ type UnifiedTranscript struct {
 	TokenUsage    TokenUsage  `json:"tokenUsage"`
 	Messages      []Message   `json:"messages"`
 }
+
+// ConversionResult 是转换器的完整输出：统一 transcript 与其引用的内容寻址 blob。
+// Blobs 键为小写 hex sha256（对应解码后的图片字节），值是原始图片字节；
+// transcript 内 Message.Images 的 Sha256 与键一一对应（同一图片内容只存一份）。
+type ConversionResult struct {
+	Transcript *UnifiedTranscript
+	Blobs      map[string][]byte
+}

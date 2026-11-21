@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+	"sync"
 	"time"
 
 	"lumen/internal/transcript"
@@ -32,10 +33,12 @@ type UploadResult struct {
 // Upload 把 UnifiedTranscript 以 multipart POST 到服务端 /api/ingest：
 // sha256 字段 = transcript JSON 的 sha256（服务端校验一致性），
 // unifiedTranscript 字段 = JSON 字符串，blob:<sha> 文件字段 = 内容寻址字节。
+// 上传前对每个 blob 做 HEAD /api/blobs/<sha> 探测，服务端已有的跳过（去重）。
 // tr.Git.Repo 为空时按 tr.Cwd 的 .git/config origin 归一化填充（无 git/origin
 // 保持私有会话语义）。10s 超时；Bearer 认证。
 func Upload(ctx context.Context, serverURL, token string, tr *transcript.UnifiedTranscript, blobs map[string][]byte) (UploadResult, error) {
 	fillGitRepo(tr)
+	blobs = filterExistingBlobs(ctx, serverURL, token, blobs)
 
 	body, err := json.Marshal(tr)
 	if err != nil {
@@ -52,11 +55,23 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 	if err := mw.WriteField("unifiedTranscript", string(body)); err != nil {
 		return UploadResult{}, err
 	}
+	// mediaTypes：transcript 里引用的 sha → mediaType（服务端按 part CT 归一化入库，
+	// 丢失会导致 blob 回放成 attachment 而非内联图片）。
+	mediaTypes := map[string]string{}
+	for _, msg := range tr.Messages {
+		for _, img := range msg.Images {
+			mediaTypes[strings.ToLower(img.Sha256)] = img.MediaType
+		}
+	}
 	for sha, data := range blobs {
 		key := "blob:" + strings.ToLower(sha)
+		ct := "application/octet-stream"
+		if mt, ok := mediaTypes[strings.ToLower(sha)]; ok && mt != "" {
+			ct = mt
+		}
 		h := make(map[string][]string)
 		h["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name=%q; filename=%q`, key, key)}
-		h["Content-Type"] = []string{"application/octet-stream"}
+		h["Content-Type"] = []string{ct}
 		fw, err := mw.CreatePart(h)
 		if err != nil {
 			return UploadResult{}, err
@@ -93,6 +108,70 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 		return UploadResult{}, fmt.Errorf("decode ingest response: %w", err)
 	}
 	return res, nil
+}
+
+// headProbeConcurrency 是 HEAD 去重探测的并发数（plan Task 4：并发 4）。
+const headProbeConcurrency = 4
+
+// filterExistingBlobs 用 HEAD /api/blobs/<sha> 探测服务端已有的 blob：
+// 200 → 已存在，跳过上传；404/其他状态/网络错误 → 一律保留（宁重传不丢引用：
+// 重传在服务端按 sha 幂等，无副作用；而误判"不存在→跳过"会让 ingest 因引用
+// 校验失败整体 403）。并发 headProbeConcurrency；返回需上传的 blob 子集。
+func filterExistingBlobs(ctx context.Context, serverURL, token string, blobs map[string][]byte) map[string][]byte {
+	if len(blobs) == 0 {
+		return blobs
+	}
+
+	var (
+		mu     sync.Mutex
+		exists = make(map[string]bool, len(blobs))
+		wg     sync.WaitGroup
+		sem    = make(chan struct{}, headProbeConcurrency)
+	)
+	for sha := range blobs {
+		wg.Add(1)
+		go func(sha string) {
+			defer wg.Done()
+			sem <- struct{}{}
+			defer func() { <-sem }()
+			if probeBlobExists(ctx, serverURL, token, sha) {
+				mu.Lock()
+				exists[sha] = true
+				mu.Unlock()
+			}
+		}(sha)
+	}
+	wg.Wait()
+
+	if len(exists) == 0 {
+		return blobs
+	}
+	kept := make(map[string][]byte, len(blobs)-len(exists))
+	for sha, data := range blobs {
+		if !exists[sha] {
+			kept[sha] = data
+		}
+	}
+	return kept
+}
+
+// probeBlobExists HEAD /api/blobs/<sha>：200 表示服务端已有该 blob（且对当前
+// 用户可见）。其他任何结果（404/403/5xx/网络错误）都按"不存在"处理。
+func probeBlobExists(ctx context.Context, serverURL, token, sha string) bool {
+	pctx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(pctx, http.MethodHead,
+		strings.TrimRight(serverURL, "/")+"/api/blobs/"+strings.ToLower(sha), nil)
+	if err != nil {
+		return false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == http.StatusOK
 }
 
 // fillGitRepo 在 tr.Git.Repo 缺失时按 tr.Cwd 解析 origin 归一化 repo id。

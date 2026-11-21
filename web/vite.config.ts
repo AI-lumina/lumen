@@ -20,5 +20,15 @@ export default defineConfig({
     // 后再 go build；git 里占位文件会显示为修改，不要提交它）。
     outDir: "../internal/api/webdist",
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // 拆出稳定的 vendor chunk：react 系与 markdown 渲染系
+        // （micromark/mdast 等依赖随入口自动并入 markdown chunk），主 chunk 保持精简。
+        manualChunks: {
+          react: ["react", "react-dom", "react-router-dom", "@tanstack/react-query"],
+          markdown: ["react-markdown", "remark-gfm"],
+        },
+      },
+    },
   },
 });

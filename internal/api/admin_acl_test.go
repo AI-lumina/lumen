@@ -213,6 +213,32 @@ func TestAdminResetAndDeleteUser(t *testing.T) {
 	}
 }
 
+// reset-password 成功后吊销目标用户全部会话：旧 token /api/me → 401，新密码可登录。
+func TestResetPasswordRevokesSessions(t *testing.T) {
+	s, ts := newTestServer(t)
+	admin := mustCreateUser(t, s, "admin")
+	member := mustCreateUser(t, s, "member")
+	token := loginAs(t, ts, admin)
+	victimTok := loginAs(t, ts, member)
+
+	// 前置：旧 token 当前有效
+	if st, _ := authedGet(t, ts, victimTok, "/api/me"); st != 200 {
+		t.Fatalf("pre-reset /api/me: status=%d want=200", st)
+	}
+
+	authedPost(t, ts, token, "/api/admin/users/"+member.ID+"/reset-password",
+		`{"password":"newpass99"}`, 200)
+
+	// 旧 token 已被吊销 → 401
+	if st, _ := authedGet(t, ts, victimTok, "/api/me"); st != 401 {
+		t.Fatalf("post-reset /api/me with old token: status=%d want=401", st)
+	}
+	// 新密码可登录
+	if login(t, ts, "member", "newpass99") == "" {
+		t.Fatal("new password login failed")
+	}
+}
+
 func TestDeleteLastAdminProtected(t *testing.T) {
 	s, ts := newTestServer(t)
 	admin := mustCreateUser(t, s, "root") // 第一个 = admin，也是唯一 admin

@@ -181,7 +181,7 @@ func processReady(ctx context.Context, cfg Config, store *LocalStore, f Discover
 		return fmt.Errorf("read: %w", err)
 	}
 
-	tr, err := convert(f, data)
+	converted, err := convert(f, data)
 	if err != nil {
 		// 尚无可转换内容（新会话文件只有 meta 等）不算失败：下轮文件增长后自然重评。
 		if errors.Is(err, claudecode.ErrNoRecords) || errors.Is(err, codex.ErrNoRecords) {
@@ -190,6 +190,7 @@ func processReady(ctx context.Context, cfg Config, store *LocalStore, f Discover
 		}
 		return fmt.Errorf("convert: %w", err)
 	}
+	tr := converted.Transcript
 	if tr.ID == "" {
 		tr.ID = f.SessionID // 解析器缺 id 时兜底用 discovery 提取的会话 id
 	}
@@ -205,7 +206,7 @@ func processReady(ctx context.Context, cfg Config, store *LocalStore, f Discover
 		}
 	}
 
-	res, err := Upload(ctx, cfg.ServerURL, cfg.Token, tr, nil) // M2：图片未入 blob，nil
+	res, err := Upload(ctx, cfg.ServerURL, cfg.Token, tr, converted.Blobs) // 图片 blob 随传，HEAD 去重见 upload.go
 	if err != nil {
 		return fmt.Errorf("upload: %w", err)
 	}
@@ -247,8 +248,8 @@ func skippedBySettings(cfg Config, f DiscoveredFile, deniedSeen map[string]bool)
 	return true
 }
 
-// convert 按 discovery 的来源分发到对应解析器。
-func convert(f DiscoveredFile, data []byte) (*transcript.UnifiedTranscript, error) {
+// convert 按 discovery 的来源分发到对应解析器（含图片 blob 提取）。
+func convert(f DiscoveredFile, data []byte) (*transcript.ConversionResult, error) {
 	switch f.Source {
 	case transcript.SourceClaudeCode:
 		return claudecode.Convert(data, claudecode.Options{})

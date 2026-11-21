@@ -7,6 +7,7 @@ import { DiffView } from "./diff";
 import { BashView } from "./bash";
 import { FileView } from "./file";
 import { GrepView } from "./grep";
+import { ImagesView } from "./images";
 import { JsonView } from "./json";
 
 type ToolRenderer = (m: Message) => ReactElement;
@@ -75,7 +76,16 @@ const renderers: Record<string, ToolRenderer> = {
 // RenderTool 按 toolName 查注册表；未命中（或无名）退回 JSON 兜底。
 // hasOwn 守卫：toolName 来自上传数据（不受约束），裸索引会命中 Object.prototype
 // 上的 "constructor"/"valueOf" 等键导致详情页崩溃。
+// 工具输出区尾部追加消息级图片（如随工具结果上传的截图）。
 export function RenderTool(m: Message): ReactElement {
   const r = m.toolName && Object.hasOwn(renderers, m.toolName) ? renderers[m.toolName] : undefined;
-  return r ? r(m) : <JsonView m={m} />;
+  const body = r ? r(m) : <JsonView m={m} />;
+  return m.images && m.images.length > 0 ? (
+    <>
+      {body}
+      <ImagesView imgs={m.images} />
+    </>
+  ) : (
+    body
+  );
 }

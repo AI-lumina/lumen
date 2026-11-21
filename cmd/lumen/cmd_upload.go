@@ -37,15 +37,16 @@ func cmdUpload(args []string) error {
 	if err != nil {
 		return err
 	}
-	tr, err := convertBySource(src, data)
+	converted, err := convertBySource(src, data)
 	if err != nil {
 		return fmt.Errorf("转换失败：%v", err)
 	}
+	tr := converted.Transcript
 	redact.Redact(tr)
 
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
-	res, err := watcher.Upload(ctx, host, token, tr, nil)
+	res, err := watcher.Upload(ctx, host, token, tr, converted.Blobs)
 	if err != nil {
 		return fmt.Errorf("上传失败：%v", err)
 	}
@@ -55,8 +56,8 @@ func cmdUpload(args []string) error {
 	return nil
 }
 
-// convertBySource 按来源分发到对应解析器。
-func convertBySource(src transcript.Source, data []byte) (*transcript.UnifiedTranscript, error) {
+// convertBySource 按来源分发到对应解析器（含图片 blob 提取）。
+func convertBySource(src transcript.Source, data []byte) (*transcript.ConversionResult, error) {
 	switch src {
 	case transcript.SourceCodex:
 		return codex.Convert(data, codex.Options{})

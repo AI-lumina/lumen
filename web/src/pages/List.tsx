@@ -7,6 +7,7 @@ import { Link } from "react-router-dom";
 import { api, fetchMe } from "../api";
 import type { RepoRow, TranscriptRow } from "../types";
 import { formatCost, formatRelativeTime, formatTokens } from "../lib/format";
+import StatsCards from "../components/StatsCards";
 
 const PAGE_SIZE = 20;
 
@@ -135,6 +136,9 @@ export default function List() {
           </select>
         </div>
       </div>
+
+      {/* 统计卡片区（个人/团队 + 7/30 天窗口 + daily 柱状图） */}
+      <StatsCards />
 
       {initialLoading && <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>}
       {!initialLoading && loadError && (

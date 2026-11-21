@@ -16,15 +16,17 @@ type Options struct{}
 
 var ErrNoRecords = errors.New("claudecode: no convertible records")
 
-// Convert 把 Claude Code JSONL 会话转换为 UnifiedTranscript。
+// Convert 把 Claude Code JSONL 会话转换为 ConversionResult：
+// UnifiedTranscript + 消息内嵌图片的内容寻址 blob（sha256 → 原始字节）。
 // 记录为空或转换不出任何消息时返回错误。
-func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
+func Convert(data []byte, _ Options) (*transcript.ConversionResult, error) {
 	flat := parseJSONL(data)
 	if len(flat) == 0 {
 		return nil, ErrNoRecords
 	}
 
-	messages := buildMessages(flat)
+	blobs := make(map[string][]byte)
+	messages := buildMessages(flat, blobs)
 	if len(messages) == 0 {
 		return nil, ErrNoRecords
 	}
@@ -65,7 +67,7 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 		}
 	}
 	tr.Messages = messages
-	return tr, nil
+	return &transcript.ConversionResult{Transcript: tr, Blobs: blobs}, nil
 }
 
 // ---------------------------------------------------------------------------
@@ -212,7 +214,8 @@ type pendingCommand struct {
 }
 
 // buildMessages 把扁平记录序列转换为统一消息（fork convertTranscriptToMessages 的 M2 裁剪版）。
-func buildMessages(flat []record) []transcript.Message {
+// 提取到的图片以 sha256 引用挂到消息上，原始字节写入 blobs（内容寻址去重）。
+func buildMessages(flat []record, blobs map[string][]byte) []transcript.Message {
 	var messages []transcript.Message
 	toolCallIdx := make(map[string]int) // tool_use id → messages 下标
 	seenUser := make(map[string]bool)   // timestamp:text 去重
@@ -262,6 +265,17 @@ func buildMessages(flat []record) []transcript.Message {
 				}
 			}
 
+			// content 里的直接 image 块（用户内嵌图片）：提取为引用，挂到本记录
+			// 产生的第一条 user 消息上（fork addUserMessage 的 images 语义）。
+			var userImages []transcript.ImageRef
+			for _, b := range blocks {
+				if b.Type == "image" {
+					if ref, ok := extractBlockImage(b.Source, blobs); ok {
+						userImages = append(userImages, ref)
+					}
+				}
+			}
+
 			for _, b := range blocks {
 				if b.Type != "text" || strings.TrimSpace(b.Text) == "" {
 					continue
@@ -305,14 +319,18 @@ func buildMessages(flat []record) []transcript.Message {
 					continue
 				}
 				seenUser[dedupeKey] = true
-				messages = append(messages, transcript.Message{
+				m := transcript.Message{
 					Type:      transcript.MsgUser,
 					Text:      text,
 					Timestamp: parseTimestamp(rec.timestamp),
-				})
+				}
+				m.Images = userImages
+				userImages = nil
+				messages = append(messages, m)
 			}
 
-			// tool_result 按 tool_use_id 回填 Output/Error
+			// tool_result 按 tool_use_id 回填 Output/Error；Output 里的图片块
+			// 提取为 blob 引用（base64 原文从 Output 中移除）。
 			for _, b := range blocks {
 				if b.Type != "tool_result" {
 					continue
@@ -326,6 +344,12 @@ func buildMessages(flat []record) []transcript.Message {
 					tc.Output = json.RawMessage(rec.toolUseResult)
 				} else if len(b.Content) > 0 {
 					tc.Output = json.RawMessage(b.Content)
+				}
+				if len(tc.Output) > 0 {
+					if cleaned, refs := sanitizeImagesInJSON(tc.Output, blobs); cleaned != nil {
+						tc.Output = cleaned
+						tc.Images = append(tc.Images, refs...)
+					}
 				}
 				if b.Error != "" {
 					errText := b.Error
