@@ -298,7 +298,8 @@ func (s *Server) existingIDs(table string, ids []string) (map[string]bool, error
 
 // ---- 用户管理：重置密码 / 删除用户 ----
 
-// handleAdminResetPassword admin 直接设置目标用户密码（≥8 位；未知 id → 404）。
+// handleAdminResetPassword admin 直接设置目标用户密码（≥8 位；未知 id → 404），
+// 成功后吊销该用户全部会话。
 func (s *Server) handleAdminResetPassword(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
@@ -322,6 +323,11 @@ func (s *Server) handleAdminResetPassword(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if err := s.DB.UpdatePassword(id, hash); err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	// 密码被 admin 重置 → 吊销该用户全部会话（旧 token 立即失效）
+	if _, err := s.DB.Exec(`DELETE FROM sessions WHERE user_id=?`, id); err != nil {
 		writeErr(w, 500, "internal")
 		return
 	}
