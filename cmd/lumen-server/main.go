@@ -2,13 +2,18 @@
 package main
 
 import (
+	"context"
+	"errors"
 	"flag"
 	"fmt"
 	"log"
 	"net/http"
 	"os"
+	"os/signal"
 	"path/filepath"
 	"strings"
+	"syscall"
+	"time"
 
 	"lumen/internal/api"
 	"lumen/internal/auth"
@@ -55,7 +60,27 @@ func main() {
 	router := s.Router()
 	api.RegisterStatic(router) // 嵌入的前端（/ 非 /api 路径；webdist 未构建时为占位页）
 	log.Printf("lumen-server %s listening on %s (data: %s)", version.String(), *addr, *dataDir)
-	log.Fatal(http.ListenAndServe(*addr, router))
+
+	// 优雅关闭：SIGINT/SIGTERM 触发，10s 内未排空的连接强制退出
+	srv := &http.Server{Addr: *addr, Handler: router}
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	go func() {
+		if err := srv.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			log.Fatalf("lumen-server: %v", err)
+		}
+	}()
+
+	<-ctx.Done()
+	stop() // 恢复默认信号处理：再次收到信号可立即强退
+	log.Println("lumen-server shutting down")
+
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+	defer cancel()
+	if err := srv.Shutdown(shutdownCtx); err != nil {
+		log.Printf("lumen-server shutdown: %v", err)
+	}
+	log.Println("lumen-server stopped")
 }
 
 // seedAdminUser 是 M1 bootstrap 路径：hash 密码后建用户并退出，不启动服务。
