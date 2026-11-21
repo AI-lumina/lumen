@@ -55,11 +55,23 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 	if err := mw.WriteField("unifiedTranscript", string(body)); err != nil {
 		return UploadResult{}, err
 	}
+	// mediaTypes：transcript 里引用的 sha → mediaType（服务端按 part CT 归一化入库，
+	// 丢失会导致 blob 回放成 attachment 而非内联图片）。
+	mediaTypes := map[string]string{}
+	for _, msg := range tr.Messages {
+		for _, img := range msg.Images {
+			mediaTypes[strings.ToLower(img.Sha256)] = img.MediaType
+		}
+	}
 	for sha, data := range blobs {
 		key := "blob:" + strings.ToLower(sha)
+		ct := "application/octet-stream"
+		if mt, ok := mediaTypes[strings.ToLower(sha)]; ok && mt != "" {
+			ct = mt
+		}
 		h := make(map[string][]string)
 		h["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name=%q; filename=%q`, key, key)}
-		h["Content-Type"] = []string{"application/octet-stream"}
+		h["Content-Type"] = []string{ct}
 		fw, err := mw.CreatePart(h)
 		if err != nil {
 			return UploadResult{}, err

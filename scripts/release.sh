@@ -32,7 +32,10 @@ echo "==> release ${VERSION} (${COMMIT})"
 
 echo "==> tests"
 export PATH="$PATH:/c/Program Files/Go/bin"
-go vet ./... && gofmt -l . && go test ./... -count=1
+go vet ./...
+# gofmt -l 退出码恒 0，必须按输出内容判定（空=干净）
+test -z "$(gofmt -l .)" || { echo "gofmt dirty:"; gofmt -l .; exit 1; }
+go test ./... -count=1
 
 echo "==> web build"
 (cd web && bun install && bun run build)

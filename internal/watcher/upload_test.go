@@ -13,6 +13,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"lumen/internal/transcript"
 )
@@ -422,5 +423,59 @@ func TestProcessReadyCarriesBlobs(t *testing.T) {
 	shaHex := hex.EncodeToString(sum[:])
 	if blobKeys[0] != "blob:"+shaHex {
 		t.Fatalf("blob key %q does not match content sha %s", blobKeys[0], shaHex)
+	}
+}
+
+// F1 回归：blob part 的 Content-Type 必须来自 transcript 引用的 mediaType，
+// 否则服务端归一化成 octet-stream，图片点击放大变成强制下载。
+func TestUploadSetsBlobContentType(t *testing.T) {
+	sha := strings.Repeat("ab", 32)
+	mediaType := "image/png"
+	payload := []byte("fakepng")
+
+	var gotCT string
+	var seenPart bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodHead {
+			w.WriteHeader(404)
+			return
+		}
+		if r.URL.Path != "/api/ingest" {
+			w.WriteHeader(404)
+			return
+		}
+		r.ParseMultipartForm(10 << 20)
+		for key := range r.MultipartForm.File {
+			if strings.HasPrefix(key, "blob:") {
+				seenPart = true
+				fh := r.MultipartForm.File[key][0]
+				gotCT = fh.Header.Get("Content-Type")
+			}
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Write([]byte(`{"id":"row-1","status":"created"}`))
+	}))
+	defer srv.Close()
+
+	tr := &transcript.UnifiedTranscript{
+		V: 1, ID: "img-ct", Source: transcript.SourceCodex,
+		Timestamp: time.Now(),
+		Messages: []transcript.Message{{
+			Type:   transcript.MsgUser,
+			Images: []transcript.ImageRef{{Sha256: sha, MediaType: mediaType}},
+		}},
+	}
+	res, err := Upload(context.Background(), srv.URL, "tok", tr, map[string][]byte{sha: payload})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "created" {
+		t.Fatalf("status %q", res.Status)
+	}
+	if !seenPart {
+		t.Fatal("no blob part seen")
+	}
+	if gotCT != mediaType {
+		t.Fatalf("blob part CT = %q, want %q", gotCT, mediaType)
 	}
 }
