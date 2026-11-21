@@ -45,8 +45,9 @@ func (a *rawAccum) add(b rawAccum) {
 	a.total += b.total
 }
 
-// Convert 把 Codex rollout 事件流转换为 UnifiedTranscript。
-func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
+// Convert 把 Codex rollout 事件流转换为 ConversionResult：
+// UnifiedTranscript + 消息内嵌图片的内容寻址 blob（sha256 → 原始字节）。
+func Convert(data []byte, _ Options) (*transcript.ConversionResult, error) {
 	events := parseJSONL(data)
 	if len(events) == 0 {
 		return nil, ErrNoRecords
@@ -63,6 +64,7 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 		seen                  = make(map[string]bool)
 		toolCalls             = make(map[string]toolCallRef) // call_id → 消息下标 + 命令上下文
 		latestTS              time.Time
+		blobs                 = make(map[string][]byte)
 	)
 
 	// applyToolIO 覆盖某条 tool-call 的工具名与 Input/Output（已相对化）。
@@ -171,7 +173,8 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 					}
 					seen["user|"+ev.Timestamp+"|"+text] = true
 					messages = append(messages, transcript.Message{
-						Type: transcript.MsgUser, Text: text, Timestamp: ts,
+						Type: transcript.MsgUser, Text: text,
+						Images: contentImages(p.Content, blobs), Timestamp: ts,
 					})
 				case "assistant":
 					text := strings.Join(textPieces(p.Content), "\n\n")
@@ -184,7 +187,8 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 					seen["agent|"+ev.Timestamp+"|"+text] = true
 					messages = append(messages, transcript.Message{
 						Type: transcript.MsgAgent, Text: text,
-						Model: modelPtr(primaryModel), Timestamp: ts,
+						Images: contentImages(p.Content, blobs),
+						Model:  modelPtr(primaryModel), Timestamp: ts,
 					})
 				}
 				// role=developer 等其他角色不进入 transcript
@@ -251,9 +255,11 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 					applyToolIO(ref.index, name, input, output)
 					continue
 				}
-				// 其他工具：output 原样回填（JSON 字符串内容可解析为对象时用对象）
+				// 其他工具：output 原样回填（JSON 字符串内容可解析为对象时用对象）；
+				// 字符串内嵌的 data URL 提取为 blob 引用
 				if out := parsedJSONString(p.Output); out != nil {
 					messages[ref.index].Output = out
+					attachOutputImages(&messages[ref.index], out, blobs)
 				}
 
 			case "custom_tool_call":
@@ -302,9 +308,10 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 					}
 					continue
 				}
-				// 其他 custom 工具：output 原样回填
+				// 其他 custom 工具：output 原样回填；data URL 同样提取
 				if out := parsedJSONString(p.Output); out != nil {
 					messages[ref.index].Output = out
+					attachOutputImages(&messages[ref.index], out, blobs)
 				}
 			}
 		}
@@ -367,7 +374,7 @@ func Convert(data []byte, _ Options) (*transcript.UnifiedTranscript, error) {
 		}
 	}
 	tr.Messages = messages
-	return tr, nil
+	return &transcript.ConversionResult{Transcript: tr, Blobs: blobs}, nil
 }
 
 // toolCallRef 记录 function_call 的消息下标与命令上下文，供 output 回填重建。

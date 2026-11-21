@@ -1,6 +1,9 @@
 package codex
 
 import (
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"strings"
@@ -39,10 +42,11 @@ func TestCodexRepoURLLowercased(t *testing.T) {
 		`{"timestamp":"2026-11-19T10:00:01Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hello"}]}}`,
 	}, "\n"))
 
-	tr, err := Convert(data, Options{})
+	res, err := Convert(data, Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tr := res.Transcript
 	if tr.ID != "sess-1" {
 		t.Fatalf("id = %q, want sess-1", tr.ID)
 	}
@@ -57,10 +61,11 @@ func TestCodexRepoURLLowercased(t *testing.T) {
 // TestCodexCrud 是 codex-crud.jsonl 的 golden 行为规格：消息序列、shell 工具重建、
 // token_count 聚合与元信息全部按 agentlogs fork 语义核对。
 func TestCodexCrud(t *testing.T) {
-	tr, err := Convert(readTestdata(t, "codex-crud.jsonl"), Options{})
+	res, err := Convert(readTestdata(t, "codex-crud.jsonl"), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tr := res.Transcript
 	if tr.Source != transcript.SourceCodex {
 		t.Fatalf("source %q", tr.Source)
 	}
@@ -231,10 +236,11 @@ func TestCodexCustomToolKeepsRawName(t *testing.T) {
 		`{"timestamp":"2026-01-25T10:32:08.476Z","type":"response_item","payload":{"type":"custom_tool_call","call_id":"c1","name":"mcp_tool","input":"do something"}}`,
 		`{"timestamp":"2026-01-25T10:32:08.509Z","type":"response_item","payload":{"type":"custom_tool_call_output","call_id":"c1","output":"{\"result\":\"ok\"}"}}`,
 	}
-	tr, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	res, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tr := res.Transcript
 	m := findTool(tr.Messages, "mcp_tool")
 	if m == nil {
 		t.Fatal("no mcp_tool tool-call (raw name must be kept)")
@@ -254,10 +260,11 @@ func TestCodexFunctionCallDedup(t *testing.T) {
 		`{"timestamp":"2026-01-25T10:32:10.281Z","type":"response_item","payload":{"type":"function_call","name":"exec_command","arguments":"{\"cmd\":\"ls\"}","call_id":"dup1"}}`,
 		`{"timestamp":"2026-01-25T10:32:10.376Z","type":"response_item","payload":{"type":"function_call_output","call_id":"dup1","output":"\"Output:\\nfile\\n\""}}`,
 	}
-	tr, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	res, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tr := res.Transcript
 	if tr.ToolCount != 1 {
 		t.Fatalf("toolCount=%d, want 1 (duplicate function_call dropped)", tr.ToolCount)
 	}
@@ -269,11 +276,140 @@ func TestCodexIDFallback(t *testing.T) {
 		`{"timestamp":"2026-01-25T10:32:00.708Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"hi"}]}}`,
 		`{"timestamp":"2026-01-25T10:32:11.490Z","type":"response_item","payload":{"type":"message","role":"assistant","content":[{"type":"output_text","text":"done"}]}}`,
 	}
-	tr, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	res, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
 	if err != nil {
 		t.Fatal(err)
 	}
+	tr := res.Transcript
 	if tr.ID != "codex-1769337131490" {
 		t.Fatalf("id %q, want codex-1769337131490", tr.ID)
+	}
+}
+
+// ---------------------------------------------------------------------------
+// 图片提取（M4 Task 3）：content 部件 / output 文本中的 data URL → 内容寻址 blob
+
+// 1x1 PNG（红点）的标准 base64，供合成用例复用。
+const testPNGBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP8z8BQDwAEhQGAhKmMIQAAAABJRU5ErkJggg=="
+
+// images fixture：用户消息 content 里的 input_image data URL 提取为引用 + blob，
+// 原始 data URL 不进任何消息文本。
+func TestCodexImagesExtracted(t *testing.T) {
+	res, err := Convert(readTestdata(t, "codex-images.jsonl"), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := res.Transcript
+
+	var refs []transcript.ImageRef
+	for _, m := range tr.Messages {
+		refs = append(refs, m.Images...)
+		if strings.Contains(m.Text, "data:image") {
+			t.Fatalf("data URL leaked into message text: %.80s", m.Text)
+		}
+	}
+	if len(refs) != 1 {
+		t.Fatalf("refs = %d, want 1 (fixture has a single image)", len(refs))
+	}
+	if len(res.Blobs) != 1 {
+		t.Fatalf("blobs = %d, want 1", len(res.Blobs))
+	}
+	ref := refs[0]
+	b, ok := res.Blobs[ref.Sha256]
+	if !ok {
+		t.Fatalf("ref %s has no blob", ref.Sha256)
+	}
+	sum := sha256.Sum256(b)
+	if hex.EncodeToString(sum[:]) != ref.Sha256 {
+		t.Fatal("blob content sha mismatch")
+	}
+	if ref.MediaType != "image/png" {
+		t.Fatalf("mediaType = %q, want image/png", ref.MediaType)
+	}
+	// 引用挂在带图的用户消息上
+	found := false
+	for _, m := range tr.Messages {
+		if m.Type == transcript.MsgUser && len(m.Images) == 1 && strings.Contains(m.Text, "claude code label break") {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatal("image ref not attached to the user message")
+	}
+}
+
+// 白名单外的 media type（image/avif）丢弃引用与 blob，不报错。
+func TestCodexImageNonWhitelistDropped(t *testing.T) {
+	lines := []string{
+		`{"timestamp":"2026-02-01T01:07:46.801Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"weird format"},{"type":"input_image","image_url":"data:image/avif;base64,` + testPNGBase64 + `"}]}}`,
+	}
+	res, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range res.Transcript.Messages {
+		if len(m.Images) != 0 {
+			t.Fatalf("non-whitelist image leaked a ref: %+v", m)
+		}
+		if strings.Contains(m.Text, "data:image") {
+			t.Fatal("data URL leaked into text")
+		}
+	}
+	if len(res.Blobs) != 0 {
+		t.Fatalf("non-whitelist image produced blobs: %d", len(res.Blobs))
+	}
+}
+
+// 解码后超过 10MB 的图片拒绝（无引用无 blob）。
+func TestCodexImageOversizeRejected(t *testing.T) {
+	big := base64.StdEncoding.EncodeToString(make([]byte, 10<<20+1))
+	lines := []string{
+		`{"timestamp":"2026-02-01T01:07:46.801Z","type":"response_item","payload":{"type":"message","role":"user","content":[{"type":"input_text","text":"huge"},{"type":"input_image","image_url":"data:image/png;base64,` + big + `"}]}}`,
+	}
+	res, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, m := range res.Transcript.Messages {
+		if len(m.Images) != 0 {
+			t.Fatalf("oversize image leaked a ref: %+v", m)
+		}
+	}
+	if len(res.Blobs) != 0 {
+		t.Fatalf("oversize image produced blobs: %d", len(res.Blobs))
+	}
+}
+
+// output 字符串内嵌 data URL：提取入库，原 URL 替换为 blob:<sha> 引用。
+func TestCodexOutputDataURLExtracted(t *testing.T) {
+	lines := []string{
+		`{"timestamp":"2026-02-01T01:07:46.801Z","type":"session_meta","payload":{"id":"img-out","cwd":"/work/x"}}`,
+		`{"timestamp":"2026-02-01T01:07:47.000Z","type":"response_item","payload":{"type":"function_call","call_id":"c1","name":"view_image","arguments":"{\"path\":\"shot.png\"}"}}`,
+		`{"timestamp":"2026-02-01T01:07:48.000Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"captured:\ndata:image/png;base64,` + testPNGBase64 + `\nend"}}`,
+	}
+	res, err := Convert([]byte(strings.Join(lines, "\n")), Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := res.Transcript
+	var shot *transcript.Message
+	for i := range tr.Messages {
+		m := &tr.Messages[i]
+		if m.Type == transcript.MsgToolCall {
+			shot = m
+		}
+	}
+	if shot == nil || len(shot.Images) != 1 {
+		t.Fatalf("tool-call images = %+v, want 1 ref", shot)
+	}
+	out := string(shot.Output)
+	if strings.Contains(out, "iVBORw0KGgo") || strings.Contains(out, "data:image") {
+		t.Fatalf("data URL still inlined in output: %.120s", out)
+	}
+	if !strings.Contains(out, "blob:"+shot.Images[0].Sha256) {
+		t.Fatalf("output missing blob reference: %.200s", out)
+	}
+	if len(res.Blobs) != 1 {
+		t.Fatalf("blobs = %d, want 1", len(res.Blobs))
 	}
 }
