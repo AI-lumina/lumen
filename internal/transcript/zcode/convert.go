@@ -66,29 +66,37 @@ func Convert(dbPath, sessionID string, opts Options) (*transcript.ConversionResu
 		created:     created,
 		images:      newImageLoader(opts.ZcodeDir),
 		seenCompact: map[string]bool{},
+		usage:       map[string]*transcript.TokenUsage{},
 	}
 	messages := c.build(msgs, parts)
+	c.skipped.images = c.images.stats
+	c.skipped.logf(opts.Logf, sessionID)
 	if len(messages) == 0 {
 		return nil, ErrNoRecords
 	}
-	c.skipped.images = c.images.stats
-	c.skipped.logf(opts.Logf, sessionID)
 
+	usages := c.modelUsages()
 	tr := &transcript.UnifiedTranscript{
 		V:            1,
 		ID:           sessionID,
 		Source:       transcript.SourceZcode,
 		Timestamp:    time.UnixMilli(created).UTC(),
 		Git:          &transcript.GitContext{},
+		TokenUsage:   transcript.Aggregate(usages),
+		CostUSD:      transcript.CostUSD(usages),
 		MessageCount: len(messages),
 		Messages:     messages,
 	}
+	tr.BlendedTokens = transcript.BlendedTokens(tr.TokenUsage)
 	for i := range messages {
 		switch messages[i].Type {
 		case transcript.MsgToolCall:
 			tr.ToolCount++
 		case transcript.MsgUser:
 			tr.UserMsgCount++
+		}
+		if name := messages[i].Model; name != nil && *name != "" {
+			tr.Model = name // 最近一条带模型名的 assistant 消息
 		}
 	}
 	if dir.Valid && dir.String != "" {
@@ -101,7 +109,7 @@ func Convert(dbPath, sessionID string, opts Options) (*transcript.ConversionResu
 // ---------------------------------------------------------------------------
 // 加载
 
-// msgRow 与 partRow 是库行的最小投影。
+// msgRow 是 message 行的最小投影；part 行在 loadParts 里按 message_id 归组为 json.RawMessage 原文。
 type msgRow struct {
 	id      string
 	created int64
@@ -182,7 +190,7 @@ type zcTime struct {
 }
 
 // zcTokens 是 assistant 消息自带的用量。input 含 cache.read（与 Codex 的 OpenAI
-// 口径相同）；全版本都有，而 model_usage 表是 ZCode 后来才加的。
+// 口径相同）；全版本都有，而 model_usage 表是 ZCode 后来才加的。Task 8 起由 addUsage 读取。
 type zcTokens struct {
 	Total     int64   `json:"total"`
 	Input     int64   `json:"input"`
@@ -241,7 +249,7 @@ type zcPart struct {
 }
 
 type zcToolState struct {
-	Status      string          `json:"status"`
+	Status      string          `json:"status"` // 实测恒为 completed/error；本包不按 status 分支，判错只看 Error
 	Input       json.RawMessage `json:"input"`
 	Output      json.RawMessage `json:"output"`
 	Error       string          `json:"error"`
@@ -253,9 +261,11 @@ type zcToolState struct {
 
 // converter 承载单次转换的状态。
 type converter struct {
-	created     int64 // 会话创建时间（毫秒）
+	created     int64 // 会话创建时间（毫秒）；Task 8 起 fork 用量排除用
 	images      *imageLoader
 	seenCompact map[string]bool
+	usage       map[string]*transcript.TokenUsage // 模型 → 累计
+	usageOrder  []string                          // 模型首次出现顺序（输出稳定）
 	skipped     skipStats
 }
 
@@ -359,6 +369,8 @@ func (c *converter) build(msgs []msgRow, parts map[string][]json.RawMessage) []t
 			if msg, ok := userMessage(userTexts, userRefs, userImages, ts); ok {
 				out = append(out, msg)
 			}
+		} else {
+			c.addUsage(&m, msgs[i].created)
 		}
 	}
 	return out
@@ -479,4 +491,51 @@ func (s skipStats) logf(logf func(string, ...any), sessionID string) {
 		return
 	}
 	logf("zcode %s: skipped %s", sessionID, strings.Join(items, ", "))
+}
+
+// addUsage 把一条 assistant 消息的 tokens 累计到对应模型。
+//
+// 纳入条件：tokens.total > 0，且消息创建时间不早于会话创建时间。后一条是为
+// fork 准备的：fork 从父会话复制来的消息自带 tokens，父会话已经计过一次。
+//
+// 字段映射（input 含 cache.read，与 Codex 的 OpenAI 口径相同）：
+//
+//	InputTokens       += input - cache.read
+//	CachedInputTokens += cache.read
+func (c *converter) addUsage(m *zcMessage, rowCreated int64) {
+	u := m.Tokens
+	if u == nil || u.Total <= 0 {
+		return
+	}
+	created := rowCreated
+	if m.Time != nil && m.Time.Created > 0 {
+		created = m.Time.Created
+	}
+	if created < c.created {
+		return
+	}
+	name := m.modelName()
+	if name == "" {
+		name = "unknown"
+	}
+	if _, ok := c.usage[name]; !ok {
+		c.usage[name] = &transcript.TokenUsage{}
+		c.usageOrder = append(c.usageOrder, name)
+	}
+	cached := min(u.Cache.Read, u.Input) // 防御：cache.read 不应超过 input
+	acc := c.usage[name]
+	acc.InputTokens += u.Input - cached
+	acc.CachedInputTokens += cached
+	acc.OutputTokens += u.Output
+	acc.ReasoningOutputTokens += u.Reasoning
+	acc.TotalTokens += u.Total
+}
+
+// modelUsages 按首次出现顺序输出逐模型用量（交给 transcript 的聚合与计价单点）。
+func (c *converter) modelUsages() []transcript.ModelUsage {
+	out := make([]transcript.ModelUsage, 0, len(c.usageOrder))
+	for _, name := range c.usageOrder {
+		out = append(out, transcript.ModelUsage{Model: name, Usage: *c.usage[name]})
+	}
+	return out
 }

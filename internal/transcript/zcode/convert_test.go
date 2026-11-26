@@ -1,12 +1,14 @@
 package zcode
 
 import (
+	"database/sql"
 	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"lumen/internal/transcript"
 	"lumen/internal/transcript/zcode/zcodetest"
@@ -242,5 +244,100 @@ func TestConvertSchemaError(t *testing.T) {
 	var se *ErrSchema
 	if !errors.As(err, &se) {
 		t.Fatalf("err = %v, want *ErrSchema", err)
+	}
+}
+
+// 用量取自 assistant 消息的 tokens（合成库没有 model_usage 表，旧会话照样有用量）。
+// input 含 cache read：非缓存输入 = input - cache.read。
+func TestConvertUsageFromAssistantTokens(t *testing.T) {
+	_, dbPath := seedRichSession(t)
+	res, err := Convert(dbPath, "s1", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := res.Transcript
+	// m2: 113820 - 112384 = 1436 非缓存输入；m6: 100 - 80 = 20
+	want := transcript.TokenUsage{
+		InputTokens: 1456, CachedInputTokens: 112464, OutputTokens: 1923,
+		ReasoningOutputTokens: 0, TotalTokens: 115833,
+	}
+	if tr.TokenUsage != want {
+		t.Errorf("TokenUsage = %+v; want %+v", tr.TokenUsage, want)
+	}
+	if tr.BlendedTokens != 3379 { // 1456 + 1923
+		t.Errorf("BlendedTokens = %d", tr.BlendedTokens)
+	}
+	if tr.CostUSD != 0 { // ZCode 的模型不在价目表
+		t.Errorf("CostUSD = %v", tr.CostUSD)
+	}
+	// Model 取最近一条带模型名的 assistant 消息（m9）
+	if tr.Model == nil || *tr.Model != "GLM-5.3" {
+		t.Errorf("Model = %v", tr.Model)
+	}
+	if wantTS := time.UnixMilli(ts).UTC(); !tr.Timestamp.Equal(wantTS) {
+		t.Errorf("Timestamp = %v, want %v", tr.Timestamp, wantTS)
+	}
+}
+
+// fork 会话：继承来的消息照常显示，但其 tokens 不重复计入。
+func TestConvertForkExcludesInheritedUsage(t *testing.T) {
+	_, dbPath := zcodetest.NewDB(t)
+	forkCreated := ts + 10000
+	zcodetest.InsertSession(t, dbPath, "s-parent", "interactive", `C:\work\repo`, ts, ts+5000, false)
+	zcodetest.InsertSession(t, dbPath, "s-fork", "fork", `C:\work\repo`, forkCreated, ts+20000, false)
+	// 继承的消息保留原始创建时间（早于 fork 会话的创建时间）
+	zcodetest.InsertMessage(t, dbPath, "m-inherited", "s-fork", ts+500,
+		`{"role":"assistant","time":{"created":`+strconv.FormatInt(ts+500, 10)+`},"modelID":"GLM-5.3","tokens":{"total":1000,"input":1000,"output":10,"cache":{"read":0}}}`)
+	zcodetest.InsertPart(t, dbPath, "p-inherited", "m-inherited", "s-fork", ts+500, `{"type":"text","text":"父会话里的回答"}`)
+	// fork 之后新增的消息
+	zcodetest.InsertMessage(t, dbPath, "m-native", "s-fork", forkCreated+500,
+		`{"role":"assistant","time":{"created":`+strconv.FormatInt(forkCreated+500, 10)+`},"modelID":"GLM-5.3","tokens":{"total":300,"input":300,"output":5,"cache":{"read":100}}}`)
+	zcodetest.InsertPart(t, dbPath, "p-native", "m-native", "s-fork", forkCreated+500, `{"type":"text","text":"fork 之后的回答"}`)
+
+	res, err := Convert(dbPath, "s-fork", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := res.Transcript
+	if tr.MessageCount != 2 {
+		t.Fatalf("MessageCount = %d, want 2 (inherited message is still shown)", tr.MessageCount)
+	}
+	want := transcript.TokenUsage{InputTokens: 200, CachedInputTokens: 100, OutputTokens: 5, TotalTokens: 300}
+	if tr.TokenUsage != want {
+		t.Errorf("TokenUsage = %+v; want %+v (inherited usage excluded)", tr.TokenUsage, want)
+	}
+}
+
+// 旧版结构（无 sequence / task_type / directory）：按时间排序，cwd 为空，照常转换。
+func TestConvertLegacySchema(t *testing.T) {
+	path := writeLegacyDB(t)
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, stmt := range []string{
+		`INSERT INTO session (id, time_created, time_updated) VALUES ('s-old', 1000, 5000)`,
+		// 乱序插入：晚的先插
+		`INSERT INTO message (id, session_id, time_created, data) VALUES ('m-late', 's-old', 2000, '{"role":"user","time":{"created":2000}}')`,
+		`INSERT INTO message (id, session_id, time_created, data) VALUES ('m-early', 's-old', 1500, '{"role":"user","time":{"created":1500}}')`,
+		`INSERT INTO part (id, message_id, session_id, time_created, data) VALUES ('p-late', 'm-late', 's-old', 2000, '{"type":"text","text":"第二条"}')`,
+		`INSERT INTO part (id, message_id, session_id, time_created, data) VALUES ('p-early', 'm-early', 's-old', 1500, '{"type":"text","text":"第一条"}')`,
+	} {
+		if _, err := db.Exec(stmt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	db.Close()
+
+	res, err := Convert(path, "s-old", Options{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tr := res.Transcript
+	if tr.Cwd != nil {
+		t.Errorf("Cwd = %v, want nil (no directory column)", tr.Cwd)
+	}
+	if len(tr.Messages) != 2 || tr.Messages[0].Text != "第一条" || tr.Messages[1].Text != "第二条" {
+		t.Fatalf("messages out of chronological order: %+v", tr.Messages)
 	}
 }
