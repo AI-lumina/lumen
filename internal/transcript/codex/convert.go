@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"os"
 	"regexp"
 	"strings"
 	"time"
@@ -355,7 +354,7 @@ func Convert(data []byte, _ Options) (*transcript.ConversionResult, error) {
 		Git:           &transcript.GitContext{},
 	}
 	if cwd != "" {
-		formatted := formatCwdWithTilde(cwd)
+		formatted := transcript.FormatCwdWithTilde(cwd)
 		tr.Cwd = &formatted
 	}
 	if gitBranch != "" {
@@ -587,20 +586,4 @@ func max64(a, b int64) int64 {
 		return a
 	}
 	return b
-}
-
-var reHomePrefix = regexp.MustCompile(`^(/Users/[^/]+|/home/[^/]+)`)
-
-// formatCwdWithTilde 把家目录前缀折叠为 ~。
-func formatCwdWithTilde(p string) string {
-	if home, err := os.UserHomeDir(); err == nil && home != "" && strings.HasPrefix(p, home) {
-		rest := p[len(home):]
-		if rest == "" || strings.HasPrefix(rest, "/") || strings.HasPrefix(rest, "\\") {
-			return "~" + rest
-		}
-	}
-	if loc := reHomePrefix.FindString(p); loc != "" {
-		return "~" + p[len(loc):]
-	}
-	return p
 }
