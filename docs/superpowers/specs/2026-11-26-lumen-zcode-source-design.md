@@ -3,7 +3,7 @@
 **日期**：2026-11-26
 **状态**：待用户审阅
 **前置**：M4 已合并 main（a3c489d）——watcher 去抖/上传、图片管线、ingest、ACL、前端渲染器均已交付
-**性质**：新增第三个采集来源。claude-code / codex 两家的解析与发现逻辑不变，仅 §7.4 的两处共享改动会作用到三家
+**性质**：新增第三个采集来源。claude-code / codex 两家的解析与发现逻辑不变；§7.4 的两处共享改动会作用到三家，§7.1 的助手上提与 §7.5 的 Read 渲染器小改对两家的行为不变
 
 ---
 
@@ -262,6 +262,8 @@ SELECT message_id, data FROM part WHERE session_id = ?
 | `Error` | `state.error` 非空时写入（实测为字符串） |
 | `Images` | `state.attachments[]` 中 `type == "file"` 且 `mime` 为 `image/*` 的项，解析方式同 §6.5 |
 
+工具为 Edit 且有输出时，写出前经 `transcript.NormalizeEditInput` 把输入改写为 diff 形态（同 claudecode，见 §7.5）。
+
 **Transcript 头**：
 
 | 字段 | 取值 |
@@ -344,6 +346,7 @@ func BashOutputs(dbPath, sessionID string) ([]BashCall, error)
 ### 7.1 `internal/transcript`
 
 - `types.go`：加 `SourceZcode Source = "zcode"`，`Valid()` 纳入。
+- 新文件 `shared.go`：`NormalizeEditInput` 与 `FormatCwdWithTilde` 两个助手，从 claudecode / codex 里逐字相同的私有副本上提（行为不变，原有 golden 测试保护）。zcode 直接复用，不抄第三份。
 
 ### 7.2 新包 `internal/transcript/zcode`
 
@@ -377,7 +380,9 @@ func BashOutputs(dbPath, sessionID string) ([]BashCall, error)
 
 - 服务端：无需改动。`transcripts.source` 列无约束，ingest 只经 `Source.UnmarshalJSON` 校验。ingest 的 multipart 上限是 128MB，最大会话放得下。补一条 `source=zcode` 的 ingest 测试。
 - 前端：`web/src/pages/List.tsx` 与 `Detail.tsx` 的来源标签各加一个 zcode 分支（配色 + 文案 `ZCode`）。`types.ts` 里 `source` 是 `string`，不用改。
-- 渲染器：ZCode 的工具名与 Claude Code 同名（Bash / Read / Edit / Write），现有渲染器直接命中；其余（`mcp__*`、Skill、Agent、TodoWrite 等）走已有的 JSON 兜底。不用改。
+- 渲染器：ZCode 的工具名与 Claude Code 同名（Bash / Read / Edit / Write），现有渲染器直接命中；其余（`mcp__*`、Skill、Agent、TodoWrite 等）走已有的 JSON 兜底。**规划期核对渲染器后补了两处小改**：
+  1. ZCode 的 Edit 输入是原始的 `{file_path, old_string, new_string}`，而 `DiffView` 只认改写后的 `{file_path, diff}` 形态（claudecode 一直在做这一步改写）。zcode 转换时必须调用 `NormalizeEditInput`，否则 diff 区为空。
+  2. ZCode 的 Read 输出是带 `cat -n` 行号的纯文本，`file.tsx` 的行号剥离条件原本只对结构化输出生效。放宽到纯文本后不再双重编号；Claude Code 的纯文本输出用 `→` 分隔，不匹配该正则，行为不变。
 
 ## 8. 错误处理
 
@@ -463,4 +468,4 @@ func BashOutputs(dbPath, sessionID string) ([]BashCall, error)
 
 ## 13. 任务分组（供实施计划）
 
-① `SourceZcode` + zcode 包骨架（只读打开、结构自检、合成库构造器）→ ② 发现与指纹 + watcher 接线（配置、状态键、日志名、`Discover` 签名、来源级错误隔离）→ ③ 转换映射 → ④ 用量 → ⑤ 图片 → ⑥ commit 回读 → ⑦ 上传超时按体积放宽 → ⑧ 服务端测试与前端标签 → ⑨ 实机验收。
+① 上提两个共享助手 → ② `SourceZcode` + zcode 包骨架（只读打开、结构自检、合成库构造器）→ ③ 发现与指纹 + watcher 接线（配置、状态键、日志名、`Discover` 签名、来源级错误隔离）→ ④ 转换映射 → ⑤ 用量 → ⑥ 图片 → ⑦ commit 回读 → ⑧ 上传超时按体积放宽 → ⑨ 服务端测试与前端 → ⑩ 实机验收。
