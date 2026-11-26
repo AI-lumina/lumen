@@ -53,3 +53,23 @@ unset LUMEN_CONFIG_DIR LUMEN_DATA LUMEN_SECRET
 ```
 
 真实会话数据只存在于上面两个临时目录里，删除即清理完毕。
+
+---
+
+## 3. 本地全链路预验（2026-11-27，已由 agent 执行）
+
+按用户指定的 8 步在隔离环境（临时 LUMEN_CONFIG_DIR / LUMEN_DATA，127.0.0.1:3990）走通全链路：
+构建 → 起服务端 → `-seed-admin` tester → admin UI 建 client1 → device flow 客户端登录（browser 批准）
+→ `claude -p` 生成新会话（标记 LUMEN-E2E-MARKER-1126）→ `watch --once` 采集 → admin 浏览器验证
+→ ACL 矩阵授权 → client1 浏览器验证 → client2 零授权负向验证。
+
+结果：213 会话入库（zcode 193+ / claude-code 9 / codex 3），42.4 亿 tokens、费用 $0（按设计），
+5 仓库归属正确，详情页/徽标/统计/ACL 全部正常；client2 零授权可见 0 条。
+
+**抓到并修复一个真 bug**（commit 9b3e5cc）：`Redact` 曾对原始 JSON 文本直接应用 1647 条密钥正则，
+宽跨度长尾模式（`(webhook).+(secret|token|key).+`，巨匹配 1873 字节）把 `"numLines":170` 等数字值
+一并掩码成非法 JSON，首轮 9 个会话上传失败。改为值级脱敏（解码 → 只对字符串值脱敏 → 重编码），
+失败会话凭"失败不记指纹"语义自动重试成功（第二轮 12 上传 0 失败）。
+
+**流程备注**：device flow 的归属取决于谁在浏览器批准——客户端要以 client1 身份登录，批准时浏览器
+必须处于 client1 会话。前端无登出按钮（预验中用 API /api/auth/logout 代替，记为待办）。
