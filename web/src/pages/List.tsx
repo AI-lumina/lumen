@@ -22,10 +22,12 @@ function SourceBadge({ source }: { source: string }) {
       ? "border-sky-800 bg-sky-950/60 text-sky-300"
       : source === "codex"
         ? "border-emerald-800 bg-emerald-950/60 text-emerald-300"
-        : "border-zinc-700 bg-zinc-800 text-zinc-400";
+        : source === "zcode"
+          ? "border-violet-800 bg-violet-950/60 text-violet-300"
+          : "border-zinc-700 bg-zinc-800 text-zinc-400";
   return (
     <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${cls}`}>
-      {source}
+      {source === "zcode" ? "ZCode" : source}
     </span>
   );
 }

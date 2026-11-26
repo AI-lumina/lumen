@@ -40,7 +40,9 @@ function renderLines(m: Message): { n: number; text: string }[] | null {
 
   const lines = raw.replace(/\n$/, "").split("\n");
   const numbered = lines.filter((l) => NUM_PREFIX_RE.test(l)).length;
-  if (fc && numbered >= Math.max(1, Math.floor(lines.length * 0.8))) {
+  // 纯字符串输出同样适用：ZCode 的 Read 输出是带 "     1\t" 前缀的纯文本，不剥离会与
+  // 行号槽形成双重编号。Claude Code 的纯文本输出用 "→" 分隔，不匹配 NUM_PREFIX_RE，行为不变。
+  if (numbered >= Math.max(1, Math.floor(lines.length * 0.8))) {
     // 自带编号：剥掉前缀保留行号
     let first = 1;
     const out: { n: number; text: string }[] = [];

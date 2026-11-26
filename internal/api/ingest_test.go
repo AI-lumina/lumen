@@ -10,6 +10,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -219,5 +220,43 @@ func TestIngestBlobShaMismatch(t *testing.T) {
 	// 未落任何文件
 	if _, err := os.Stat(filepath.Join(s.BlobDir, "blobs", "deadbeef")); !os.IsNotExist(err) {
 		t.Fatalf("blob deadbeef should not exist, err=%v", err)
+	}
+}
+
+// source=zcode 的会话可入库；可见性走同一个 ACL 谓词：
+// 上传者自己与 admin 可见，未被授权的其他成员不可见。
+func TestIngestAcceptsZcodeSource(t *testing.T) {
+	s, tsrv := newTestServer(t)
+	admin := mustCreateUser(t, s, "bob") // 库里的首个用户自动成为 admin
+	alice := mustCreateUser(t, s, "alice")
+	carol := mustCreateUser(t, s, "carol")
+	adminToken := loginAs(t, tsrv, admin)
+	aliceToken := loginAs(t, tsrv, alice)
+	carolToken := loginAs(t, tsrv, carol)
+
+	tr := strings.Replace(sampleTranscript, `"source":"codex"`, `"source":"zcode"`, 1)
+	body, ctype := ingestBody(t, tr, "")
+	resp := postIngest(t, tsrv.URL, aliceToken, body, ctype)
+	var out struct {
+		ID     string `json:"id"`
+		Status string `json:"status"`
+	}
+	json.NewDecoder(resp.Body).Decode(&out)
+	resp.Body.Close()
+	if out.Status != "created" {
+		t.Fatalf("ingest zcode: status %q", out.Status)
+	}
+
+	status, body2, _ := authedDo(t, tsrv, "GET", aliceToken, "/api/transcripts")
+	if status != 200 || !strings.Contains(string(body2), `"source":"zcode"`) {
+		t.Fatalf("owner cannot see own zcode session: %d %s", status, body2)
+	}
+	status, body3, _ := authedDo(t, tsrv, "GET", carolToken, "/api/transcripts")
+	if status != 200 || strings.Contains(string(body3), `"source":"zcode"`) {
+		t.Fatalf("unauthorized member sees zcode session: %d %s", status, body3)
+	}
+	status, body4, _ := authedDo(t, tsrv, "GET", adminToken, "/api/transcripts")
+	if status != 200 || !strings.Contains(string(body4), `"source":"zcode"`) {
+		t.Fatalf("admin cannot see zcode session: %d %s", status, body4)
 	}
 }
