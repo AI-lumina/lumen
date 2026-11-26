@@ -12,6 +12,7 @@ import (
 
 	"lumen/internal/transcript"
 	"lumen/internal/transcript/zcode"
+	"lumen/internal/transcript/zcode/zcodetest"
 )
 
 // commit-track 的 transcript_id 必须与上传体（/api/ingest）里的会话 id 一致：
@@ -107,5 +108,39 @@ func TestRunPassSourceErrorIsNotAFailure(t *testing.T) {
 	}
 	if seen == "" {
 		t.Fatal("source error was not recorded for dedup")
+	}
+}
+
+// 过渡守卫（Task 11 移除）：zcode 条目到达 Ready 时直接记指纹跳过，
+// 不进上传管线——convert 尚无 zcode 分支，条目级失败会把 watcher 拖进退避。
+func TestProcessFileZcodeGuardSkipsWithoutFailing(t *testing.T) {
+	root, dbPath := zcodetest.NewDB(t)
+	const base = int64(1_795_600_000_000)
+	zcodetest.InsertSession(t, dbPath, "s1", "interactive", `C:\work\repo`, base, base+2000, false)
+	zcodetest.InsertMessage(t, dbPath, "m1", "s1", base+10, `{"role":"user"}`)
+
+	store := openTestStore(t)
+	cfg := Config{ZcodeDir: root, Quiet: true} // 无 ServerURL：守卫在上传之前返回
+	f := DiscoveredFile{
+		Path:      zcode.DBPath(root),
+		Source:    transcript.SourceZcode,
+		SessionID: "s1",
+		Cwd:       `C:\work\repo`,
+		State:     &FileState{MtimeMs: base + 2000, Size: 1},
+	}
+	states := map[string]FileState{}
+
+	// Record → Wait → Ready：三轮都不能报错（报错会计入 failStreak 触发退避）
+	for round := 0; round < 3; round++ {
+		if err := processFile(context.Background(), cfg, store, states, f, map[string]bool{}); err != nil {
+			t.Fatalf("round %d: err = %v, want nil (guard must not fail the entry)", round+1, err)
+		}
+	}
+	fp, err := store.GetFingerprint("zcode:s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := Fingerprint(FileState{MtimeMs: base + 2000, Size: 1}); fp != want {
+		t.Fatalf("fingerprint = %q, want %q", fp, want)
 	}
 }

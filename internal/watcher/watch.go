@@ -133,6 +133,8 @@ func runPass(ctx context.Context, cfg Config, store *LocalStore, states map[stri
 			*srcErrSeen = msg
 			cfg.logErrf("zcode source unavailable, will keep retrying (codex/claude unaffected): %v", srcErr)
 		}
+	} else {
+		*srcErrSeen = "" // 恢复后清零，复发重新告警
 	}
 	failures := 0
 	for _, f := range files {
@@ -172,6 +174,14 @@ func processFile(ctx context.Context, cfg Config, store *LocalStore, states map[
 	case Record, Wait, Reset, SkipUploaded:
 		return nil
 	case Ready:
+		// 过渡守卫（Task 11 移除）：convert/commit 回读尚不支持 zcode，
+		// 在此跳过并把指纹记为已处理，避免条目级失败把 watcher 拖进退避。
+		if f.Source == transcript.SourceZcode {
+			if err := store.SetFingerprint(key, Fingerprint(d.State)); err != nil {
+				return err
+			}
+			return nil
+		}
 		// deny 跳过不记指纹：之后 lumen allow 无需等文件变动即可恢复上传。
 		if skippedBySettings(cfg, f, deniedSeen) {
 			return nil
@@ -197,7 +207,7 @@ func processReady(ctx context.Context, cfg Config, store *LocalStore, f Discover
 	if err != nil {
 		// 尚无可转换内容（新会话文件只有 meta 等）不算失败：下轮文件增长后自然重评。
 		if errors.Is(err, claudecode.ErrNoRecords) || errors.Is(err, codex.ErrNoRecords) {
-			cfg.logf("no records yet in %s, skipping", filepath.Base(f.Path))
+			cfg.logf("no records yet in %s, skipping", f.Label())
 			return nil
 		}
 		return fmt.Errorf("convert: %w", err)
@@ -223,7 +233,7 @@ func processReady(ctx context.Context, cfg Config, store *LocalStore, f Discover
 		return fmt.Errorf("upload: %w", err)
 	}
 	cfg.logf("uploaded %s [%s] id=%s status=%s (%d messages)",
-		filepath.Base(f.Path), f.Source, res.ID, res.Status, tr.MessageCount)
+		f.Label(), f.Source, res.ID, res.Status, tr.MessageCount)
 
 	// commit 回读与上报（sha 去重幂等；失败则返回错误 → 本轮不记指纹，下轮连同重传一起重试）。
 	// transcript_id 用 tr.ID（上传体里的会话 id，前面已兜底为 f.SessionID），
@@ -284,7 +294,7 @@ func scanAndReportCommits(ctx context.Context, cfg Config, store *LocalStore, f 
 		commits, err = ScanCodexCommits(f.Path)
 	}
 	if err != nil {
-		cfg.logErrf("commit scan %s: %v (upload kept)", filepath.Base(f.Path), err)
+		cfg.logErrf("commit scan %s: %v (upload kept)", f.Label(), err)
 		return nil // 扫描失败不回滚上传；sha 未入库，文件变动后会重扫
 	}
 	if len(commits) == 0 {
