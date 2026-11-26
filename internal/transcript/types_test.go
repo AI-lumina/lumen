@@ -32,3 +32,18 @@ func TestRejectUnknownSource(t *testing.T) {
 		t.Fatalf("expected source validation error, got %v", err)
 	}
 }
+
+func TestZcodeSourceRoundtrip(t *testing.T) {
+	var tr UnifiedTranscript
+	raw := `{"v":1,"id":"x","source":"zcode","timestamp":"2026-11-26T10:00:00Z","messages":[]}`
+	if err := json.Unmarshal([]byte(raw), &tr); err != nil {
+		t.Fatalf("zcode source rejected: %v", err)
+	}
+	if tr.Source != "zcode" {
+		t.Fatalf("source = %q", tr.Source)
+	}
+	out, err := json.Marshal(tr)
+	if err != nil || !strings.Contains(string(out), `"source":"zcode"`) {
+		t.Fatalf("marshal = %s, %v", out, err)
+	}
+}
