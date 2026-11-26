@@ -95,6 +95,7 @@ func Convert(dbPath, sessionID string, opts Options) (*transcript.ConversionResu
 		case transcript.MsgUser:
 			tr.UserMsgCount++
 		}
+		// 仅 assistant 映射才带 Model；user/compaction 消息恒为 nil
 		if name := messages[i].Model; name != nil && *name != "" {
 			tr.Model = name // 最近一条带模型名的 assistant 消息
 		}

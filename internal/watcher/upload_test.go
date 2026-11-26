@@ -479,3 +479,23 @@ func TestUploadSetsBlobContentType(t *testing.T) {
 		t.Fatalf("blob part CT = %q, want %q", gotCT, mediaType)
 	}
 }
+
+// 上传超时按请求体体积放宽：基础 10s；超过 5MB 的部分每 MB 加 1s；封顶 120s。
+func TestUploadTimeoutForBodySize(t *testing.T) {
+	cases := []struct {
+		name  string
+		bytes int
+		want  time.Duration
+	}{
+		{"empty", 0, 10 * time.Second},
+		{"5MB boundary", 5 << 20, 10 * time.Second},
+		{"just over 5MB", 6<<20 + 1, 11 * time.Second},
+		{"largest zcode session ~23.5MB", 23<<20 + 1<<19, 28 * time.Second},
+		{"capped", 1 << 30, 120 * time.Second},
+	}
+	for _, c := range cases {
+		if got := uploadTimeoutFor(c.bytes); got != c.want {
+			t.Errorf("%s: uploadTimeoutFor(%d) = %s, want %s", c.name, c.bytes, got, c.want)
+		}
+	}
+}

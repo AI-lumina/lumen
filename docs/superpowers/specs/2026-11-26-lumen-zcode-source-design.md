@@ -392,7 +392,7 @@ func BashOutputs(dbPath, sessionID string) ([]BashCall, error)
 | 库打不开、损坏、被独占锁 | 本轮 zcode 来源为空；告警一次（按消息去重）；不计入退避 |
 | 必需的表或列缺失 | 同上，告警里列出缺失项 |
 | 可选列缺失 | 降级后继续 |
-| 发现与转换之间会话被删 | `ErrNotFound` → 跳过，不记指纹 |
+| 发现与转换之间会话被删 | `ErrNotFound` → 跳过并记指纹（删掉的会话不会再被 Discover 发现；无 time_deleted 列的降级模式下会反复出现，记指纹使其转为 SkipUploaded，避免无限循环） |
 | 会话还没有可映射内容 | `ErrNoRecords` → 跳过，不记指纹（同现有语义） |
 | 单行 JSON 坏、未知 role 或 part 类型 | 跳过并计数，不让整个会话失败 |
 | 图片缺失、超限、类型不符 | 跳过该图并计数，会话照常上传 |

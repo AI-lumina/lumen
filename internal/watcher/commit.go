@@ -247,7 +247,11 @@ func scanZcodeCommits(zcodeDir, sessionID string) ([]Commit, error) {
 		if !reGitCommitCmd.MatchString(call.Command) {
 			continue
 		}
-		if c, ok := parseCommitFromOutput(call.Output, time.UnixMilli(call.Time).UTC().Format(time.RFC3339)); ok {
+		ts := time.Now().UTC()
+		if call.Time > 0 {
+			ts = time.UnixMilli(call.Time).UTC()
+		}
+		if c, ok := parseCommitFromOutput(call.Output, ts.Format(time.RFC3339)); ok {
 			commits = append(commits, c)
 		}
 	}

@@ -21,8 +21,15 @@ import (
 	"lumen/internal/transcript"
 )
 
-// uploadTimeout 与 fork 对齐：上传请求硬超时 10s。
-const uploadTimeout = 10 * time.Second
+const (
+	// uploadTimeout 是上传请求的基础超时，也是 blob HEAD 探测的超时；
+	// 上传的实际超时按请求体体积放宽，见 uploadTimeoutFor。
+	uploadTimeout = 10 * time.Second
+	// maxUploadTimeout 是按体积放宽后的上限。
+	maxUploadTimeout = 120 * time.Second
+	// uploadTimeoutFreeBytes 以内的体积不额外加时。
+	uploadTimeoutFreeBytes = 5 << 20
+)
 
 // UploadResult 是 /api/ingest 的响应体（三态幂等：created/updated/unchanged）。
 type UploadResult struct {
@@ -30,12 +37,27 @@ type UploadResult struct {
 	Status string `json:"status"`
 }
 
+// uploadTimeoutFor 按请求体体积给出上传超时：基础 uploadTimeout，超过
+// uploadTimeoutFreeBytes 的部分每 MB 加 1s，封顶 maxUploadTimeout。
+// 小请求与原先的固定 10s 一致；大体积（zcode 会话映射后可达 ~23MB）在较慢
+// 链路上不再因固定超时而永远传不上去。
+func uploadTimeoutFor(bodyBytes int) time.Duration {
+	d := uploadTimeout
+	if over := bodyBytes - uploadTimeoutFreeBytes; over > 0 {
+		d += time.Duration(over>>20) * time.Second
+	}
+	if d > maxUploadTimeout {
+		d = maxUploadTimeout
+	}
+	return d
+}
+
 // Upload 把 UnifiedTranscript 以 multipart POST 到服务端 /api/ingest：
 // sha256 字段 = transcript JSON 的 sha256（服务端校验一致性），
 // unifiedTranscript 字段 = JSON 字符串，blob:<sha> 文件字段 = 内容寻址字节。
 // 上传前对每个 blob 做 HEAD /api/blobs/<sha> 探测，服务端已有的跳过（去重）。
 // tr.Git.Repo 为空时按 tr.Cwd 的 .git/config origin 归一化填充（无 git/origin
-// 保持私有会话语义）。10s 超时；Bearer 认证。
+// 保持私有会话语义）。超时按请求体体积放宽（uploadTimeoutFor）；Bearer 认证。
 func Upload(ctx context.Context, serverURL, token string, tr *transcript.UnifiedTranscript, blobs map[string][]byte) (UploadResult, error) {
 	fillGitRepo(tr)
 	blobs = filterExistingBlobs(ctx, serverURL, token, blobs)
@@ -84,7 +106,7 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 		return UploadResult{}, err
 	}
 
-	ctx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeoutFor(buf.Len()))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
 		strings.TrimRight(serverURL, "/")+"/api/ingest", &buf)

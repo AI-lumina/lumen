@@ -189,4 +189,35 @@ func TestProcessFileZcodeDebounceAndUpload(t *testing.T) {
 	if fp, err := store.GetFingerprint("zcode:s1"); err != nil || fp != "1795600000500:2" {
 		t.Fatalf("fingerprint = %q, %v", fp, err)
 	}
+
+	// 上传失败 → 不记指纹，下轮重试；恢复后成功。
+	f.State = &FileState{MtimeMs: created + 900, Size: 3}
+	run() // Reset
+	run() // Wait
+	failing := int64(0)
+	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		failing++
+		if failing < 2 { // 仅第 1 次调用（下面的直调）返回 500；随后的恢复轮返回成功
+			w.WriteHeader(http.StatusInternalServerError)
+			return
+		}
+		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			t.Errorf("parse multipart: %v", err)
+		}
+		uploads++
+		_, _ = w.Write([]byte(`{"id":"z2","status":"updated"}`))
+	})
+	if err := processFile(ctx, cfg, store, states, f, denied); err == nil {
+		t.Fatal("upload 500 must surface as an error (round stays failed, no fingerprint)")
+	}
+	if fp, err := store.GetFingerprint("zcode:s1"); err != nil || fp != "1795600000500:2" {
+		t.Fatalf("fingerprint after failed upload = %q, %v; want unchanged", fp, err)
+	}
+	run() // 服务恢复 → Ready → 上传成功
+	if uploads != 3 {
+		t.Fatalf("uploads = %d, want 3 after recovery", uploads)
+	}
+	if fp, err := store.GetFingerprint("zcode:s1"); err != nil || fp != "1795600000900:3" {
+		t.Fatalf("fingerprint = %q, %v; want 1795600000900:3", fp, err)
+	}
 }
