@@ -194,10 +194,10 @@ func TestProcessFileZcodeDebounceAndUpload(t *testing.T) {
 	f.State = &FileState{MtimeMs: created + 900, Size: 3}
 	run() // Reset
 	run() // Wait
-	failing := int64(0)
+	failFirst := true
 	srv.Config.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		failing++
-		if failing < 2 { // 仅第 1 次调用（下面的直调）返回 500；随后的恢复轮返回成功
+		if failFirst {
+			failFirst = false // 仅直接调用的那轮失败（500）；恢复轮成功
 			w.WriteHeader(http.StatusInternalServerError)
 			return
 		}
