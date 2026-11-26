@@ -192,7 +192,7 @@ LIMIT ?
 
 每次操作独立打开，是为了对"ZCode 升级后换库文件"自愈：旧句柄失效只影响当次，下一轮自然用新文件。
 
-`checkSchema` 在每个入口（`Discover` / `Convert` / `BashOutputs`）各跑一次（3 次 `PRAGMA table_info`，可忽略）：
+`loadSchema`（经 `openChecked` 调用）在每个入口（`Discover` / `Convert` / `BashOutputs`）各跑一次（3 次 `PRAGMA table_info`，可忽略）：
 
 | 类别 | 列 | 缺失时 |
 |---|---|---|
@@ -308,7 +308,7 @@ file 对象的 url
   ├─ zcode-artifact://<sess>/<name>
   │    → 目录 <ZcodeDir>/cli/artifacts/<sess>/ 内按后缀 "-<name>." 匹配
   │      sess 取 URI 里的 id（不是当前会话 id，见 §4.4）
-  │      命中 0 个 → 缺失；命中多个 → 取字典序最小并记日志
+  │      命中 0 个 → 缺失；命中多个 → 取字典序最小
   └─ 绝对路径（旧版）
        → 必须位于 <ZcodeDir> 之内才读取，否则跳过
 
@@ -346,11 +346,11 @@ func BashOutputs(dbPath, sessionID string) ([]BashCall, error)
 ### 7.1 `internal/transcript`
 
 - `types.go`：加 `SourceZcode Source = "zcode"`，`Valid()` 纳入。
-- 新文件 `shared.go`：`NormalizeEditInput` 与 `FormatCwdWithTilde` 两个助手，从 claudecode / codex 里逐字相同的私有副本上提（行为不变，原有 golden 测试保护）。zcode 直接复用，不抄第三份。
+- 新文件 `shared.go`：`NormalizeEditInput` 与 `FormatCwdWithTilde` 两个助手——前者原为 claudecode 的私有 `rewriteEditInput`，后者在 claudecode / codex 里各有一份逐字相同的私有副本，上提为唯一实现（行为不变，原有 golden 测试保护）。zcode 直接复用，不抄第三份。
 
 ### 7.2 新包 `internal/transcript/zcode`
 
-`open.go`（打开 + `checkSchema`）、`discover.go`、`convert.go`、`artifacts.go`、`bash.go`，加对应测试与合成库构造器。不依赖 `internal/db`（打开的是外部库）。
+`open.go`（打开 + `loadSchema` 结构自检）、`discover.go`、`convert.go`、`artifacts.go`、`bash.go`，加对应测试与合成库构造器。不依赖 `internal/db`（打开的是外部库）。
 
 ### 7.3 `internal/watcher`
 
@@ -393,12 +393,12 @@ func BashOutputs(dbPath, sessionID string) ([]BashCall, error)
 | 必需的表或列缺失 | 同上，告警里列出缺失项 |
 | 可选列缺失 | 降级后继续 |
 | 发现与转换之间会话被删 | `ErrNotFound` → 跳过并记指纹（删掉的会话不会再被 Discover 发现；记指纹使同一会话若再次进入 Ready 时转为 SkipUploaded，防御降级模式下的重复转换） |
-| 会话还没有可映射内容 | `ErrNoRecords` → 跳过，不记指纹（同现有语义） |
+| 会话还没有可映射内容 | `ErrNoRecords` → 跳过并记指纹（同现有两家的既有语义；会话内容增长后 time_updated/消息数变化，不会误抑制） |
 | 单行 JSON 坏、未知 role 或 part 类型 | 跳过并计数，不让整个会话失败 |
 | 图片缺失、超限、类型不符 | 跳过该图并计数，会话照常上传 |
 | 转换成功但上传失败 | 不记指纹，下轮重试（现有行为） |
 
-跳过计数非零时打一条日志（`zcode <id>: skipped N parts, M images`），便于发现 ZCode 新版本带来的未知形态。
+跳过计数非零时打一条汇总日志（`zcode <id>: skipped N bad json rows, N unknown roles, N unknown part types, …`），便于发现 ZCode 新版本带来的未知形态。
 
 ## 9. 安全与隐私
 

@@ -1,6 +1,7 @@
 // 各解析器（claudecode / codex / zcode）共用的归一化助手。
-// 两个函数原先以逐字相同的私有副本存在于 claudecode/convert.go 与
-// codex/convert.go，这里上提为唯一实现，行为不变（原有 golden 测试保护）。
+// NormalizeEditInput 原为 claudecode/convert.go 的私有 rewriteEditInput；
+// FormatCwdWithTilde 在 claudecode 与 codex 中各有一份逐字相同的私有副本。
+// 上提为唯一实现，行为不变（原有 golden 测试保护）。
 package transcript
 
 import (
