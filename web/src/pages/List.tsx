@@ -2,9 +2,9 @@
 // 列表行字段来自 TranscriptRow（queries.go）；repo 名称由 /api/repos 的 id 映射解析。
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
-import { api, fetchMe } from "../api";
+import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
+import { Link, useNavigate } from "react-router-dom";
+import { api, apiPost, fetchMe } from "../api";
 import type { RepoRow, TranscriptRow } from "../types";
 import { formatCost, formatRelativeTime, formatTokens } from "../lib/format";
 import StatsCards from "../components/StatsCards";
@@ -104,6 +104,19 @@ export default function List() {
   const initialLoading = tq.isLoading;
   const loadError = tq.error;
 
+  // 退出登录：服务端吊销会话 → 清空缓存（避免下一个用户看到残留渲染）→ 回登录页。
+  const navigate = useNavigate();
+  const queryClient = useQueryClient();
+  async function onLogout() {
+    try {
+      await apiPost("/api/auth/logout");
+    } catch {
+      // 会话已失效（401 会跳登录页）也继续清理本地状态
+    }
+    queryClient.clear();
+    navigate("/login", { replace: true });
+  }
+
   return (
     <div className="mx-auto max-w-4xl px-4 py-6">
       <div className="mb-4 flex items-end justify-between gap-4">
@@ -117,6 +130,14 @@ export default function List() {
               管理
             </Link>
           )}
+          <button
+            type="button"
+            onClick={onLogout}
+            title={`退出 ${meQ.data?.user.username ?? ""}`}
+            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
+          >
+            退出
+          </button>
           <input
             type="search"
             placeholder="搜索模型 / 用户…"
