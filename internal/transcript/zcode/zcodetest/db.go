@@ -79,6 +79,9 @@ var schema = []string{
 //	base/cli/db/db.sqlite     会话库（WAL 模式）
 //	base/cli/artifacts/       图片 artifact
 //
+// WAL 设置持久化在 SQLite 文件头，之后 Exec、消费方的普通打开无需再带
+// pragma 即继承 WAL。
+//
 // base 不存在会被创建。
 func NewDBAt(t testing.TB, base string) (string, string) {
 	t.Helper()
