@@ -2,12 +2,16 @@ package watcher
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"testing"
 
 	"lumen/internal/transcript"
+	"lumen/internal/transcript/zcode"
 )
 
 // commit-track 的 transcript_id 必须与上传体（/api/ingest）里的会话 id 一致：
@@ -54,5 +58,54 @@ func TestProcessReadyCommitTrackUsesTranscriptID(t *testing.T) {
 	}
 	if gotCommitTrackID != "sess-meta-1" {
 		t.Fatalf("commit-track transcript_id = %q, want %q (tr.ID, uploaded session id)", gotCommitTrackID, "sess-meta-1")
+	}
+}
+
+// codex 与 claude 都显式配置时，zcode 目录仍要补默认值（原实现在这种情况下提前返回）。
+func TestFillHomeDirsFillsZcodeIndependently(t *testing.T) {
+	cfg := Config{CodexDir: "c", ClaudeDir: "l"}
+	if err := fillHomeDirs(&cfg); err != nil {
+		t.Fatal(err)
+	}
+	home, err := os.UserHomeDir()
+	if err != nil {
+		t.Skip("no home dir")
+	}
+	if want := filepath.Join(home, ".zcode"); cfg.ZcodeDir != want {
+		t.Fatalf("ZcodeDir = %q, want %q", cfg.ZcodeDir, want)
+	}
+}
+
+// 来源级错误不计入失败数：ZCode 库不可用时 watcher 不能进入退避，
+// 否则 codex / claude 的采集会跟着变慢。
+func TestRunPassSourceErrorIsNotAFailure(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "zcode")
+	if err := os.MkdirAll(filepath.Join(root, "cli", "db"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other, err := sql.Open("sqlite", zcode.DBPath(root))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := other.Exec(`CREATE TABLE something (x text)`); err != nil {
+		t.Fatal(err)
+	}
+	other.Close()
+
+	store := openTestStore(t)
+	cfg := Config{
+		CodexDir:  filepath.Join(dir, "no-codex"),
+		ClaudeDir: filepath.Join(dir, "no-claude"),
+		ZcodeDir:  root,
+		Quiet:     true,
+	}
+	seen := ""
+	failures := runPass(context.Background(), cfg, store, map[string]FileState{}, map[string]bool{}, &seen)
+	if failures != 0 {
+		t.Fatalf("failures = %d, want 0 (a source error must not trigger backoff)", failures)
+	}
+	if seen == "" {
+		t.Fatal("source error was not recorded for dedup")
 	}
 }

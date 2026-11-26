@@ -38,6 +38,7 @@ type Config struct {
 	Token     string
 	CodexDir  string // ~/.codex；空则按家目录推导
 	ClaudeDir string // ~/.claude；空则按家目录推导
+	ZcodeDir  string // ~/.zcode；空则按家目录推导
 	Interval  time.Duration
 	Once      bool // 三轮快速扫描后退出
 	Backfill  bool // 全量发现（忽略每来源 limit）
@@ -74,18 +75,19 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer store.Close()
 
-	cfg.logf("watching codex=%s claude=%s server=%s interval=%s (once=%v backfill=%v)",
-		cfg.CodexDir, cfg.ClaudeDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
+	cfg.logf("watching codex=%s claude=%s zcode=%s server=%s interval=%s (once=%v backfill=%v)",
+		cfg.CodexDir, cfg.ClaudeDir, cfg.ZcodeDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
 
 	states := make(map[string]FileState)
 	deniedSeen := make(map[string]bool) // deny 跳过只记一次日志
 	failStreak := 0                     // 连续含失败轮数 → 退避指数
+	srcErrSeen := ""                    // 来源级错误按消息去重，只告警一次
 
 	for pass := 0; ; pass++ {
 		if ctx.Err() != nil {
 			return nil
 		}
-		errCount := runPass(ctx, cfg, store, states, deniedSeen)
+		errCount := runPass(ctx, cfg, store, states, deniedSeen, &srcErrSeen)
 		if errCount > 0 {
 			failStreak++
 			cfg.logErrf("round %d finished with %d failure(s) (streak %d)", pass+1, errCount, failStreak)
@@ -116,13 +118,22 @@ func Run(ctx context.Context, cfg Config) error {
 }
 
 // runPass 跑一轮：发现 → 逐文件 processFile，返回本轮失败数。
-func runPass(ctx context.Context, cfg Config, store *LocalStore, states map[string]FileState, deniedSeen map[string]bool) int {
-	files := Discover(DiscoverConfig{
+// 来源级错误（目前只有 zcode：库打不开、结构不符）不计入失败——否则 ZCode 库
+// 一旦长期不可用，整个 watcher 会被拖进退避，codex/claude 跟着变慢。
+func runPass(ctx context.Context, cfg Config, store *LocalStore, states map[string]FileState, deniedSeen map[string]bool, srcErrSeen *string) int {
+	files, srcErr := Discover(DiscoverConfig{
 		CodexDir:  cfg.CodexDir,
 		ClaudeDir: cfg.ClaudeDir,
+		ZcodeDir:  cfg.ZcodeDir,
 		Limit:     discoverLimit,
 		All:       cfg.Backfill,
 	})
+	if srcErr != nil {
+		if msg := srcErr.Error(); msg != *srcErrSeen {
+			*srcErrSeen = msg
+			cfg.logErrf("zcode source unavailable, will keep retrying (codex/claude unaffected): %v", srcErr)
+		}
+	}
 	failures := 0
 	for _, f := range files {
 		if ctx.Err() != nil {
@@ -136,25 +147,26 @@ func runPass(ctx context.Context, cfg Config, store *LocalStore, states map[stri
 	return failures
 }
 
-// processFile 对单个文件执行去抖决策与（就绪时的）上传管线。
-// 指纹只在成功上传后记录；失败时文件保持未标记，下一轮重试（退避保护）。
+// processFile 对单个来源条目执行去抖决策与（就绪时的）上传管线。
+// 指纹只在成功上传后记录；失败时保持未标记，下一轮重试（退避保护）。
+// 状态键按来源区分：文件用路径，zcode 用会话 id（见 DiscoveredFile.Key）。
 func processFile(ctx context.Context, cfg Config, store *LocalStore, states map[string]FileState, f DiscoveredFile, deniedSeen map[string]bool) error {
-	info, err := os.Stat(f.Path)
+	cur, err := f.currentState()
 	if err != nil {
-		return fmt.Errorf("stat %s: %w", f.Path, err)
+		return fmt.Errorf("stat %s: %w", f.Key(), err)
 	}
-	cur := FileState{MtimeMs: info.ModTime().UnixMilli(), Size: info.Size()}
+	key := f.Key()
 
 	var prev *FileState
-	if st, ok := states[f.Path]; ok {
+	if st, ok := states[key]; ok {
 		prev = &st
 	}
-	persistedFp, err := store.GetFingerprint(f.Path)
+	persistedFp, err := store.GetFingerprint(key)
 	if err != nil {
-		return fmt.Errorf("read fingerprint %s: %w", f.Path, err)
+		return fmt.Errorf("read fingerprint %s: %w", key, err)
 	}
 	d := DecideFileAction(prev, cur, persistedFp)
-	states[f.Path] = d.State
+	states[key] = d.State
 
 	switch d.Action {
 	case Record, Wait, Reset, SkipUploaded:
@@ -165,9 +177,9 @@ func processFile(ctx context.Context, cfg Config, store *LocalStore, states map[
 			return nil
 		}
 		if err := processReady(ctx, cfg, store, f); err != nil {
-			return fmt.Errorf("%s: %w", f.Path, err)
+			return fmt.Errorf("%s: %w", key, err)
 		}
-		return store.SetFingerprint(f.Path, Fingerprint(d.State))
+		return store.SetFingerprint(key, Fingerprint(d.State))
 	default:
 		return nil
 	}
@@ -241,9 +253,9 @@ func skippedBySettings(cfg Config, f DiscoveredFile, deniedSeen map[string]bool)
 	if settings.IsAllowed(*repo) {
 		return false
 	}
-	if !deniedSeen[f.Path] {
-		deniedSeen[f.Path] = true
-		cfg.logf("skipping %s (repo %s denied by settings)", filepath.Base(f.Path), *repo)
+	if !deniedSeen[f.Key()] {
+		deniedSeen[f.Key()] = true
+		cfg.logf("skipping %s (repo %s denied by settings)", f.Label(), *repo)
 	}
 	return true
 }
@@ -311,20 +323,27 @@ func stateDir() (string, error) {
 	return filepath.Join(base, "lumen"), nil
 }
 
-// fillHomeDirs 为空的会话目录按家目录补默认值。
+// fillHomeDirs 为空的会话目录逐个补默认值。zcode 目录必须独立判断：
+// codex 与 claude 都已显式配置时，原实现会提前返回而漏掉 zcode。
 func fillHomeDirs(cfg *Config) error {
-	if cfg.CodexDir != "" && cfg.ClaudeDir != "" {
+	if cfg.CodexDir != "" && cfg.ClaudeDir != "" && cfg.ZcodeDir != "" {
 		return nil
 	}
 	home, err := os.UserHomeDir()
 	if err != nil {
-		return fmt.Errorf("resolve home dir: %w", err)
+		if cfg.CodexDir == "" || cfg.ClaudeDir == "" {
+			return fmt.Errorf("resolve home dir: %w", err)
+		}
+		return nil // codex/claude 已显式配置；zcode 来源不可用但不致命
 	}
 	if cfg.CodexDir == "" {
 		cfg.CodexDir = filepath.Join(home, ".codex")
 	}
 	if cfg.ClaudeDir == "" {
 		cfg.ClaudeDir = filepath.Join(home, ".claude")
+	}
+	if cfg.ZcodeDir == "" {
+		cfg.ZcodeDir = filepath.Join(home, ".zcode")
 	}
 	return nil
 }

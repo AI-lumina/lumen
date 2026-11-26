@@ -43,6 +43,7 @@ func cmdWatch(args []string) error {
 		Token:     token,
 		CodexDir:  filepath.Join(home, ".codex"),
 		ClaudeDir: filepath.Join(home, ".claude"),
+		ZcodeDir:  filepath.Join(home, ".zcode"),
 		Interval:  *interval,
 		Once:      *once,
 		Backfill:  *backfill,
