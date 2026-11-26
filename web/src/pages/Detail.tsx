@@ -63,10 +63,12 @@ export default function Detail() {
                 ? "border-sky-800 bg-sky-950/60 text-sky-300"
                 : d.source === "codex"
                   ? "border-emerald-800 bg-emerald-950/60 text-emerald-300"
-                  : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                  : d.source === "zcode"
+                    ? "border-violet-800 bg-violet-950/60 text-violet-300"
+                    : "border-zinc-700 bg-zinc-800 text-zinc-400"
             }`}
           >
-            {d.source}
+            {d.source === "zcode" ? "ZCode" : d.source}
           </span>
           <h1 className="text-base font-semibold text-zinc-100">
             {d.model ?? "未知模型"}

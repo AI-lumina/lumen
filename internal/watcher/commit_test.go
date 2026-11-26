@@ -9,6 +9,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
+
+	"lumen/internal/transcript/zcode/zcodetest"
 )
 
 func writeTemp(t *testing.T, lines []string) string {
@@ -191,5 +194,30 @@ func TestReportCommitsFailureNotMarked(t *testing.T) {
 	}
 	if store.KnownCommit("abc1234") {
 		t.Fatal("failed commit must not be marked known")
+	}
+}
+
+// zcode 会话的 commit 回读：取已完成的 Bash 调用，输出能解析出 [branch sha] title 的记为一条。
+func TestScanZcodeCommits(t *testing.T) {
+	root, dbPath := zcodetest.NewDB(t)
+	const base = int64(1_795_600_000_000)
+	zcodetest.InsertSession(t, dbPath, "s1", "interactive", `C:\work\repo`, base, base, false)
+	zcodetest.InsertMessage(t, dbPath, "m1", "s1", base, `{"role":"assistant"}`)
+	zcodetest.InsertPart(t, dbPath, "p1", "m1", "s1", base+1000,
+		`{"type":"tool","tool":"Bash","state":{"status":"completed","input":{"command":"git commit -m \"feat: x\""},"output":"[main abc1234] feat: x\n 1 file changed"}}`)
+	zcodetest.InsertPart(t, dbPath, "p2", "m1", "s1", base+2000,
+		`{"type":"tool","tool":"Bash","state":{"status":"error","input":{"command":"git commit -m \"nope\""},"error":"boom"}}`)
+
+	commits, err := scanZcodeCommits(root, "s1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commits) != 1 {
+		t.Fatalf("got %d commits, want 1: %+v", len(commits), commits)
+	}
+	c := commits[0]
+	wantTime := time.UnixMilli(base + 1000).UTC().Format(time.RFC3339)
+	if c.Sha != "abc1234" || c.Title != "feat: x" || c.Branch != "main" || c.Timestamp != wantTime {
+		t.Errorf("commit = %+v", c)
 	}
 }

@@ -1,6 +1,7 @@
 package redact
 
 import (
+	"bytes"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -137,9 +138,14 @@ func redactContent(content string) string {
 //     Edit 的 diff/old_string/new_string/oldText/newText 整段遮蔽；
 //     Bash 按 command 逐 token 触及敏感文件时遮蔽 output 的 stdout/stderr
 //     （output 为纯字符串时整段遮蔽）；
-//  2. 全树（Text/Input/Output/Error）做密钥正则等长替换。
-//     Input/Output 为 json.RawMessage，直接对原始 JSON 文本应用 RedactString：
-//     保留字符集覆盖 JSON 结构字符，替换结果仍可解析。
+//  2. Input/Output（json.RawMessage）做值级脱敏：解码后只对字符串值应用
+//     密钥正则，数字/键/字面量/结构原样（见 redactJSONValue）。
+//     Text/Error 是纯字符串，直接 RedactString。
+//
+// 历史教训（2026-11-27 全链路验收）：第 2 步曾对原始 JSON 文本直接应用正则，
+// 宽跨度长尾模式（如 (webhook).+(secret|token|key).+，1873 字节巨匹配）把
+// 数字值一并掩码（"numLines":170 → "********":***），RawMessage 变非法
+// JSON，上传整体失败。值级脱敏对任意模式都结构安全。
 func Redact(tr *transcript.UnifiedTranscript) {
 	if tr == nil {
 		return
@@ -153,15 +159,60 @@ func Redact(tr *transcript.UnifiedTranscript) {
 			m.Text = RedactString(m.Text)
 		}
 		if len(m.Input) > 0 {
-			m.Input = json.RawMessage(RedactString(string(m.Input)))
+			if b, ok := redactJSONValue(m.Input); ok {
+				m.Input = b
+			}
 		}
 		if len(m.Output) > 0 {
-			m.Output = json.RawMessage(RedactString(string(m.Output)))
+			if b, ok := redactJSONValue(m.Output); ok {
+				m.Output = b
+			}
 		}
 		if m.Error != nil && *m.Error != "" {
 			redacted := RedactString(*m.Error)
 			m.Error = &redacted
 		}
+	}
+}
+
+// redactJSONValue 把 RawMessage 解码为 JSON 值，仅对字符串值应用 RedactString
+// 后重新编码。解码失败（不应发生：转换器产出的都是合法 JSON）返回 ok=false
+// 并保留原文——宁可漏脱敏也不产出非法 JSON。
+func redactJSONValue(raw json.RawMessage) (json.RawMessage, bool) {
+	dec := json.NewDecoder(bytes.NewReader(raw))
+	dec.UseNumber() // 保真：大整数经 float64 会丢精度
+	var v any
+	if err := dec.Decode(&v); err != nil {
+		return nil, false
+	}
+	out := redactJSONStrings(v)
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false) // 与原始 JSON 的字面量保持一致
+	if err := enc.Encode(out); err != nil {
+		return nil, false
+	}
+	return json.RawMessage(bytes.TrimRight(buf.Bytes(), "\n")), true
+}
+
+// redactJSONStrings 递归把容器中的字符串值替换为 RedactString 结果；
+// 数字/布尔/null/键名不参与匹配（值级脱敏的结构安全保证）。
+func redactJSONStrings(v any) any {
+	switch t := v.(type) {
+	case string:
+		return RedactString(t)
+	case map[string]any:
+		for k, val := range t {
+			t[k] = redactJSONStrings(val)
+		}
+		return t
+	case []any:
+		for i, val := range t {
+			t[i] = redactJSONStrings(val)
+		}
+		return t
+	default:
+		return v
 	}
 }
 

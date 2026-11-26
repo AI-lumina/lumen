@@ -13,9 +13,12 @@ type Source string
 const (
 	SourceClaudeCode Source = "claude-code"
 	SourceCodex      Source = "codex"
+	SourceZcode      Source = "zcode"
 )
 
-func (s Source) Valid() bool { return s == SourceClaudeCode || s == SourceCodex }
+func (s Source) Valid() bool {
+	return s == SourceClaudeCode || s == SourceCodex || s == SourceZcode
+}
 
 func (s *Source) UnmarshalJSON(b []byte) error {
 	var v string
