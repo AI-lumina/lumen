@@ -11,6 +11,8 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"lumen/internal/transcript/zcode"
 )
 
 // commitTimeout 与上传对齐的单请求硬超时。
@@ -231,6 +233,25 @@ func execObjectText(obj map[string]any) string {
 		return s
 	}
 	return ""
+}
+
+// scanZcodeCommits 从 ZCode 会话库回读成功的 git commit：取已完成的 Bash 调用，
+// 命令含 git commit 且输出能解析出 [branch sha] title 的记为一条。
+func scanZcodeCommits(zcodeDir, sessionID string) ([]Commit, error) {
+	calls, err := zcode.BashOutputs(zcode.DBPath(zcodeDir), sessionID)
+	if err != nil {
+		return nil, err
+	}
+	var commits []Commit
+	for _, call := range calls {
+		if !reGitCommitCmd.MatchString(call.Command) {
+			continue
+		}
+		if c, ok := parseCommitFromOutput(call.Output, time.UnixMilli(call.Time).UTC().Format(time.RFC3339)); ok {
+			commits = append(commits, c)
+		}
+	}
+	return commits, nil
 }
 
 // ReportCommits 逐条上报 commit 到 /api/commit-track（Bearer；transcript_id 用

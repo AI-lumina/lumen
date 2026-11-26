@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 
 	"lumen/internal/transcript"
@@ -111,36 +112,81 @@ func TestRunPassSourceErrorIsNotAFailure(t *testing.T) {
 	}
 }
 
-// 过渡守卫（Task 11 移除）：zcode 条目到达 Ready 时直接记指纹跳过，
-// 不进上传管线——convert 尚无 zcode 分支，条目级失败会把 watcher 拖进退避。
-func TestProcessFileZcodeGuardSkipsWithoutFailing(t *testing.T) {
+// zcode 会话走同一套去抖状态机：指纹来自会话行（经 DiscoveredFile.State 带入），
+// 持久化键为 "zcode:<会话id>"；会话更新后重新上传。
+// （取代 Task 10 的过渡守卫测试：守卫已移除，zcode 走完整上传管线。）
+func TestProcessFileZcodeDebounceAndUpload(t *testing.T) {
+	t.Setenv("LUMEN_CONFIG_DIR", t.TempDir())
 	root, dbPath := zcodetest.NewDB(t)
-	const base = int64(1_795_600_000_000)
-	zcodetest.InsertSession(t, dbPath, "s1", "interactive", `C:\work\repo`, base, base+2000, false)
-	zcodetest.InsertMessage(t, dbPath, "m1", "s1", base+10, `{"role":"user"}`)
+	const created = int64(1_795_600_000_000)
+	// Cwd 留空：不触碰 allow/deny 设置，也不依赖文件系统上的 git 仓库
+	zcodetest.InsertSession(t, dbPath, "s1", "interactive", "", created, created+100, false)
+	zcodetest.InsertMessage(t, dbPath, "m1", "s1", created+50, `{"role":"user"}`)
+	zcodetest.InsertPart(t, dbPath, "p1", "m1", "s1", created+50, `{"type":"text","text":"你好"}`)
+
+	var uploads int
+	var lastBody string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/ingest" {
+			t.Errorf("unexpected path %s", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if err := r.ParseMultipartForm(16 << 20); err != nil {
+			t.Errorf("parse multipart: %v", err)
+		}
+		lastBody = r.FormValue("unifiedTranscript")
+		uploads++
+		_, _ = w.Write([]byte(`{"id":"z1","status":"created"}`))
+	}))
+	defer srv.Close()
 
 	store := openTestStore(t)
-	cfg := Config{ZcodeDir: root, Quiet: true} // 无 ServerURL：守卫在上传之前返回
-	f := DiscoveredFile{
-		Path:      zcode.DBPath(root),
-		Source:    transcript.SourceZcode,
-		SessionID: "s1",
-		Cwd:       `C:\work\repo`,
-		State:     &FileState{MtimeMs: base + 2000, Size: 1},
-	}
+	cfg := Config{ServerURL: srv.URL, Token: "tok", ZcodeDir: root, Quiet: true}
 	states := map[string]FileState{}
-
-	// Record → Wait → Ready：三轮都不能报错（报错会计入 failStreak 触发退避）
-	for round := 0; round < 3; round++ {
-		if err := processFile(context.Background(), cfg, store, states, f, map[string]bool{}); err != nil {
-			t.Fatalf("round %d: err = %v, want nil (guard must not fail the entry)", round+1, err)
+	denied := map[string]bool{}
+	ctx := context.Background()
+	f := DiscoveredFile{Path: dbPath, Source: transcript.SourceZcode, SessionID: "s1",
+		State: &FileState{MtimeMs: created + 100, Size: 1}}
+	run := func() {
+		t.Helper()
+		if err := processFile(ctx, cfg, store, states, f, denied); err != nil {
+			t.Fatal(err)
 		}
 	}
-	fp, err := store.GetFingerprint("zcode:s1")
-	if err != nil {
-		t.Fatal(err)
+
+	run() // 第 1 轮 Record
+	run() // 第 2 轮 Wait
+	if uploads != 0 {
+		t.Fatalf("uploaded during debounce: %d", uploads)
 	}
-	if want := Fingerprint(FileState{MtimeMs: base + 2000, Size: 1}); fp != want {
-		t.Fatalf("fingerprint = %q, want %q", fp, want)
+	run() // 第 3 轮 Ready → 上传并记指纹
+	if uploads != 1 {
+		t.Fatalf("uploads = %d, want 1", uploads)
+	}
+	if !strings.Contains(lastBody, `"source":"zcode"`) || !strings.Contains(lastBody, `"text":"你好"`) {
+		t.Errorf("uploaded body = %s", lastBody)
+	}
+	if fp, err := store.GetFingerprint("zcode:s1"); err != nil || fp != "1795600000100:1" {
+		t.Fatalf("fingerprint = %q, %v", fp, err)
+	}
+	run() // 未变化：SkipUploaded
+	if uploads != 1 {
+		t.Fatalf("unchanged session re-uploaded: %d", uploads)
+	}
+
+	// 会话有新内容（time_updated 变化）→ Reset → Wait → 重新上传
+	f.State = &FileState{MtimeMs: created + 500, Size: 2}
+	run()
+	run()
+	if uploads != 1 {
+		t.Fatalf("uploaded before stable: %d", uploads)
+	}
+	run()
+	if uploads != 2 {
+		t.Fatalf("uploads = %d, want 2 after update", uploads)
+	}
+	if fp, err := store.GetFingerprint("zcode:s1"); err != nil || fp != "1795600000500:2" {
+		t.Fatalf("fingerprint = %q, %v", fp, err)
 	}
 }

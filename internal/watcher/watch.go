@@ -17,6 +17,7 @@ import (
 	"lumen/internal/transcript"
 	"lumen/internal/transcript/claudecode"
 	"lumen/internal/transcript/codex"
+	"lumen/internal/transcript/zcode"
 )
 
 // 单例锁端口（status 命令也用它探测 watcher 是否在跑）。
@@ -174,14 +175,6 @@ func processFile(ctx context.Context, cfg Config, store *LocalStore, states map[
 	case Record, Wait, Reset, SkipUploaded:
 		return nil
 	case Ready:
-		// 过渡守卫（Task 11 移除）：convert/commit 回读尚不支持 zcode，
-		// 在此跳过并把指纹记为已处理，避免条目级失败把 watcher 拖进退避。
-		if f.Source == transcript.SourceZcode {
-			if err := store.SetFingerprint(key, Fingerprint(d.State)); err != nil {
-				return err
-			}
-			return nil
-		}
 		// deny 跳过不记指纹：之后 lumen allow 无需等文件变动即可恢复上传。
 		if skippedBySettings(cfg, f, deniedSeen) {
 			return nil
@@ -198,16 +191,16 @@ func processFile(ctx context.Context, cfg Config, store *LocalStore, states map[
 // processReady 是 Ready 文件的完整管线：按来源转换 → 脱敏 → 上传 →
 // commit 回读。返回错误时调用方不记录指纹（下轮重试）。
 func processReady(ctx context.Context, cfg Config, store *LocalStore, f DiscoveredFile) error {
-	data, err := os.ReadFile(f.Path)
+	converted, err := convert(cfg, f)
 	if err != nil {
-		return fmt.Errorf("read: %w", err)
-	}
-
-	converted, err := convert(f, data)
-	if err != nil {
-		// 尚无可转换内容（新会话文件只有 meta 等）不算失败：下轮文件增长后自然重评。
-		if errors.Is(err, claudecode.ErrNoRecords) || errors.Is(err, codex.ErrNoRecords) {
+		// 尚无可转换内容（新会话文件只有 meta 等）不算失败：下轮内容增长后自然重评。
+		if errors.Is(err, claudecode.ErrNoRecords) || errors.Is(err, codex.ErrNoRecords) || errors.Is(err, zcode.ErrNoRecords) {
 			cfg.logf("no records yet in %s, skipping", f.Label())
+			return nil
+		}
+		// 发现之后会话在 ZCode 里被删了：它不会再出现，无需重试。
+		if errors.Is(err, zcode.ErrNotFound) {
+			cfg.logf("session %s no longer exists, skipping", f.Label())
 			return nil
 		}
 		return fmt.Errorf("convert: %w", err)
@@ -270,13 +263,23 @@ func skippedBySettings(cfg Config, f DiscoveredFile, deniedSeen map[string]bool)
 	return true
 }
 
-// convert 按 discovery 的来源分发到对应解析器（含图片 blob 提取）。
-func convert(f DiscoveredFile, data []byte) (*transcript.ConversionResult, error) {
+// convert 按来源加载并转换（含图片 blob 提取）。文件来源读文件；zcode 查库。
+func convert(cfg Config, f DiscoveredFile) (*transcript.ConversionResult, error) {
 	switch f.Source {
-	case transcript.SourceClaudeCode:
-		return claudecode.Convert(data, claudecode.Options{})
-	case transcript.SourceCodex:
+	case transcript.SourceClaudeCode, transcript.SourceCodex:
+		data, err := os.ReadFile(f.Path)
+		if err != nil {
+			return nil, fmt.Errorf("read: %w", err)
+		}
+		if f.Source == transcript.SourceClaudeCode {
+			return claudecode.Convert(data, claudecode.Options{})
+		}
 		return codex.Convert(data, codex.Options{})
+	case transcript.SourceZcode:
+		return zcode.Convert(zcode.DBPath(cfg.ZcodeDir), f.SessionID, zcode.Options{
+			ZcodeDir: cfg.ZcodeDir,
+			Logf:     cfg.logf,
+		})
 	default:
 		return nil, fmt.Errorf("unknown source %q", f.Source)
 	}
@@ -292,6 +295,8 @@ func scanAndReportCommits(ctx context.Context, cfg Config, store *LocalStore, f 
 		commits, err = ScanClaudeCommits(f.Path)
 	case transcript.SourceCodex:
 		commits, err = ScanCodexCommits(f.Path)
+	case transcript.SourceZcode:
+		commits, err = scanZcodeCommits(cfg.ZcodeDir, f.SessionID)
 	}
 	if err != nil {
 		cfg.logErrf("commit scan %s: %v (upload kept)", f.Label(), err)
