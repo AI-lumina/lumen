@@ -15,7 +15,7 @@ Linux 二进制为纯静态编译（CGO 关闭），可直接放进 distroless �
 | `LUMEN_ADDR`  | 否   | `0.0.0.0:3000`  | HTTP 监听地址（也可用 `-addr` 覆盖）                                   |
 | `LUMEN_DATA`  | 否   | `./data`        | 数据目录：SQLite（`lumen.db`）+ 图片 blob（`blobs/`）都在这里（纯密码模式，无外部依赖） |
 
-认证为用户名 + 密码（bcrypt），密码哈希存 SQLite；无 LDAP/OAuth 等外部依赖。
+认证为用户名 + 密码（argon2id），密码哈希存 SQLite；无 LDAP/OAuth 等外部依赖。
 
 ### 1.2 首次启动
 
