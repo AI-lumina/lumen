@@ -603,3 +603,6 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 | E10 | `device_installs.state` 缺 CHECK（全 schema 唯一没 CHECK 的枚举列）；缺 `share_id` 索引（S4 撤回并卸载按分享查设备要全表扫） | 补 CHECK 六值白名单与 `idx_installs_share`（提交 6bb2c69）；share_id CASCADE 上方留 S4 注释锚点：上报 handler 必须过滤未知 share_id |
 | E11 | `UpdateDevice` 读-改-写两列合一条 UPDATE：并发改名与切开关互丢列；设备被删后静默返回幽灵设备 | 按字段各发一条 UPDATE 并检查 RowsAffected，0 → `ErrNotFound`（提交 6bb2c69，签名不变） |
 | E12 | 已知取舍（Task 2 审查裁决）：清单 `meta` 的 JSON 合法性与字段非空校验是 S2 API 层职责，DB 层原样保存（注释锚点已留）；scanDevice 的 agents 坏 JSON 路径不专测（自家库损坏属灾难场景） | 维持现状 |
+| E13 | `readCodexMCP` 的 env 表按 `map[string]string` 严格解码：TOML 里 `TIMEOUT = 30` 这类非字符串值会让整个 Codex MCP 读取失败（该家定义从目录消失，报一条 problem） | **维持严格解码**（Task 3 审查裁决，提交 53c0376）：Codex 自身的 env 也是 `HashMap<String,String>`，同样拒绝这种配置，lumen 同样报错是忠实行为；失败形态安全，只丢目录。若将来有真实用户命中再改容错解码 |
+| E14 | agentcfg 引用式密钥转槽（`env_vars` 等）没有空槽名防护：TOML 键理论上可以是全中文变量名，写出 `{{lumen-secret:}}` 死占位符 | **暂不修**（Task 3 审查裁决）：env 变量名按 shell 规则必含字母数字下划线，实际不可达；即便出现，S2 的发布校验（定义中的槽与 secrets 清单比对）会兜底拒绝 |
+| E15 | 目录语义决策：Codex `enabled = false` 的条目只要配了 url/command 仍进目录 | **目录只反映配置、不反映启停**（Task 3 审查裁决，记入 S2 计划备注）；Claude 侧 command/url 都缺的条目两侧行为不对称，同为已知取舍 |
