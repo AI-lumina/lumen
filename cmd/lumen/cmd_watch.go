@@ -10,7 +10,9 @@ import (
 	"syscall"
 	"time"
 
+	"lumen/internal/agentcfg"
 	"lumen/internal/client"
+	"lumen/internal/library"
 	"lumen/internal/watcher"
 )
 
@@ -49,6 +51,15 @@ func cmdWatch(args []string) error {
 		Backfill:  *backfill,
 		Quiet:     *quiet,
 	}
+
+	// 分享循环（skill / MCP 的清单上报与取指令）跟着 watcher 一起跑；两家的目录
+	// 与采集用的是同几个。
+	agents := agentcfg.Config{ClaudeDir: cfg.ClaudeDir, CodexDir: cfg.CodexDir}
+	if err := agents.Fill(); err != nil {
+		return errors.New("无法定位家目录：" + err.Error())
+	}
+	lib := library.Config{ServerURL: host, Token: token, Agents: agents, Quiet: *quiet}
+	cfg.ShareLoop = func(ctx context.Context) { library.Run(ctx, lib) }
 
 	// Ctrl-C / 终止信号 → 干净退出（释放单例锁与状态库）
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
