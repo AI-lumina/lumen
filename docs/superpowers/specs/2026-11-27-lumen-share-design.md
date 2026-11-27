@@ -625,3 +625,6 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 | G6 | 已知取舍（S2 备忘）：同一设备上同名同内容但不同 `item_key` 的条目，归并视图会出现重复 DeviceID 的 ref，且相互顺序不稳定（非稳定排序 + ORDER BY 不含 item_key）；S2 不得假设 ref 的 DeviceID 唯一 | 记录在案 |
 | H1 | **F8 的裁决（Task 7 落地）**：`startShareLoop` 的 goroutine 包 recover——分享循环 panic 会带走整个 watcher 进程（含会话采集主功能），recover 打 `cfg.logErrf` + `debug.Stack()`（堆栈是无人值守场景下仅有的诊断线索），消息写明"分享循环停摆直到 watcher 重启"；**不自动重启**——带退避的重启会把 library 的真 bug 掩盖成偶发噪音，停摆到重启是核准偏离下的合理取舍，取舍已写进注释与日志（提交 4cbdcaf + a97f93d；红灯实证：无 recover 时测试进程直接崩） |
 | H2 | 已知取舍（Task 7 审查裁决）：cmd_watch 的 Fill 错误分支实际不可达（保留作纵深防御）；`watch.go` 的接线行与 cmd 层无直接测试（全仓库既有边界，library/client 各自包内覆盖充分）；`TestShareLoopCoexistsWithCapture` 只做共存冒烟，深层隔离由依赖方向在编译期保证（注释已如实声明） | 记录在案 |
+| I1 | **契约反转**：计划与 §8 写的「再次登记时刷新名字」会让网页改名被 hostname 无声退回（register 在 agent 变化、开关切换、watcher 重启时触发，携带 `Name: hostname()`） | `UpsertDevice` 的 ON CONFLICT 不再覆盖 name——名字只在首登记写入，之后网页改名是粘性的，平台/版本/agents/开关照旧刷新（提交 0a7e535）；db/api 测试已反转断言。主机名变化想改名走网页 |
+| I2 | 网页按字符限长、后端按字节限长：30 个中文的设备名提交被 400，且错误文案误导 | 前端 `RenameForm` 提交前按 UTF-8 字节校验并给出正确文案；bad_request 文案改为不误导的表述（提交 0a7e535） |
+| I3 | register 请求的 `Name` 字段在已有设备上是服务端忽略的载荷（I1 的后果），客户端未改 | 可接受（Task 8 审查裁决）：首登记时仍是唯一取名来源；`library.register` 处已留注释锚点防将来"修"回覆盖行为；S2 可顺手精简 |

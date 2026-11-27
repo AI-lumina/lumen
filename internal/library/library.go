@@ -143,6 +143,8 @@ func (s *Syncer) register(ctx context.Context, agents []string, catalogOn bool) 
 		agents = []string{}
 	}
 	_, err := client.RegisterDevice(ctx, s.cfg.ServerURL, s.cfg.Token, share.DeviceInfo{
+		// Name 只在该 token 首次登记时生效；已有设备的名字由用户在网页上改，
+		// 登记不得覆盖（spec §15.1 I1）。主机名变化想改设备名，走网页。
 		Name:           hostname(),
 		Platform:       runtime.GOOS,
 		Version:        version.Version,
