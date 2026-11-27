@@ -12,7 +12,7 @@ import type { FormEvent, ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, ApiError } from "../api";
-import { formatDateTime } from "../lib/format";
+import { formatRelativeTime } from "../lib/format";
 import type { CatalogEntry, CatalogView, Device } from "../types";
 
 type Tab = "catalog" | "devices";
@@ -182,7 +182,7 @@ function CatalogTab() {
                   />
                 </td>
                 <td className="px-4 py-2.5 align-top text-zinc-400">
-                  {TRANSPORT_LABEL[m.transport ?? ""] ?? m.transport}
+                  {TRANSPORT_LABEL[m.transport ?? ""] ?? (m.transport || "—")}
                 </td>
                 <td className="px-4 py-2.5 align-top text-zinc-400">
                   {m.secrets && m.secrets.length > 0 ? m.secrets.join("、") : "无"}
@@ -217,7 +217,7 @@ function EntryNotes({
     <div className="mt-0.5 space-y-0.5 text-xs">
       {detail && <div className="text-zinc-500">{detail}</div>}
       {!validName && (
-        <div className="text-amber-400">名字只能用字母、数字、点、下划线和连字符，先在本机改名</div>
+        <div className="text-amber-400">名字含有不能用于分享的字符或形式（会用作目录名）</div>
       )}
       {nameClash && <div className="text-amber-400">本机另有同名而内容不同的条目，先在本机改名</div>}
     </div>
@@ -275,7 +275,10 @@ function DevicesTab() {
       setNotice(null);
       setError(describeError(err));
     },
-    onSettled: () => qc.invalidateQueries({ queryKey: ["my-devices"] }),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["my-devices"] });
+      qc.invalidateQueries({ queryKey: ["share-catalog"] });
+    },
   });
 
   const deleteMut = useMutation({
@@ -289,7 +292,10 @@ function DevicesTab() {
       setNotice(null);
       setError(describeError(err));
     },
-    onSettled: () => qc.invalidateQueries({ queryKey: ["my-devices"] }),
+    onSettled: () => {
+      qc.invalidateQueries({ queryKey: ["my-devices"] });
+      qc.invalidateQueries({ queryKey: ["share-catalog"] });
+    },
   });
 
   if (q.isLoading) {
@@ -335,6 +341,7 @@ function DevicesTab() {
                 onEditStart={() => setEditingId(d.id)}
                 onCancel={() => setEditingId(null)}
                 onSave={(name) => updateMut.mutate({ id: d.id, name })}
+                onSaveError={setError}
                 onDelete={() => {
                   if (window.confirm(`移除设备「${d.name}」？它再次运行 lumen watch 时会重新出现。`)) {
                     deleteMut.mutate(d.id);
@@ -358,6 +365,7 @@ function DeviceRow({
   onEditStart,
   onCancel,
   onSave,
+  onSaveError,
   onDelete,
 }: {
   device: Device;
@@ -367,6 +375,7 @@ function DeviceRow({
   onEditStart: () => void;
   onCancel: () => void;
   onSave: (name: string) => void;
+  onSaveError: (message: string) => void;
   onDelete: () => void;
 }) {
   const offline = Date.now() - device.lastSeenAt > OFFLINE_AFTER_MS;
@@ -375,7 +384,13 @@ function DeviceRow({
     <tr className="border-b border-zinc-800 last:border-b-0">
       <td className="px-4 py-2.5">
         {editing ? (
-          <RenameForm initial={device.name} saving={saving} onSave={onSave} onCancel={onCancel} />
+          <RenameForm
+            initial={device.name}
+            saving={saving}
+            onSave={onSave}
+            onCancel={onCancel}
+            onError={onSaveError}
+          />
         ) : (
           <span className="font-medium text-zinc-200">{device.name}</span>
         )}
@@ -389,7 +404,7 @@ function DeviceRow({
           : "没有受支持的 agent"}
       </td>
       <td className="px-4 py-2.5 text-zinc-400">
-        {formatDateTime(device.lastSeenAt)}
+        {formatRelativeTime(device.lastSeenAt)}
         {offline && <span className="ml-2 text-xs text-zinc-500">离线</span>}
       </td>
       <td className="px-4 py-2.5 text-zinc-400">
@@ -427,11 +442,13 @@ function RenameForm({
   saving,
   onSave,
   onCancel,
+  onError,
 }: {
   initial: string;
   saving: boolean;
   onSave: (name: string) => void;
   onCancel: () => void;
+  onError: (message: string) => void;
 }) {
   const [name, setName] = useState(initial);
 
@@ -439,6 +456,12 @@ function RenameForm({
     e.preventDefault();
     const trimmed = name.trim();
     if (trimmed !== "" && trimmed !== initial) {
+      // 服务端按字节限长（100 字节 ≈ 33 个中文，UTF-8 一个汉字 3 字节），前端
+      // maxLength 只数得字符，先在本地按字节拦下来，别让用户提交后被 400。
+      if (new TextEncoder().encode(trimmed).length > 100) {
+        onError("名字过长：最多 100 字节（中文约 33 个字）");
+        return;
+      }
       onSave(trimmed);
     } else {
       onCancel();
@@ -477,9 +500,11 @@ function describeError(err: unknown): string {
   }
   switch (err.code) {
     case "bad_request":
-      return "请求无效（名字不能为空）";
+      return "请求无效（名字为空或超过 100 字节）";
     case "not_found":
       return "设备不存在（可能已被移除）";
+    case "internal":
+      return "服务器内部错误";
     default:
       return `操作失败（${err.code}）`;
   }

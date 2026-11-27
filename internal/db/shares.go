@@ -75,7 +75,9 @@ func scanDevice(sc func(...any) error) (*Device, error) {
 }
 
 // UpsertDevice 登记或更新设备：一个 token（session_hash）只有一行。再次登记时
-// 刷新名字、平台、版本、agent 列表与清单上报开关；所有者与自动同步开关不动。
+// 刷新平台、版本、agent 列表与清单上报开关；名字只在首登记写入，之后不随登记
+// 变化——改名是用户的显式动作，登记不得覆盖，客户端主机名变化想改名走网页；
+// 所有者与自动同步开关不动。
 func (d *DB) UpsertDevice(userID, sessionHash string, in DeviceUpsert) (*Device, error) {
 	agents, err := json.Marshal(nonNil(in.Agents))
 	if err != nil {
@@ -91,7 +93,7 @@ func (d *DB) UpsertDevice(userID, sessionHash string, in DeviceUpsert) (*Device,
 		 auto_sync_own, last_seen_at, created_at)
 		VALUES (?,?,?,?,?,?,?,?,0,?,?)
 		ON CONFLICT(session_hash) DO UPDATE SET
-			name=excluded.name, platform=excluded.platform, version=excluded.version,
+			platform=excluded.platform, version=excluded.version,
 			agents=excluded.agents, catalog_enabled=excluded.catalog_enabled,
 			last_seen_at=excluded.last_seen_at`,
 		NewID(), userID, sessionHash, in.Name, in.Platform, in.Version, string(agents), enabled, now, now)

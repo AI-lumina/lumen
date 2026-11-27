@@ -76,12 +76,14 @@ func TestUpsertDeviceIsIdempotentPerToken(t *testing.T) {
 		t.Errorf("首次登记 = %+v", first)
 	}
 
-	// 同一个 token 再来：还是那一行，字段刷新，自动同步开关不被重置。
-	if _, err := d.UpdateDevice(first.ID, nil, ptrBool(true)); err != nil {
+	// 同一个 token 再来：还是那一行，平台/版本/agents/开关刷新，自动同步开关不被
+	// 重置；网页改的名字不被登记覆盖（名字只在首登记写入，登记不得覆盖用户的
+	// 显式改名，见 UpsertDevice 注释）。
+	if _, err := d.UpdateDevice(first.ID, ptrString("home-pc"), ptrBool(true)); err != nil {
 		t.Fatal(err)
 	}
 	again, err := d.UpsertDevice(alice.ID, hashA, DeviceUpsert{
-		Name: "pc-renamed", Platform: "windows", Version: "1.3.0", Agents: []string{"claude"}, CatalogEnabled: false,
+		Name: "pc-1", Platform: "windows", Version: "1.3.0", Agents: []string{"claude"}, CatalogEnabled: false,
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -89,7 +91,7 @@ func TestUpsertDeviceIsIdempotentPerToken(t *testing.T) {
 	if again.ID != first.ID {
 		t.Errorf("再次登记生成了新设备：%s vs %s", again.ID, first.ID)
 	}
-	if again.Name != "pc-renamed" || again.Version != "1.3.0" || again.CatalogEnabled || !again.AutoSyncOwn {
+	if again.Name != "home-pc" || again.Version != "1.3.0" || again.CatalogEnabled || !again.AutoSyncOwn {
 		t.Errorf("再次登记 = %+v", again)
 	}
 	if !reflect.DeepEqual(again.Agents, []string{"claude"}) {

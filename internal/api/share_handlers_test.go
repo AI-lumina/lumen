@@ -133,7 +133,8 @@ func TestDeviceRegister(t *testing.T) {
 			t.Errorf("登记 %+v = %d，want 400", in, code)
 		}
 	}
-	// 再登记时刷新字段。
+	// 再登记时刷新平台/版本/agents 等字段；名字不被覆盖——名字只在首登记写入，
+	// 网页改名是粘性的，客户端再带别的名字来登记也不改。
 	code, body := jsonRequest(t, ts, http.MethodPost, "Bearer "+t1, "/api/device/register",
 		share.DeviceInfo{Name: "pc-1-renamed", Platform: "darwin", Version: "2.0", Agents: []string{share.AgentClaude}})
 	if code != 200 {
@@ -141,7 +142,7 @@ func TestDeviceRegister(t *testing.T) {
 	}
 	if dev := decode[struct {
 		Device share.Device `json:"device"`
-	}](t, body).Device; dev.ID != first || dev.Name != "pc-1-renamed" || dev.Platform != "darwin" ||
+	}](t, body).Device; dev.ID != first || dev.Name != "pc-1" || dev.Platform != "darwin" ||
 		dev.Version != "2.0" || len(dev.Agents) != 1 {
 		t.Errorf("再次登记 = %+v", dev)
 	}
