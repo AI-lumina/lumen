@@ -43,8 +43,8 @@ const (
 // 否则 ".." 就是一个路径。
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
 
-// maxNameLen 是名字的长度上限。
-const maxNameLen = 100
+// MaxNameLen 是名字的长度上限。
+const MaxNameLen = 100
 
 // winReserved 是 Windows 的保留设备名（大小写不敏感）：名字会成为 agent 目录里
 // 的目录名，这些名字 mkdir 直接失败。
@@ -58,7 +58,7 @@ var winReserved = map[string]bool{
 
 // ValidName 判断名字能否用于分享。
 func ValidName(name string) bool {
-	if len(name) > maxNameLen || !nameRe.MatchString(name) || strings.Contains(name, "..") {
+	if len(name) > MaxNameLen || !nameRe.MatchString(name) || strings.Contains(name, "..") {
 		return false
 	}
 	// Win32 会剥掉尾随点：os.Mkdir("a.") 实际建出 "a"，会与已有 skill 静默冲突。

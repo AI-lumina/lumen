@@ -16,10 +16,11 @@ import (
 // 设备与清单的端点（设计文档 2026-11-27-lumen-share-design.md §8）。
 // 发布、安装、卸载的端点在后面的里程碑里加。
 
-// 清单的规模上限：一个用户能登记的条目数、名字的长度。
+// 清单的规模上限：一个用户能登记的条目数、名字的长度、条目 Key 的长度。
 const (
 	maxCatalogItems = 2000
 	maxDeviceName   = 100
+	maxCatalogKey   = 512
 )
 
 // handleDeviceRegister 登记或更新设备（POST /api/device/register，只认 Bearer）。
@@ -45,10 +46,12 @@ func (s *Server) handleDeviceRegister(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"device": dev})
 }
 
-// validDeviceInfo 校验登记信息：名字与平台非空且不太长，agent 只能是受支持的。
+// validDeviceInfo 校验登记信息：名字与平台非空且不太长，版本有限长（它会被
+// 原样回显在设备列表里，不设上限的话一个畸形的登记就能撑爆每个列表响应），
+// agent 只能是受支持的。
 func validDeviceInfo(in share.DeviceInfo) bool {
 	if strings.TrimSpace(in.Name) == "" || len(in.Name) > maxDeviceName ||
-		in.Platform == "" || len(in.Platform) > 32 {
+		in.Platform == "" || len(in.Platform) > 32 || len(in.Version) > 64 {
 		return false
 	}
 	for _, a := range in.Agents {
@@ -92,16 +95,26 @@ func (s *Server) handleDeviceCatalog(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rows := make([]db.CatalogRow, 0, len(rep.Skills)+len(rep.MCPs))
+	// seen 挡住同一份报告里的重复 Key：device_catalog 的主键是 (device_id, kind,
+	// item_key)，不挡的话重复会撞主键、被误报成 500——那是服务端的错，不是客户端的。
+	seen := make(map[string]bool, len(rep.Skills)+len(rep.MCPs))
 	for _, group := range []struct {
 		kind  string
 		items []share.CatalogItem
 	}{{share.KindSkill, rep.Skills}, {share.KindMCP, rep.MCPs}} {
 		for _, item := range group.items {
 			meta, err := json.Marshal(item)
-			if err != nil || item.Key == "" || item.Name == "" {
+			if err != nil || item.Key == "" || item.Name == "" ||
+				len(item.Key) > maxCatalogKey || len(item.Name) > share.MaxNameLen {
 				writeErr(w, 400, "bad_request")
 				return
 			}
+			key := group.kind + "\x00" + item.Key
+			if seen[key] {
+				writeErr(w, 400, "bad_request")
+				return
+			}
+			seen[key] = true
 			rows = append(rows, db.CatalogRow{
 				Kind: group.kind, ItemKey: item.Key, Name: item.Name,
 				ContentSHA: item.ContentSHA, Meta: string(meta),
@@ -268,6 +281,10 @@ func (s *Server) handleUpdateDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	updated, err := s.DB.UpdateDevice(dev.ID, in.Name, in.AutoSyncOwn)
+	if errors.Is(err, db.ErrNotFound) { // GetDevice 与写之间被并发删除：按不存在算
+		writeErr(w, 404, "not_found")
+		return
+	}
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -283,6 +300,10 @@ func (s *Server) handleDeleteDevice(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err := s.DB.DeleteDevice(dev.ID); err != nil {
+		if errors.Is(err, db.ErrNotFound) { // GetDevice 与删之间被并发删除：目标已没了
+			writeErr(w, 404, "not_found")
+			return
+		}
 		writeErr(w, 500, "internal")
 		return
 	}

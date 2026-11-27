@@ -2,12 +2,21 @@ package client
 
 import (
 	"context"
+	"errors"
 	"net/http"
 
 	"lumen/internal/share"
 )
 
 // 分享功能的设备侧调用（设计文档 §8）。都只走 Bearer，服务端不认 cookie。
+
+// IsDeviceNotRegistered 判断 err 是否是服务端的 device_not_registered（404）：
+// 设备在网页上被移除后，设备侧的调用都会得到它。apiError 是包内类型，这是
+// 外部识别它的正规通道。
+func IsDeviceNotRegistered(err error) bool {
+	var apiErr *apiError
+	return errors.As(err, &apiErr) && apiErr.Code == "device_not_registered"
+}
 
 // RegisterDevice 登记或更新设备，返回服务端的设备记录。幂等：同一个 token
 // 永远对应同一台设备。

@@ -106,13 +106,15 @@ func TestShareLoopAgainstServer(t *testing.T) {
 		}
 	}
 
-	// 同一个进程的第二轮：设备已登记、清单没变，不再登记也不再上报；指令照常取。
+	// 后面几轮的机理：第一轮（上面的 library.New）是一个进程的首轮，登记、取指令、
+	// 上报全做；syncer 模拟一个新进程，它的首轮重新登记并重新上报——两个操作都
+	// 幂等，库里不会多出来；它的次轮靠进程内指纹把登记与上报都跳过，只有取指令照常。
 	syncer := library.New(cfg)
 	syncer.Tick(context.Background())
 	syncer.Tick(context.Background())
 	// 只看设备端点：calls 里还有测试自己发的 /api/devices 与 /api/shares/catalog。
 	for path, want := range map[string]int{
-		"POST /api/device/register": 2, // 最开始那个进程一次，这里一次
+		"POST /api/device/register": 2, // 首轮一次，新进程的首轮一次
 		"PUT /api/device/catalog":   2,
 		"GET /api/device/jobs":      3, // 每轮都取
 	} {
@@ -128,6 +130,25 @@ func TestShareLoopAgainstServer(t *testing.T) {
 		if err := s.DB.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil || n != want {
 			t.Errorf("%s 有 %d 行（%v），want %d", table, n, err, want)
 		}
+	}
+
+	// 网页上移除设备（验收 A4）：长跑的 watcher 不重启，下一个 Tick 拿到
+	// device_not_registered 后重置进程内指纹，再下一轮重新登记出新的设备行、
+	// 重报清单（新设备行是空目录，必须重报）。
+	if code, body := jsonRequest(t, ts, http.MethodDelete, "Bearer "+token, "/api/devices/"+devID, nil); code != 200 {
+		t.Fatalf("delete device: %d %s", code, body)
+	}
+	syncer.Tick(context.Background()) // PullJobs 404：只重置指纹，不做别的
+	syncer.Tick(context.Background()) // 重新登记 + 重报
+	devs := decode[struct {
+		Devices []shareDevice `json:"devices"`
+	}](t, mustGet(t, ts, "Bearer "+token, "/api/devices")).Devices
+	if len(devs) != 1 || devs[0].ID == devID {
+		t.Fatalf("移除后 = %+v，want 重新登记出的一台新设备（旧的是 %s）", devs, devID)
+	}
+	var n int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM device_catalog`).Scan(&n); err != nil || n != 2 {
+		t.Errorf("device_catalog 有 %d 行（%v），want 2（新设备重新上报）", n, err)
 	}
 }
 

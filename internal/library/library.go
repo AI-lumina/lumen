@@ -99,6 +99,14 @@ func (s *Syncer) Tick(ctx context.Context) {
 		s.registered = mark
 	}
 	if _, err := client.PullJobs(ctx, s.cfg.ServerURL, s.cfg.Token); err != nil {
+		// 设备在网页上被移除（验收 A4）：重置进程内的登记与清单指纹，下一轮
+		// 重新登记、重新上报——长跑的 watcher 不需要重启。新设备行是空目录，
+		// 清单指纹必须一并作废，不然会把新设备当成"清单没变"而漏报。
+		if client.IsDeviceNotRegistered(err) {
+			s.registered = ""
+			s.reported = ""
+			return
+		}
 		s.errorf("pull jobs: %v", err)
 		return
 	}

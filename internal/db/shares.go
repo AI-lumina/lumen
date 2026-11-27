@@ -207,7 +207,8 @@ func (d *DB) ReplaceCatalog(deviceID string, rows []CatalogRow) error {
 	return tx.Commit()
 }
 
-// ListCatalogForUser 列出用户所有设备的清单行，供跨设备归并。
+// ListCatalogForUser 列出用户所有设备的清单行，供跨设备归并。返回顺序由本查询
+// 的 ORDER BY 决定；api.handleShareCatalog 的归并顺序与展示顺序依赖这个契约。
 func (d *DB) ListCatalogForUser(userID string) ([]CatalogEntry, error) {
 	rows, err := d.Query(`SELECT c.device_id, c.kind, c.item_key, c.name, c.content_sha, c.meta, c.updated_at
 		FROM device_catalog c JOIN devices d ON d.id = c.device_id

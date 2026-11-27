@@ -149,7 +149,7 @@ func TestMCPSpecCanonicalAndClone(t *testing.T) {
 }
 
 func TestValidName(t *testing.T) {
-	for _, n := range []string{"..", ".", ".hidden", "a..b", "a/b", "a\\b", "a b", "上下文", "", "a:b", "-x", string(make([]byte, maxNameLen+1)),
+	for _, n := range []string{"..", ".", ".hidden", "a..b", "a/b", "a\\b", "a b", "上下文", "", "a:b", "-x", string(make([]byte, MaxNameLen+1)),
 		// Win32 剥掉尾随点：os.Mkdir("a.") 实际建出 "a"，会静默冲突；
 		// 保留设备名 mkdir 直接失败。
 		"a.", "con.", "CON", "com1", "aux"} {

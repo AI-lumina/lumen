@@ -133,3 +133,36 @@ func TestShareAPIServerError(t *testing.T) {
 		t.Errorf("PutCatalog = %v，want 带 401 的错误", err)
 	}
 }
+
+// IsDeviceNotRegistered 识别服务端的 device_not_registered；别的错误一律 false。
+func TestIsDeviceNotRegistered(t *testing.T) {
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+		_, _ = w.Write([]byte(`{"error":"device_not_registered"}`))
+	}))
+	_, err := PullJobs(ctx, srv.URL, "t")
+	if err == nil || !IsDeviceNotRegistered(err) {
+		t.Errorf("404 device_not_registered = %v，want true", err)
+	}
+	srv.Close()
+
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":"unauthorized"}`))
+	}))
+	defer srv.Close()
+	_, err = PullJobs(ctx, srv.URL, "t")
+	if err == nil || IsDeviceNotRegistered(err) {
+		t.Errorf("401 = %v，want false", err)
+	}
+
+	// 网络错误（连不上）不是"设备未登记"。
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Close()
+	_, err = PullJobs(ctx, srv.URL, "t")
+	if err == nil || IsDeviceNotRegistered(err) {
+		t.Errorf("网络错误 = %v，want false", err)
+	}
+}

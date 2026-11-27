@@ -126,6 +126,7 @@ func TestDeviceRegister(t *testing.T) {
 		{Name: strings.Repeat("x", 101), Platform: "windows"},
 		{Name: "pc", Platform: ""},
 		{Name: "pc", Platform: "windows", Agents: []string{"cursor"}},
+		{Name: "pc", Platform: "windows", Version: strings.Repeat("x", 65)},
 	}
 	for _, in := range bad {
 		if code, _ := jsonRequest(t, ts, http.MethodPost, "Bearer "+t1, "/api/device/register", in); code != 400 {
@@ -247,6 +248,26 @@ func TestDeviceCatalogAndShareCatalog(t *testing.T) {
 		share.CatalogReport{Skills: []share.CatalogItem{{Name: "no-key", ContentSHA: "x"}}}); code != 400 {
 		t.Errorf("缺 key 的条目 = %d，want 400", code)
 	}
+	// 超长的 Key 与 Name：400。
+	if code, _ := jsonRequest(t, ts, http.MethodPut, "Bearer "+aliceTok, "/api/device/catalog",
+		share.CatalogReport{Skills: []share.CatalogItem{{Key: strings.Repeat("x", 513), Name: "ok", ContentSHA: "x"}}}); code != 400 {
+		t.Errorf("超长 Key = %d，want 400", code)
+	}
+	if code, _ := jsonRequest(t, ts, http.MethodPut, "Bearer "+aliceTok, "/api/device/catalog",
+		share.CatalogReport{Skills: []share.CatalogItem{{Key: "/ok", Name: strings.Repeat("x", share.MaxNameLen+1), ContentSHA: "x"}}}); code != 400 {
+		t.Errorf("超长 Name = %d，want 400", code)
+	}
+	// 同一份报告里两个相同 Key 的条目：400，整份被拒，旧清单完好。
+	if code, _ := jsonRequest(t, ts, http.MethodPut, "Bearer "+aliceTok, "/api/device/catalog",
+		share.CatalogReport{Skills: []share.CatalogItem{
+			{Key: "/dup", Name: "dup", ContentSHA: "sha-a"},
+			{Key: "/dup", Name: "dup", ContentSHA: "sha-b"},
+		}}); code != 400 {
+		t.Errorf("重复 Key = %d，want 400", code)
+	}
+	if view := decode[catalogView](t, mustGet(t, ts, "Bearer "+aliceTok, "/api/shares/catalog")); len(view.Skills) != 3 || len(view.MCPs) != 1 {
+		t.Errorf("被拒的报告改动了对侧清单：skills=%d mcps=%d", len(view.Skills), len(view.MCPs))
+	}
 
 	// 再次上报是整体替换：pc1 的清单清空，剩下的都只在 pc2 上。
 	if code, _ := jsonRequest(t, ts, http.MethodPut, "Bearer "+aliceTok, "/api/device/catalog", share.CatalogReport{}); code != 200 {
@@ -263,7 +284,8 @@ func TestDeviceCatalogAndShareCatalog(t *testing.T) {
 	}
 }
 
-// byName 把清单变成按名字索引的表，顺带断言没有重名。
+// byName 把清单变成按名字索引的表，顺带断言没有重名。仅适用于断言无重名的
+// 清单；nameClash 场景（合法地同名而不同指纹）不要用它。
 func byName(t *testing.T, entries []catalogEntry) map[string]catalogEntry {
 	t.Helper()
 	out := map[string]catalogEntry{}
