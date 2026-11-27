@@ -130,25 +130,38 @@ func (d *DB) ListDevices(userID string) ([]Device, error) {
 	return out, rows.Err()
 }
 
-// UpdateDevice 改名字或自动同步开关；传 nil 的字段不动。
+// UpdateDevice 改名字或自动同步开关；传 nil 的字段不动。两个字段各发一条
+// UPDATE：合成一条整行 UPDATE 会让并发的改名与切开关互相丢列；每条检查
+// RowsAffected，设备在 GetDevice 之后被删时返回 ErrNotFound 而不是静默成功
+// 返回幽灵设备。两个字段都是 nil 时只走 GetDevice（它本身就翻译 ErrNotFound）。
 func (d *DB) UpdateDevice(id string, name *string, autoSyncOwn *bool) (*Device, error) {
 	dev, err := d.GetDevice(id)
 	if err != nil {
 		return nil, err
 	}
 	if name != nil {
+		res, err := d.Exec(`UPDATE devices SET name=? WHERE id=?`, *name, id)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil, ErrNotFound
+		}
 		dev.Name = *name
 	}
 	if autoSyncOwn != nil {
+		sync := 0
+		if *autoSyncOwn {
+			sync = 1
+		}
+		res, err := d.Exec(`UPDATE devices SET auto_sync_own=? WHERE id=?`, sync, id)
+		if err != nil {
+			return nil, err
+		}
+		if n, _ := res.RowsAffected(); n == 0 {
+			return nil, ErrNotFound
+		}
 		dev.AutoSyncOwn = *autoSyncOwn
-	}
-	sync := 0
-	if dev.AutoSyncOwn {
-		sync = 1
-	}
-	_, err = d.Exec(`UPDATE devices SET name=?, auto_sync_own=? WHERE id=?`, dev.Name, sync, id)
-	if err != nil {
-		return nil, err
 	}
 	return dev, nil
 }
@@ -172,6 +185,7 @@ func (d *DB) TouchDevice(id string) error {
 }
 
 // ReplaceCatalog 整体替换设备的清单：先删后插，同一个事务。
+// meta 的 JSON 合法性与字段非空校验是 API 层（S2）的职责，DB 层原样保存。
 func (d *DB) ReplaceCatalog(deviceID string, rows []CatalogRow) error {
 	tx, err := d.Begin()
 	if err != nil {

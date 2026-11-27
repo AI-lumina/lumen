@@ -113,12 +113,16 @@ func TestUpsertDeviceIsIdempotentPerToken(t *testing.T) {
 		t.Errorf("未登记的 token 应当 ErrNotFound，得到 %v", err)
 	}
 
-	// session 没了，绑在它上面的设备也没了。
+	// session 行没了（例如 admin 重置密码），设备记录保留：网页按 last_seen_at
+	// 显示"失活"，重新登录（新 token 新设备）或用户移除后才消失。
+	// （对原计划任务书"session 行没了，绑在它上面的设备也没了"的行为反转，
+	// 控制器核准，spec §15.1 留痕。）
 	if _, err := d.Exec(`DELETE FROM sessions WHERE token_hash=?`, hashA); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := d.GetDevice(first.ID); err != ErrNotFound {
-		t.Errorf("session 删除后设备应当 ErrNotFound，得到 %v", err)
+	got2, err := d.GetDevice(first.ID)
+	if err != nil || got2.ID != first.ID {
+		t.Errorf("session 删除后设备应当幸存（失活状态），得到 %+v, %v", got2, err)
 	}
 }
 
@@ -137,10 +141,22 @@ func TestListDevicesOnlyMine(t *testing.T) {
 	if _, err := d.UpsertDevice(bob.ID, createSession(t, d, bob.ID), DeviceUpsert{Name: "c"}); err != nil {
 		t.Fatal(err)
 	}
-	// b 最近在线，排在前面。
-	time.Sleep(2 * time.Millisecond)
-	if err := d.TouchDevice(b.ID); err != nil {
-		t.Fatal(err)
+	// b 最近在线，排在前面。last_seen_at 是毫秒时间戳，可能与 a 同值，
+	// 循环 Touch 直到严格大于 a（封顶 100 次，防死循环）。
+	for i := 0; ; i++ {
+		if err := d.TouchDevice(b.ID); err != nil {
+			t.Fatal(err)
+		}
+		var seen int64
+		if err := d.QueryRow(`SELECT last_seen_at FROM devices WHERE id=?`, b.ID).Scan(&seen); err != nil {
+			t.Fatal(err)
+		}
+		if seen > a.LastSeenAt {
+			break
+		}
+		if i >= 100 {
+			t.Fatalf("100 次 TouchDevice 后 b.last_seen_at 仍未严格大于 a：%d vs %d", seen, a.LastSeenAt)
+		}
 	}
 
 	devs, err := d.ListDevices(alice.ID)
@@ -241,11 +257,133 @@ func TestReplaceCatalog(t *testing.T) {
 		t.Errorf("替换后留下的是 %q, %v；want claude/github", key, err)
 	}
 
+	// 空上报=清空："以最后一次全量上报为准"最尖锐的边界，行数为空时全部清掉。
+	if err := d.ReplaceCatalog(a.ID, nil); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.QueryRow(`SELECT COUNT(*) FROM device_catalog WHERE device_id=?`, a.ID).Scan(&n); err != nil || n != 0 {
+		t.Errorf("空上报后 a 的行数 = %d, %v；want 0", n, err)
+	}
+
 	// 删除设备，清单随之消失。
 	if err := d.DeleteDevice(a.ID); err != nil {
 		t.Fatal(err)
 	}
 	if err := d.QueryRow(`SELECT COUNT(*) FROM device_catalog WHERE device_id=?`, a.ID).Scan(&n); err != nil || n != 0 {
 		t.Errorf("删除设备后清单还在：%d, %v", n, err)
+	}
+}
+
+// ListCatalogForUser 的返回顺序必须是 (kind, name, content_sha, device_id) 的
+// 字典序——这是 S2 跨设备归并算法依赖的契约，这里钉死。
+func TestListCatalogForUserOrderedByKindNameSHADevice(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	a1, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a1"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	a2, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a2"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReplaceCatalog(a1.ID, []CatalogRow{
+		{Kind: "skill", ItemKey: "p1", Name: "alpha", ContentSHA: "sha1", Meta: "{}"},
+		{Kind: "skill", ItemKey: "p2", Name: "beta", ContentSHA: "shaB", Meta: "{}"},
+		{Kind: "skill", ItemKey: "p3", Name: "gamma", ContentSHA: "shaG", Meta: "{}"},
+		{Kind: "mcp", ItemKey: "srv/alpha-mcp", Name: "alpha-mcp", ContentSHA: "shaM", Meta: "{}"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReplaceCatalog(a2.ID, []CatalogRow{
+		{Kind: "skill", ItemKey: "p4", Name: "beta", ContentSHA: "shaA", Meta: "{}"},
+		{Kind: "skill", ItemKey: "p3", Name: "gamma", ContentSHA: "shaG", Meta: "{}"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	entries, err := d.ListCatalogForUser(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	first, second := a1.ID, a2.ID
+	if second < first {
+		first, second = second, first
+	}
+	want := []CatalogEntry{
+		{Kind: "mcp", Name: "alpha-mcp", ContentSHA: "shaM", DeviceID: a1.ID},
+		{Kind: "skill", Name: "alpha", ContentSHA: "sha1", DeviceID: a1.ID},
+		{Kind: "skill", Name: "beta", ContentSHA: "shaA", DeviceID: a2.ID},
+		{Kind: "skill", Name: "beta", ContentSHA: "shaB", DeviceID: a1.ID},
+		{Kind: "skill", Name: "gamma", ContentSHA: "shaG", DeviceID: first},
+		{Kind: "skill", Name: "gamma", ContentSHA: "shaG", DeviceID: second},
+	}
+	if len(entries) != len(want) {
+		t.Fatalf("条目数 = %d, want %d：%+v", len(entries), len(want), entries)
+	}
+	for i, w := range want {
+		e := entries[i]
+		if e.Kind != w.Kind || e.Name != w.Name || e.ContentSHA != w.ContentSHA || e.DeviceID != w.DeviceID {
+			t.Errorf("第 %d 项 = (%s,%s,%s,%s), want (%s,%s,%s,%s)；ORDER BY kind, name, content_sha, device_id",
+				i+1, e.Kind, e.Name, e.ContentSHA, e.DeviceID, w.Kind, w.Name, w.ContentSHA, w.DeviceID)
+		}
+	}
+}
+
+// 指令必须比发起人活得久：created_by ON DELETE SET NULL，发起人被删后
+// 指令保留、审计字段置空；DELETE 发起人不得被 jobs 阻塞。
+func TestDeleteAuthorKeepsJob(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	carol := createShareUser(t, d, "carol")
+	dev, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	if _, err := d.Exec(`INSERT INTO jobs (id, device_id, user_id, kind, share_id, state, created_by, created_at, expires_at)
+		VALUES ('job-1', ?, ?, 'install', 'share-x', 'pending', ?, ?, ?)`,
+		dev.ID, alice.ID, carol.ID, now, now+86_400_000); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.DeleteUser(carol.ID); err != nil {
+		t.Fatalf("删除发起人不应被 jobs 阻塞：%v", err)
+	}
+	var createdBy *string
+	var state string
+	if err := d.QueryRow(`SELECT created_by, state FROM jobs WHERE id='job-1'`).Scan(&createdBy, &state); err != nil {
+		t.Fatal(err)
+	}
+	if createdBy != nil || state != "pending" {
+		t.Errorf("指令应幸存且 created_by 置空：created_by=%v, state=%s", createdBy, state)
+	}
+}
+
+// device_installs.state 的 CHECK 白名单要真的生效。
+func TestDeviceInstallsStateCheck(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	now := time.Now().UnixMilli()
+	if _, err := d.Exec(`INSERT INTO shares (id, kind, owner_id, name, visibility, created_at, updated_at)
+		VALUES ('share-1', 'skill', ?, 's', 'team', ?, ?)`, alice.ID, now, now); err != nil {
+		t.Fatal(err)
+	}
+	dev, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	inst := func(state string) error {
+		_, err := d.Exec(`INSERT INTO device_installs (device_id, share_id, version, state, agents, detail, updated_at)
+			VALUES (?, 'share-1', 1, ?, '[]', '', ?)`, dev.ID, state, now)
+		return err
+	}
+	if err := inst("ok"); err != nil {
+		t.Fatalf("合法 state 不应报错：%v", err)
+	}
+	if _, err := d.Exec(`DELETE FROM device_installs`); err != nil {
+		t.Fatal(err)
+	}
+	if err := inst("bogus"); err == nil {
+		t.Errorf("非法 state 应当被 CHECK 拒绝")
 	}
 }
