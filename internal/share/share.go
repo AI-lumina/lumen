@@ -46,9 +46,26 @@ var nameRe = regexp.MustCompile(`^[A-Za-z0-9_][A-Za-z0-9._-]*$`)
 // maxNameLen 是名字的长度上限。
 const maxNameLen = 100
 
+// winReserved 是 Windows 的保留设备名（大小写不敏感）：名字会成为 agent 目录里
+// 的目录名，这些名字 mkdir 直接失败。
+var winReserved = map[string]bool{
+	"con": true, "prn": true, "aux": true, "nul": true,
+	"com1": true, "com2": true, "com3": true, "com4": true, "com5": true,
+	"com6": true, "com7": true, "com8": true, "com9": true,
+	"lpt1": true, "lpt2": true, "lpt3": true, "lpt4": true, "lpt5": true,
+	"lpt6": true, "lpt7": true, "lpt8": true, "lpt9": true,
+}
+
 // ValidName 判断名字能否用于分享。
 func ValidName(name string) bool {
-	return len(name) <= maxNameLen && nameRe.MatchString(name) && !strings.Contains(name, "..")
+	if len(name) > maxNameLen || !nameRe.MatchString(name) || strings.Contains(name, "..") {
+		return false
+	}
+	// Win32 会剥掉尾随点：os.Mkdir("a.") 实际建出 "a"，会与已有 skill 静默冲突。
+	if strings.HasSuffix(name, ".") {
+		return false
+	}
+	return !winReserved[strings.ToLower(name)]
 }
 
 // MCPSpec 是与 agent 无关的 MCP 定义，也是 wire 上 MCP 的唯一形态。

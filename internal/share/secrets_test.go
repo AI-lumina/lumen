@@ -2,6 +2,7 @@ package share
 
 import (
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -214,5 +215,94 @@ func TestExtractSecretsSlotIsNotLeftover(t *testing.T) {
 	_, _, leftover = ExtractSecrets(MCPSpec{Name: "a", Transport: "http", URL: "https://h/lumen-secret-x/mcp"}, looks)
 	if len(leftover) != 1 || leftover[0] != "url" {
 		t.Errorf("leftover = %v, want [url]", leftover)
+	}
+}
+
+// 键名全是非 [A-Z0-9_] 字符（如中文）时成不了槽名：不能写出连包自己都解析不了
+// 的 {{lumen-secret:}} 死占位符。值留在定义里，位置进 leftover 阻止发布。
+func TestExtractSecretsEmptySlotName(t *testing.T) {
+	got, slots, leftover := ExtractSecrets(MCPSpec{Name: "a", Transport: "stdio", Command: "npx",
+		Env: map[string]string{"令牌": "fake_v1"}}, fakeLooks)
+	b, err := got.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"name":"a","transport":"stdio","command":"npx","env":{"令牌":"fake_v1"}}`; string(b) != want {
+		t.Errorf("定义 = %s\nwant  %s", b, want)
+	}
+	if len(slots) != 0 {
+		t.Errorf("slots = %v, want 空", slots)
+	}
+	if !slices.Contains(leftover, "env[令牌]") {
+		t.Errorf("leftover = %v, want 含 env[令牌]", leftover)
+	}
+
+	// header 同理：名字成不了槽名时值留在原地。
+	got, slots, leftover = ExtractSecrets(MCPSpec{Name: "a", Transport: "http", URL: "https://h/mcp",
+		Headers: map[string]string{"授权": "Bearer fake_v1"}}, fakeLooks)
+	b, err = got.Canonical()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `{"name":"a","transport":"http","url":"https://h/mcp","headers":{"授权":"Bearer fake_v1"}}`; string(b) != want {
+		t.Errorf("定义 = %s\nwant  %s", b, want)
+	}
+	if len(slots) != 0 {
+		t.Errorf("slots = %v, want 空", slots)
+	}
+	if !slices.Contains(leftover, "header[授权]") {
+		t.Errorf("leftover = %v, want 含 header[授权]", leftover)
+	}
+}
+
+// 尾部的裸 --flag（或紧邻别的选项）没有值可消费：不产生槽——用户不该为一个
+// 无处安放的参数录密钥；flag 名本身不是密钥值，也不进 leftover。
+func TestExtractSecretsBareFlagNoSlot(t *testing.T) {
+	for _, args := range [][]string{
+		{"serve", "--api-key"},
+		{"serve", "--api-key", "--port", "8080"},
+	} {
+		got, slots, leftover := ExtractSecrets(MCPSpec{Name: "a", Transport: "stdio", Command: "npx", Args: args}, fakeLooks)
+		b, err := got.Canonical()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(b), "lumen-secret") {
+			t.Errorf("裸 flag 不该产生槽：%s", b)
+		}
+		if len(slots) != 0 || len(leftover) != 0 {
+			t.Errorf("args %v: slots %v, leftover %v, 都该为空", args, slots, leftover)
+		}
+	}
+}
+
+// 幂等往返：对提取结果再提取一遍，定义、槽列表、残留都不变。已有的
+// Deterministic 测试每遍都从原始输入重来，测不出这一点。
+func TestExtractSecretsIdempotent(t *testing.T) {
+	in := MCPSpec{Name: "a", Transport: "http", URL: "https://h/mcp?token=fake_v1",
+		Headers: map[string]string{"Authorization": "Bearer fake_v2"},
+		Env:     map[string]string{"API_KEY": "fake_v3"},
+		Args:    []string{"serve", "--api-key", "fake_v4"}}
+	first, slots1, left1 := ExtractSecrets(in, fakeLooks)
+	if len(slots1) != 4 {
+		t.Fatalf("首遍槽 = %v, want 4 个", slots1)
+	}
+	if len(left1) != 0 {
+		t.Errorf("首遍残留 = %v, want 空", left1)
+	}
+	second, slots2, left2 := ExtractSecrets(first, fakeLooks)
+	b1, err1 := first.Canonical()
+	b2, err2 := second.Canonical()
+	if err1 != nil || err2 != nil {
+		t.Fatal(err1, err2)
+	}
+	if string(b1) != string(b2) {
+		t.Errorf("第二遍定义不同：\n%s\n%s", b1, b2)
+	}
+	if !reflect.DeepEqual(slots1, slots2) {
+		t.Errorf("第二遍槽不同：%v vs %v", slots1, slots2)
+	}
+	if !reflect.DeepEqual(left1, left2) {
+		t.Errorf("第二遍残留不同：%v vs %v", left1, left2)
 	}
 }

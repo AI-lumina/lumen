@@ -2,7 +2,9 @@ package share
 
 import (
 	"reflect"
+	"strings"
 	"testing"
+	"unicode/utf8"
 )
 
 func TestManifestContentSHA(t *testing.T) {
@@ -38,6 +40,18 @@ func TestManifestContentSHA(t *testing.T) {
 	}
 	if m.TotalSize() != 60 {
 		t.Errorf("TotalSize = %d, want 60", m.TotalSize())
+	}
+}
+
+// nil 与空切片要得到同一指纹：统一按 [] 序列化，不变量由 ContentSHA 自己保证。
+func TestManifestEmptyFilesFingerprint(t *testing.T) {
+	nilFiles := SkillManifest{Name: "x"}
+	emptyFiles := SkillManifest{Name: "x", Files: []SkillFile{}}
+	if nilFiles.ContentSHA() == "" {
+		t.Fatal("ContentSHA 为空")
+	}
+	if nilFiles.ContentSHA() != emptyFiles.ContentSHA() {
+		t.Errorf("nil 与空切片指纹不同：%s vs %s", nilFiles.ContentSHA(), emptyFiles.ContentSHA())
 	}
 }
 
@@ -100,6 +114,14 @@ func TestClipDescription(t *testing.T) {
 	if len(got) != len("…")+maxDescription {
 		t.Errorf("长度 = %d, want %d", len(got), len("…")+maxDescription)
 	}
+	// 按字节截断不能切碎多字节字符：回退到符界后结果仍是合法 UTF-8。
+	got = ClipDescription(strings.Repeat("汉", 400))
+	if !utf8.ValidString(got) {
+		t.Errorf("截断结果不是合法 UTF-8")
+	}
+	if !strings.HasSuffix(got, "…") {
+		t.Errorf("截断结果缺省略号")
+	}
 }
 
 func TestMCPSpecCanonicalAndClone(t *testing.T) {
@@ -127,12 +149,15 @@ func TestMCPSpecCanonicalAndClone(t *testing.T) {
 }
 
 func TestValidName(t *testing.T) {
-	for _, n := range []string{"..", ".", ".hidden", "a..b", "a/b", "a\\b", "a b", "上下文", "", "a:b", "-x", string(make([]byte, maxNameLen+1))} {
+	for _, n := range []string{"..", ".", ".hidden", "a..b", "a/b", "a\\b", "a b", "上下文", "", "a:b", "-x", string(make([]byte, maxNameLen+1)),
+		// Win32 剥掉尾随点：os.Mkdir("a.") 实际建出 "a"，会静默冲突；
+		// 保留设备名 mkdir 直接失败。
+		"a.", "con.", "CON", "com1", "aux"} {
 		if ValidName(n) {
 			t.Errorf("%q 不该是合法名字", n)
 		}
 	}
-	for _, n := range []string{"codebase-visualizer", "a.b_c-1", "x", "_x", "a.b.c"} {
+	for _, n := range []string{"codebase-visualizer", "a.b_c-1", "x", "_x", "a.b.c", "conan"} {
 		if !ValidName(n) {
 			t.Errorf("%q 该是合法名字", n)
 		}

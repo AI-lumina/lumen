@@ -5,6 +5,7 @@ import (
 	"path"
 	"slices"
 	"strings"
+	"unicode/utf8"
 )
 
 // skill 目录的内容清单（设计文档 §7.2、§7.3）。content_sha 是清单的指纹：按路径
@@ -28,8 +29,14 @@ type SkillManifest struct {
 
 // ContentSHA 是清单的指纹。
 func (m SkillManifest) ContentSHA() string {
-	files := slices.Clone(m.Files)
-	slices.SortFunc(files, func(a, b SkillFile) int { return strings.Compare(a.Path, b.Path) })
+	files := m.Files
+	if len(files) == 0 {
+		// nil 与空切片统一按 [] 序列化，指纹一致。
+		files = []SkillFile{}
+	} else {
+		files = slices.Clone(files)
+		slices.SortFunc(files, func(a, b SkillFile) int { return strings.Compare(a.Path, b.Path) })
+	}
 	b, err := canonicalJSON(files)
 	if err != nil {
 		return ""
@@ -132,9 +139,18 @@ func unquote(s string) string {
 }
 
 // ClipDescription 把 description 截到 maxDescription 个字节，截断处补省略号。
+// 按字节切会落在多字节字符中间，回退到符界再补，结果保持合法 UTF-8。
 func ClipDescription(d string) string {
 	if len(d) <= maxDescription {
 		return d
 	}
-	return d[:maxDescription] + "…"
+	b := d[:maxDescription]
+	for len(b) > 0 {
+		r, size := utf8.DecodeLastRuneInString(b)
+		if r != utf8.RuneError || size > 1 {
+			break
+		}
+		b = b[:len(b)-1]
+	}
+	return b + "…"
 }

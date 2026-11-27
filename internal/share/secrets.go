@@ -112,7 +112,14 @@ func ExtractSecrets(s MCPSpec, looks LooksSecret) (out MCPSpec, slots, leftover 
 			continue
 		}
 		if SensitiveName(k) || looks(stripSlots(v)) {
-			out.Env[k] = addSlot(&slots, SlotName(k))
+			// 槽名为空（键名全是非 [A-Z0-9_] 字符，如中文）时写不出可解析的
+			// 占位符：值留在定义里，进 leftover，宁可发布不了。
+			slot := SlotName(k)
+			if slot == "" {
+				addLeftover(&leftover, "env["+k+"]")
+				continue
+			}
+			out.Env[k] = addSlot(&slots, slot)
 		}
 	}
 	for _, k := range slices.Sorted(maps.Keys(out.Headers)) {
@@ -135,7 +142,13 @@ func ExtractSecrets(s MCPSpec, looks LooksSecret) (out MCPSpec, slots, leftover 
 		if !SensitiveName(k) && !looks(stripSlots(v)) && !(hasScheme && looks(stripSlots(rest))) {
 			continue
 		}
-		slot := addSlot(&slots, headerPrefix+SlotName(k))
+		name := SlotName(k)
+		if name == "" {
+			// 头名成不了槽名：同 env，值留在定义里，进 leftover。
+			addLeftover(&leftover, "header["+k+"]")
+			continue
+		}
+		slot := addSlot(&slots, headerPrefix+name)
 		if hasScheme {
 			out.Headers[k] = scheme + " " + slot
 			continue
@@ -143,48 +156,57 @@ func ExtractSecrets(s MCPSpec, looks LooksSecret) (out MCPSpec, slots, leftover 
 		out.Headers[k] = slot
 	}
 	if out.URL != "" {
-		out.URL = maskURLQuery(out.URL, &slots)
+		out.URL = maskURLQuery(out.URL, &slots, &leftover)
 	}
-	maskArgs(out.Args, &slots)
+	maskArgs(out.Args, &slots, &leftover)
 
 	// 槽的写法本身可能像密钥（长尾正则会命中 token= 后面的一长串），
 	// 检查残留之前先把槽去掉。
 	if looks(stripSlots(out.Command)) {
-		leftover = append(leftover, "command")
+		addLeftover(&leftover, "command")
 	}
 	for i, a := range out.Args {
 		if looks(stripSlots(a)) {
-			leftover = append(leftover, "args["+strconv.Itoa(i)+"]")
+			addLeftover(&leftover, "args["+strconv.Itoa(i)+"]")
 		}
 	}
 	if looks(stripSlots(out.URL)) {
-		leftover = append(leftover, "url")
+		addLeftover(&leftover, "url")
 	}
 	return out, slots, leftover
 }
 
 // maskArgs 就地把 args 里敏感参数的值换成槽。
-func maskArgs(args []string, slots *[]string) {
+func maskArgs(args []string, slots, leftover *[]string) {
 	for i := 0; i < len(args); i++ {
 		m := longArgRe.FindStringSubmatch(args[i])
 		if m == nil || !SensitiveName(m[1]) {
 			continue
 		}
-		slot := addSlot(slots, argPrefix+SlotName(m[1]))
+		name := SlotName(m[1])
+		if name == "" {
+			// 参数名成不了槽名：同 env/header，值留在原地，进 leftover。
+			addLeftover(leftover, "args["+strconv.Itoa(i)+"]")
+			continue
+		}
 		if m[2] != "" { // --name=value
-			args[i] = "--" + m[1] + "=" + slot
+			args[i] = "--" + m[1] + "=" + addSlot(slots, argPrefix+name)
 			continue
 		}
 		// --name value：下一个元素不是别的选项时才是它的值。
 		if i+1 < len(args) && !strings.HasPrefix(args[i+1], "-") {
-			args[i+1] = slot
+			args[i+1] = addSlot(slots, argPrefix+name)
 			i++
+			continue
 		}
+		// 尾部（或紧邻别的选项）的裸 --flag 没有值可消费：完全不产生槽，
+		// 否则用户要多录一个无处安放的密钥；flag 名本身不是密钥值，
+		// 也不进 leftover。
 	}
 }
 
 // maskURLQuery 把 url 里参数名命中敏感词的 query 参数值换成槽，其余部分原样保留。
-func maskURLQuery(rawURL string, slots *[]string) string {
+func maskURLQuery(rawURL string, slots, leftover *[]string) string {
 	u, err := url.Parse(rawURL)
 	if err != nil || u.RawQuery == "" {
 		return rawURL
@@ -199,7 +221,13 @@ func maskURLQuery(rawURL string, slots *[]string) string {
 		if err != nil || !SensitiveName(name) {
 			continue
 		}
-		parts[i] = k + "=" + addSlot(slots, urlPrefix+SlotName(name))
+		slot := SlotName(name)
+		if slot == "" {
+			// 参数名成不了槽名：同 env/header，值留在原地，进 leftover。
+			addLeftover(leftover, "url")
+			continue
+		}
+		parts[i] = k + "=" + addSlot(slots, urlPrefix+slot)
 	}
 	u.RawQuery = strings.Join(parts, "&")
 	return u.String()
@@ -211,4 +239,11 @@ func addSlot(slots *[]string, slot string) string {
 		*slots = append(*slots, slot)
 	}
 	return SecretRef(slot)
+}
+
+// addLeftover 记下一个像密钥、却不能成槽的位置，已去重。
+func addLeftover(leftover *[]string, pos string) {
+	if !slices.Contains(*leftover, pos) {
+		*leftover = append(*leftover, pos)
+	}
 }
