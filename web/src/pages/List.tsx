@@ -122,6 +122,12 @@ export default function List() {
       <div className="mb-4 flex items-end justify-between gap-4">
         <h1 className="text-xl font-semibold tracking-tight">lumen</h1>
         <div className="flex items-center gap-2">
+          <Link
+            to="/shares"
+            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
+          >
+            分享
+          </Link>
           {meQ.data?.user.role === "admin" && (
             <Link
               to="/admin"

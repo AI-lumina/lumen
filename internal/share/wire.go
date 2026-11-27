@@ -1,0 +1,95 @@
+package share
+
+// 设备与清单的 wire 类型（设计文档 §5、§7.2、§7.5、§8）。
+
+// DeviceInfo 是登记设备时报上来的信息（POST /api/device/register）。
+type DeviceInfo struct {
+	Name           string   `json:"name"`
+	Platform       string   `json:"platform"`
+	Version        string   `json:"version"`
+	Agents         []string `json:"agents"`
+	CatalogEnabled bool     `json:"catalogEnabled"`
+}
+
+// Device 是服务端返回的设备记录。
+type Device struct {
+	ID             string   `json:"id"`
+	Name           string   `json:"name"`
+	Platform       string   `json:"platform"`
+	Version        string   `json:"version"`
+	Agents         []string `json:"agents"`
+	CatalogEnabled bool     `json:"catalogEnabled"`
+	AutoSyncOwn    bool     `json:"autoSyncOwn"`
+	LastSeenAt     int64    `json:"lastSeenAt"`
+	CreatedAt      int64    `json:"createdAt"`
+}
+
+// CatalogItem 是设备清单里的一条。只有元数据（设计文档 §7.2）：args、url、
+// env 与 header 的值不上报，它们只在用户开启分享之后的草稿里上传。
+type CatalogItem struct {
+	Key        string   `json:"key"`                 // 设备内唯一：skill 是真实路径，mcp 是 <agent>/<name>
+	Name       string   `json:"name"`                // 目录名或 server 名
+	ContentSHA string   `json:"contentSha"`          // skill：文件清单的指纹；mcp：换成密钥槽之后的定义的指纹
+	Agents     []string `json:"agents"`              // 哪些 agent 能看到它
+	NameClash  bool     `json:"nameClash,omitempty"` // 另有一份不同内容的同名条目
+
+	// skill
+	Description string `json:"description,omitempty"`
+	Size        int64  `json:"size,omitempty"`
+	FileCount   int    `json:"fileCount,omitempty"`
+
+	// mcp
+	Transport   string   `json:"transport,omitempty"`
+	Command     string   `json:"command,omitempty"`     // 只报可执行文件名
+	Secrets     []string `json:"secrets,omitempty"`     // 密钥槽名
+	HasLeftover bool     `json:"hasLeftover,omitempty"` // 有像密钥、却没有任何规则能把它变成槽的值
+}
+
+// CatalogReport 是设备整体上报的清单（PUT /api/device/catalog）。两个切片由
+// library.Scan 保证非 nil 且有序，所以指纹是确定的。
+type CatalogReport struct {
+	Skills []CatalogItem `json:"skills"`
+	MCPs   []CatalogItem `json:"mcps"`
+}
+
+// SHA 是清单的指纹：规范化的内容。清单没变就不必再上报。
+func (r CatalogReport) SHA() string {
+	b, err := canonicalJSON(r)
+	if err != nil {
+		return ""
+	}
+	return sha256Hex(b)
+}
+
+// 指令（GET /api/device/jobs 的响应）。设备与清单这个里程碑里服务端只返回
+// 空列表，类型一次定义好，后面的里程碑不再改。
+
+// Job 是服务端下发给设备的一条指令。只带分享的 ID 与版本号，不带内容。
+type Job struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"` // prepare | install | uninstall
+	ShareID string `json:"shareId"`
+	Version int    `json:"version,omitempty"`
+	DraftID string `json:"draftId,omitempty"`
+	Reason  string `json:"reason,omitempty"` // uninstall：user 或 revoked
+}
+
+// ShareRef 指向一个分享。
+type ShareRef struct {
+	Kind    string `json:"kind"`
+	ShareID string `json:"shareId"`
+}
+
+// UpdateRef 是有更新版本的分享。
+type UpdateRef struct {
+	ShareRef
+	Version int `json:"version"`
+}
+
+// JobsResponse 是 GET /api/device/jobs 的响应：待执行的指令、本机已装但已经
+// 不可见的分享、有更新版本的分享。
+type JobsResponse struct {
+	Jobs    []Job       `json:"jobs"`
+	Revoked []ShareRef  `json:"revoked"`
+	Updates []UpdateRef `json:"updates"`
+}

@@ -145,3 +145,47 @@ export interface AclMatrix {
   repos: AclRepoRow[];
   grants: [string, string][];
 }
+
+// ---- 分享：设备与清单（internal/share/wire.go、internal/api/share_handlers.go）----
+
+// 设备：一个 lumen 客户端的 token 对应一台（GET /api/devices、catalogView.devices）
+export interface Device {
+  id: string;
+  name: string;
+  platform: string;
+  version: string;
+  agents: string[]; // 检测到的受支持 agent：claude | codex
+  catalogEnabled: boolean; // 设备上的清单上报开关（只读镜像，用 CLI 关闭）
+  autoSyncOwn: boolean;
+  lastSeenAt: number; // unix 毫秒
+  createdAt: number;
+}
+
+// 一份内容在某台设备上的位置
+export interface CatalogDeviceRef {
+  deviceId: string;
+  itemKey: string;
+}
+
+// 归并后的清单条目。只有元数据；同一份内容在几台设备上就是一个条目。
+export interface CatalogEntry {
+  name: string;
+  contentSha: string;
+  validName: boolean; // 名字能否用于分享
+  nameClash: boolean; // 某台设备上另有同名而不同内容的条目
+  description?: string; // skill
+  size?: number; // skill，字节
+  fileCount?: number; // skill
+  transport?: string; // mcp：stdio | http | sse
+  command?: string; // mcp：可执行文件名
+  secrets?: string[]; // mcp：需要录入的密钥槽名
+  hasLeftover?: boolean; // mcp：有像密钥、却无法自动变成槽的值
+  devices: CatalogDeviceRef[];
+}
+
+// GET /api/shares/catalog → handleShareCatalog
+export interface CatalogView {
+  devices: Device[];
+  skills: CatalogEntry[];
+  mcps: CatalogEntry[];
+}

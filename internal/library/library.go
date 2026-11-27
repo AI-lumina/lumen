@@ -1,0 +1,193 @@
+// Package library 是客户端的分享循环（设计文档 docs/superpowers/specs/
+// 2026-11-27-lumen-share-design.md §7.1、§7.2、§7.5）：扫描本机的 skill 与 MCP，
+// 把清单上报给服务端，并取回服务端的指令。
+//
+// 它跑在 watcher 进程的独立 goroutine 里。任何失败只写日志，不向上冒泡，
+// 也不碰 watcher 的进程内状态——分享功能的失败不能影响会话采集。
+package library
+
+import (
+	"context"
+	"log"
+	"os"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"lumen/internal/agentcfg"
+	"lumen/internal/client"
+	"lumen/internal/share"
+	"lumen/internal/version"
+)
+
+// Config 是分享循环的运行配置。Agents 留空的目录由家目录推导。
+type Config struct {
+	ServerURL string
+	Token     string
+	Agents    agentcfg.Config
+	Quiet     bool // 静默进度输出；错误仍然输出
+}
+
+const (
+	// TickEvery 是两轮之间的间隔。
+	TickEvery = 60 * time.Second
+	// tickTimeout 是一轮的总时限；单个请求另有 client 包自己的硬超时。
+	tickTimeout = 30 * time.Second
+)
+
+// Syncer 记着两轮之间要记住的东西：上次登记与上次上报的指纹。都只在进程内：
+// 重启后第一轮会重新登记并重新上报一次，两者都是幂等的。
+type Syncer struct {
+	cfg             Config
+	registered      string
+	reported        string
+	fillErr         error // New 里 Fill 失败时非 nil：目录推不出来，每轮直接跳过
+	fillErrSeen     bool  // fillErr 是永久性的，日志只报一次
+	settingsErrSeen bool  // settings 读不了时只在状态变化时报日志
+}
+
+// New 建一个 Syncer。Agents 在这里 Fill 一次：不能等 Tick 里 Detected() 才发现
+// 目录没解析——零值 Config 会按进程 CWD 推目录，登记出幽灵 agent，而且检测与
+// 扫描（Scan 对自己的拷贝 Fill）会看到两棵不同的树。
+func New(cfg Config) *Syncer {
+	s := &Syncer{cfg: cfg}
+	if err := s.cfg.Agents.Fill(); err != nil {
+		s.fillErr = err
+	}
+	return s
+}
+
+// Run 是分享循环：先跑一轮，之后每 TickEvery 一轮，直到 ctx 取消。
+func Run(ctx context.Context, cfg Config) {
+	s := New(cfg)
+	ticker := time.NewTicker(TickEvery)
+	defer ticker.Stop()
+	s.Tick(ctx)
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			s.Tick(ctx)
+		}
+	}
+}
+
+// Tick 是一轮（设计文档 §7.1）：登记设备 → 取指令 → 清单有变化才上报。
+// 设备与清单这个里程碑里服务端还没有指令可发，取指令只是刷新设备的最近在线时间。
+// 任何一步失败就结束这一轮，写日志，下一轮重来。
+func (s *Syncer) Tick(ctx context.Context) {
+	ctx, cancel := context.WithTimeout(ctx, tickTimeout)
+	defer cancel()
+
+	if s.fillErr != nil {
+		if !s.fillErrSeen {
+			s.fillErrSeen = true
+			s.errorf("agent 目录不可用，分享循环停用：%v", s.fillErr)
+		}
+		return
+	}
+	agents := s.cfg.Agents.Detected()
+	catalogOn := s.catalogEnabled()
+	mark := strings.Join(agents, ",") + "|" + strconv.FormatBool(catalogOn)
+	if mark != s.registered {
+		if err := s.register(ctx, agents, catalogOn); err != nil {
+			s.errorf("register device: %v", err)
+			return
+		}
+		s.registered = mark
+	}
+	if _, err := client.PullJobs(ctx, s.cfg.ServerURL, s.cfg.Token); err != nil {
+		// 设备在网页上被移除（验收 A4）：重置进程内的登记与清单指纹，下一轮
+		// 重新登记、重新上报——长跑的 watcher 不需要重启。新设备行是空目录，
+		// 清单指纹必须一并作废，不然会把新设备当成"清单没变"而漏报。
+		if client.IsDeviceNotRegistered(err) {
+			s.registered = ""
+			s.reported = ""
+			return
+		}
+		s.errorf("pull jobs: %v", err)
+		return
+	}
+	if !catalogOn {
+		return
+	}
+	report, problems, err := Scan(s.cfg.Agents, agents)
+	if err != nil {
+		// 整轮性失败：这轮不上报（下一轮重试），绝不能把空清单发上去。
+		s.errorf("scan: %v", err)
+		return
+	}
+	for _, p := range problems {
+		// 按措辞分流是务实做法：含「失败」的是持续且用户可修的毛病（如手改
+		// 坏了配置文件），静默模式下也必须让人看见；其余是良性的单条目跳过
+		// （链接、超限），留 infof。
+		if strings.Contains(p, "失败") {
+			s.errorf("%s", p)
+		} else {
+			s.infof("%s", p)
+		}
+	}
+	if sha := report.SHA(); sha != s.reported {
+		if err := client.PutCatalog(ctx, s.cfg.ServerURL, s.cfg.Token, report); err != nil {
+			s.errorf("put catalog: %v", err)
+			return
+		}
+		s.reported = sha
+	}
+}
+
+func (s *Syncer) register(ctx context.Context, agents []string, catalogOn bool) error {
+	if agents == nil {
+		agents = []string{}
+	}
+	_, err := client.RegisterDevice(ctx, s.cfg.ServerURL, s.cfg.Token, share.DeviceInfo{
+		// Name 只在该 token 首次登记时生效；已有设备的名字由用户在网页上改，
+		// 登记不得覆盖（spec §15.1 I1）。主机名变化想改设备名，走网页。
+		Name:           hostname(),
+		Platform:       runtime.GOOS,
+		Version:        version.Version,
+		Agents:         agents,
+		CatalogEnabled: catalogOn,
+	})
+	return err
+}
+
+// catalogEnabled 读清单上报的开关。settings.json 读不了时按开处理，与 watcher
+// 读不了设置时的 allow/deny 过滤一致；坏掉的设置只在状态变化时报一次日志，
+// 不然每 60 秒刷一条 error。
+func (s *Syncer) catalogEnabled() bool {
+	settings, err := client.LoadSettings()
+	if err != nil {
+		if !s.settingsErrSeen {
+			s.settingsErrSeen = true
+			s.errorf("load settings: %v（清单上报按开处理）", err)
+		}
+		return true
+	}
+	if s.settingsErrSeen {
+		s.settingsErrSeen = false // 恢复了：下次再坏还要报一次
+	}
+	return settings.CatalogEnabled()
+}
+
+func hostname() string {
+	h, err := os.Hostname()
+	if err != nil || h == "" {
+		return "unknown"
+	}
+	return h
+}
+
+func (s *Syncer) infof(format string, args ...any) {
+	if s.cfg.Quiet {
+		return
+	}
+	log.Printf("[share] "+format, args...)
+}
+
+// errorf 输出错误日志，任何模式都输出。
+func (s *Syncer) errorf(format string, args ...any) {
+	log.Printf("[share] "+format, args...)
+}

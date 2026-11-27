@@ -11,7 +11,11 @@ import (
 
 type ctxKey int
 
-const userKey ctxKey = 1
+const (
+	userKey ctxKey = 1
+	// sessionHashKey 存当前 Bearer token 的哈希（auth.TokenHash）；设备按它定位。
+	sessionHashKey ctxKey = 2
+)
 
 // requireAuth 从 Bearer 头或 lumen_session cookie 取 token 校验会话。
 func (s *Server) requireAuth(next http.Handler) http.Handler {
@@ -57,4 +61,24 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+// requireBearer 是设备端点的门（设计文档 2026-11-27-lumen-share-design.md §6）：
+// 只认 Authorization: Bearer，不认 cookie。网页的会话靠 cookie，永远不会被登记
+// 成设备，也不能替设备取指令。需在 requireAuth 之后挂载。
+func (s *Server) requireBearer(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		token := bearerToken(r)
+		if token == "" {
+			writeErr(w, 401, "unauthorized")
+			return
+		}
+		ctx := context.WithValue(r.Context(), sessionHashKey, auth.TokenHash(token))
+		next.ServeHTTP(w, r.WithContext(ctx))
+	})
+}
+
+// SessionHashFrom 取 requireBearer 注入的 token 哈希。
+func SessionHashFrom(r *http.Request) string {
+	return r.Context().Value(sessionHashKey).(string)
 }

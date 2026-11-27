@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -44,6 +45,10 @@ type Config struct {
 	Once      bool // 三轮快速扫描后退出
 	Backfill  bool // 全量发现（忽略每来源 limit）
 	Quiet     bool // 静默进度输出（后台自启模式；错误仍输出到 stderr）
+
+	// ShareLoop 是 skill / MCP 的分享循环，由 CLI 层注入（library.Run）。nil 表示
+	// 不跑。watcher 不认识 library 包，两个包互不依赖。
+	ShareLoop func(ctx context.Context)
 }
 
 // Run 是 watcher 主循环：单例锁 → 反复「发现 → 去抖决策 → 转换/脱敏/上传 →
@@ -78,6 +83,7 @@ func Run(ctx context.Context, cfg Config) error {
 
 	cfg.logf("watching codex=%s claude=%s zcode=%s server=%s interval=%s (once=%v backfill=%v)",
 		cfg.CodexDir, cfg.ClaudeDir, cfg.ZcodeDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
+	startShareLoop(ctx, cfg)
 
 	states := make(map[string]FileState)
 	deniedSeen := make(map[string]bool) // deny 跳过只记一次日志
@@ -115,6 +121,32 @@ func Run(ctx context.Context, cfg Config) error {
 			return nil
 		case <-time.After(sleep):
 		}
+	}
+}
+
+// startShareLoop 在需要时启动分享循环。它跑在独立的 goroutine 里，只走 SQL 与
+// 网络，不碰采集的进程内状态；失败只写日志，采集不受它影响（设计文档
+// 2026-11-27-lumen-share-design.md §7.1）。--once 是调试用的一次性采集，不启动。
+//
+// goroutine 外面再包一层 recover（设计文档 §15.1 F8）：分享循环若 panic 会带走
+// 整个 watcher 进程——包括会话采集这个主功能——而 library「任何失败只写日志不
+// 冒泡」的承诺对 panic 不成立。这不是吞错误：panic 连同堆栈打日志、goroutine
+// 结束、采集主循环照常继续。
+//
+// 日志写明后果：分享功能就此静默停摆，直到 watcher 进程重启（无人值守 + quiet
+// 模式下日志是唯一线索）。没有带退避的自动重启——那会把 library 的真 bug 掩盖
+// 成偶发噪音，停摆到重启是核准偏离下的合理取舍；诊断靠堆栈定位根因。
+func startShareLoop(ctx context.Context, cfg Config) {
+	if cfg.ShareLoop != nil && !cfg.Once {
+		go func(ctx context.Context) {
+			defer func() {
+				if r := recover(); r != nil {
+					cfg.logErrf("share loop panicked, it stays down until the watcher restarts: %v\n%s",
+						r, debug.Stack())
+				}
+			}()
+			cfg.ShareLoop(ctx)
+		}(ctx)
 	}
 }
 

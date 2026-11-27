@@ -41,6 +41,18 @@ func New(d *db.DB, secret string) *Server {
 			prot.Head("/blobs/{sha}", s.handleBlobServe)
 			prot.Post("/ingest", s.handleIngest)
 			prot.Post("/commit-track", s.handleCommitTrack)
+
+			// Skill / MCP 分享（设计文档 2026-11-27-lumen-share-design.md §8）。
+			prot.Get("/shares/catalog", s.handleShareCatalog)
+			prot.Get("/devices", s.handleListMyDevices)
+			prot.Put("/devices/{id}", s.handleUpdateDevice)
+			prot.Delete("/devices/{id}", s.handleDeleteDevice)
+			prot.Group(func(dev chi.Router) {
+				dev.Use(s.requireBearer) // 设备端点只认 Bearer，网页的 cookie 不行
+				dev.Post("/device/register", s.handleDeviceRegister)
+				dev.Get("/device/jobs", s.handleDeviceJobs)
+				dev.Put("/device/catalog", s.handleDeviceCatalog)
+			})
 			prot.Group(func(admin chi.Router) {
 				admin.Use(s.requireAdmin)
 				admin.Get("/admin/users", s.handleAdminListUsers)

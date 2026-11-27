@@ -7,6 +7,7 @@ import Device from "./pages/Device";
 import Admin from "./pages/Admin";
 import List from "./pages/List";
 import Login from "./pages/Login";
+import Shares from "./pages/Shares";
 import "./index.css";
 
 const queryClient = new QueryClient();
@@ -18,6 +19,7 @@ createRoot(document.getElementById("root")!).render(
         <Routes>
           <Route path="/" element={<List />} />
           <Route path="/admin" element={<Admin />} />
+          <Route path="/shares" element={<Shares />} />
           <Route path="/t/:id" element={<Detail />} />
           <Route path="/login" element={<Login />} />
           <Route path="/device" element={<Device />} />
