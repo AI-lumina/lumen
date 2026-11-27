@@ -597,3 +597,9 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 | E4 | `ClipDescription` 按字节截断可切碎 UTF-8，预览出乱码 | 截断后回退到符界 |
 | E5 | 空文件清单的指纹：nil 序列化成 `null`、空切片成 `[]`，同一内容两种指纹 | `ContentSHA` 统一按 `[]` 处理 |
 | E6 | 已知取舍（记入 S2 计划备注）：front matter 的 `\|` 字面块标量按 `>` 折叠（预览文案略丑，不做真 YAML 语义）；值尾 `#` 注释不剥离（需区分引号内外，投入产出不匹配） | 维持宽松解析，函数注释已写明支持范围 |
+| E7 | `devices.session_hash` 的 `ON DELETE CASCADE` 与 §5「token 失效后设备记录保留、显示失活」直接矛盾：admin 重置密码删 sessions 会把用户全部设备、清单、安装记录一次清零（审查探针实测） | **去掉该外键，保留 UNIQUE**（提交 6bb2c69）。session 行被删后设备幸存并显示失活，重登录（新 token 新设备）或用户移除后才消失；孤儿方向仍随 `user_id` 级联 |
+| E8 | **行为反转声明**：计划任务书 Task 2 写的「session 行没了，绑在它上面的设备也没了」已被 E7 推翻，以本表与本 spec §5 为准 | 对应测试反转为断言设备幸存 |
+| E9 | `jobs.created_by` 无 ON DELETE 子句，用户当过一次别人设备上 job 的发起人后，删该用户会 FK 报错 | 改为 `ON DELETE SET NULL` 并去掉 NOT NULL（提交 6bb2c69）：指令必须比发起人活得久，审计留空 |
+| E10 | `device_installs.state` 缺 CHECK（全 schema 唯一没 CHECK 的枚举列）；缺 `share_id` 索引（S4 撤回并卸载按分享查设备要全表扫） | 补 CHECK 六值白名单与 `idx_installs_share`（提交 6bb2c69）；share_id CASCADE 上方留 S4 注释锚点：上报 handler 必须过滤未知 share_id |
+| E11 | `UpdateDevice` 读-改-写两列合一条 UPDATE：并发改名与切开关互丢列；设备被删后静默返回幽灵设备 | 按字段各发一条 UPDATE 并检查 RowsAffected，0 → `ErrNotFound`（提交 6bb2c69，签名不变） |
+| E12 | 已知取舍（Task 2 审查裁决）：清单 `meta` 的 JSON 合法性与字段非空校验是 S2 API 层职责，DB 层原样保存（注释锚点已留）；scanDevice 的 agents 坏 JSON 路径不专测（自家库损坏属灾难场景） | 维持现状 |
