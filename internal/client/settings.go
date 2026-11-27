@@ -24,6 +24,14 @@ type RepoSetting struct {
 type Settings struct {
 	Mode  string                 `json:"mode"`
 	Repos map[string]RepoSetting `json:"repos"`
+	// Share 是分享功能的开关。nil 表示还没有人改过它，按默认值来。
+	Share *ShareSettings `json:"share,omitempty"`
+}
+
+// ShareSettings 是分享功能在 settings.json 里的开关。
+type ShareSettings struct {
+	// Catalog 是清单上报的开关；nil 或 true 为开。清单只有元数据（设计文档 §7.2）。
+	Catalog *bool `json:"catalog,omitempty"`
 }
 
 const (
@@ -111,6 +119,21 @@ func (s *Settings) IsAllowed(repoID string) bool {
 		return rs.Allowed
 	}
 	return !strings.EqualFold(s.Mode, ModeAllowlist)
+}
+
+// CatalogEnabled 报告是否上报 skill 与 MCP 的清单。默认开启，与仓库采集的默认
+// denylist 一致（设计文档 §2「清单上报」）。
+func (s *Settings) CatalogEnabled() bool {
+	return s.Share == nil || s.Share.Catalog == nil || *s.Share.Catalog
+}
+
+// SetCatalog 打开或关闭清单上报，并立即落盘。
+func (s *Settings) SetCatalog(enabled bool) error {
+	if s.Share == nil {
+		s.Share = &ShareSettings{}
+	}
+	s.Share.Catalog = &enabled
+	return s.Save()
 }
 
 // Allow 把 repo 标记为允许（upsert）并立即落盘。
