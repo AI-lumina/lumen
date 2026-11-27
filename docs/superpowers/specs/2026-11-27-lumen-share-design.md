@@ -517,6 +517,8 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 8. **指令可重放**。
 9. **不拖累采集**（§7.1）。
 
+清单条目的 `item_key` 含设备本地的绝对路径（Windows 上含用户名），会存进服务端。这是有意的设计：S2 的 prepare 指令需要它定位那台设备上的文件。除此之外清单不含任何用户身份或配置值（§7.2）。
+
 供应链风险：任何成员都能把 skill 或 MCP 发布给全员，而 MCP 配置就是一条命令。缓解是第 1、3、4 条，再加上：安装必须由设备主人点击，并在确认框里看到完整定义；列表显示发布者；admin 可以下架并远程卸载。**第一版不做发布审批**，记在 §14。
 
 ## 11. 错误处理
@@ -606,3 +608,12 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 | E13 | `readCodexMCP` 的 env 表按 `map[string]string` 严格解码：TOML 里 `TIMEOUT = 30` 这类非字符串值会让整个 Codex MCP 读取失败（该家定义从目录消失，报一条 problem） | **维持严格解码**（Task 3 审查裁决，提交 53c0376）：Codex 自身的 env 也是 `HashMap<String,String>`，同样拒绝这种配置，lumen 同样报错是忠实行为；失败形态安全，只丢目录。若将来有真实用户命中再改容错解码 |
 | E14 | agentcfg 引用式密钥转槽（`env_vars` 等）没有空槽名防护：TOML 键理论上可以是全中文变量名，写出 `{{lumen-secret:}}` 死占位符 | **暂不修**（Task 3 审查裁决）：env 变量名按 shell 规则必含字母数字下划线，实际不可达；即便出现，S2 的发布校验（定义中的槽与 secrets 清单比对）会兜底拒绝 |
 | E15 | 目录语义决策：Codex `enabled = false` 的条目只要配了 url/command 仍进目录 | **目录只反映配置、不反映启停**（Task 3 审查裁决，记入 S2 计划备注）；Claude 侧 command/url 都缺的条目两侧行为不对称，同为已知取舍 |
+| F1 | `library.New`/`Tick` 从不 Fill 配置：零值 Config 的 `Detected()` 拿到相对路径，按进程 CWD 探测（从仓库目录启动会注册幽灵 agent），且检测与扫描看到两棵树 | `New` 里 Fill 一次，失败存 `fillErr`，`Tick` 开头一次性报错并直接 return——不登记、不取指令、不上报（提交 529d747） |
+| F2 | `Scan` 无整轮失败通道：Fill 失败返回空报告 + problem，Tick 照常 PUT，而 `PutCatalog` 是整体替换——**环境坏一下就把服务端清单清空**；「环境坏了」与「真的没有条目」不可区分 | `Scan` 签名改为 `(report, problems, error)`（控制器核准的偏离）：Fill 失败走 error，Tick 跳过本轮上报下一轮重试；「无 agent → 空清单」的合法清空保持 error nil + 空切片（提交 529d747） |
+| F3 | 超限文件先全文读完算 sha 再判体积上限：目录里混进一个大文件，清单开着时每 60 秒完整读一遍 | WalkDir 先 `d.Info()` 拿 size，单文件与累计上限都在读之前拦截（提交 529d747；探针实测 600MB 稀疏文件 549µs 拦截） |
+| F4 | MCP 名字不过密钥检查：名字粘进密钥会带着 `HasLeftover=false` 上报 | 建条目时对 `spec.Name` 补 `redact.ContainsSecret` 检查（提交 529d747） |
+| F5 | `--quiet` 吞掉有后果的 problem（坏 `~/.claude.json` 让用户的 MCP 无声消失） | problems 按含「失败」分流 errorf/infof（务实做法，注释已声明）；补测试 `TestScanBadClaudeJSONKeepsSkills` 钉住放大防护 |
+| F6 | settings.json 坏时每 60 秒刷一条重复 error | 状态变化才记一次、恢复即复位（fillErr 复用同一机制） |
+| F7 | 隐私显式承认：`item_key`（skill 的真实路径）含设备本地路径与 Windows 用户名，会存进服务端 | 这是设计已批准的决定（S2 prepare 需要它定位文件），§10 已补一句显式承认 |
+| F8 | 待裁决（Task 7 注入点）：`library.Run` 无 recover，而包注释承诺「任何失败只写日志不冒泡」对 panic 不成立；全仓库现状是 internal/ 零 recover | Task 7 实施时二选一：注入处包 recover，或收回注释措辞 |
+| F9 | 待接住（S2 计划）：catalog 关闭期间服务端旧行不清、设备也不补报，正确性依赖服务端按 `devices.catalog_enabled` 过滤——该契约必须在 S2 的查询里落实 | 已记入 S2 计划备注 |
