@@ -623,3 +623,5 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 | G4 | 设备在 GetDevice 与写之间被删（竞态）时，改名/删除落成 500 | `errors.Is(err, db.ErrNotFound)` → 404，接住 DB 层专门建的语义（提交 0abba35） |
 | G5 | 已知取舍（挪最终整体审查裁决）：分享的 wire 设备类型存在三份（`db.Device` 序列化 / `share.Device` 解码 / e2e 测试类型），今天逐字段同形（`UserID` 靠 `json:"-"` 藏住）；e2e 未断言 userID 不在 JSON 里 | 维持现状，最终审查时决定是否收敛或加同形断言 |
 | G6 | 已知取舍（S2 备忘）：同一设备上同名同内容但不同 `item_key` 的条目，归并视图会出现重复 DeviceID 的 ref，且相互顺序不稳定（非稳定排序 + ORDER BY 不含 item_key）；S2 不得假设 ref 的 DeviceID 唯一 | 记录在案 |
+| H1 | **F8 的裁决（Task 7 落地）**：`startShareLoop` 的 goroutine 包 recover——分享循环 panic 会带走整个 watcher 进程（含会话采集主功能），recover 打 `cfg.logErrf` + `debug.Stack()`（堆栈是无人值守场景下仅有的诊断线索），消息写明"分享循环停摆直到 watcher 重启"；**不自动重启**——带退避的重启会把 library 的真 bug 掩盖成偶发噪音，停摆到重启是核准偏离下的合理取舍，取舍已写进注释与日志（提交 4cbdcaf + a97f93d；红灯实证：无 recover 时测试进程直接崩） |
+| H2 | 已知取舍（Task 7 审查裁决）：cmd_watch 的 Fill 错误分支实际不可达（保留作纵深防御）；`watch.go` 的接线行与 cmd 层无直接测试（全仓库既有边界，library/client 各自包内覆盖充分）；`TestShareLoopCoexistsWithCapture` 只做共存冒烟，深层隔离由依赖方向在编译期保证（注释已如实声明） | 记录在案 |
