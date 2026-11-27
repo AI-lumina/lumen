@@ -70,8 +70,16 @@ func TestShareLoopAgainstServer(t *testing.T) {
 	}
 	devID := devices[0].ID
 
-	// 清单里的 skill 与 MCP 都来自真实文件。
-	view := decode[catalogView](t, mustGet(t, ts, "Bearer "+token, "/api/shares/catalog"))
+	// 清单里的 skill 与 MCP 都来自真实文件。devices 与设备列表一样是 db.Device
+	// 序列化的：同样不许带出用户的内部 ID（db.Device.UserID 的 json:"-"）。
+	// 大小写不敏感地匹配，删 tag 后的默认形态 "UserID" 也算泄漏。
+	raw := mustGet(t, ts, "Bearer "+token, "/api/shares/catalog")
+	for _, leak := range []string{"userid", "user_id"} {
+		if strings.Contains(strings.ToLower(string(raw)), leak) {
+			t.Errorf("清单响应泄漏了 %q：%s", leak, raw)
+		}
+	}
+	view := decode[catalogView](t, raw)
 	demo := byName(t, view.Skills)["demo"]
 	if demo.Description != "端到端用的 skill" || demo.FileCount != 1 || !demo.ValidName ||
 		len(demo.Devices) != 1 || demo.Devices[0].DeviceID != devID ||

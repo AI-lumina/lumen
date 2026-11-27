@@ -309,9 +309,18 @@ func TestDeviceSettingsAndOwnership(t *testing.T) {
 	pc1 := registerDevice(t, ts, aliceTok, "pc-1")
 	registerDevice(t, ts, bobTok, "bob-pc")
 
+	// db.Device.UserID 靠 json:"-" 藏住（用户的内部 ID 不出服务端）：设备响应里
+	// 不许出现它的任何序列化形态。删掉 tag 时 Go 默认序列化成 "UserID"（首字母
+	// 大写），改成别的 tag 名则可能是 userID/user_id——按小写匹配一网打尽。
+	raw := mustGet(t, ts, "Bearer "+aliceTok, "/api/devices")
+	for _, leak := range []string{"userid", "user_id"} {
+		if strings.Contains(strings.ToLower(string(raw)), leak) {
+			t.Errorf("设备响应泄漏了 %q：%s", leak, raw)
+		}
+	}
 	devs := decode[struct {
 		Devices []db.Device `json:"devices"`
-	}](t, mustGet(t, ts, "Bearer "+aliceTok, "/api/devices")).Devices
+	}](t, raw).Devices
 	if len(devs) != 1 || devs[0].ID != pc1 || devs[0].Name != "pc-1" || devs[0].AutoSyncOwn {
 		t.Errorf("设备列表 = %+v", devs)
 	}
