@@ -35,20 +35,25 @@ var errLinkInside = errors.New("skill 目录里有链接，无法分享")
 // problems 是单个条目的毛病：读不了的 skill 目录、含链接的 skill、解析不了的
 // MCP 配置。这些条目被跳过，不影响其余。两个切片总是非 nil 且有序，所以
 // CatalogReport.SHA 是确定的。
-func Scan(c agentcfg.Config, detected []string) (share.CatalogReport, []string) {
+//
+// error 只用于整轮性失败（agent 目录解析不了）：这时不能返回空报告——上报端
+// 无法区分「环境坏了」和「真的没有条目」，而 PutCatalog 是整体替换，会把服务端
+// 已有的清单清空。检测不到 agent（detected 为空）是合法清空：error 为 nil、
+// 切片为空。
+func Scan(c agentcfg.Config, detected []string) (share.CatalogReport, []string, error) {
 	rep := share.CatalogReport{Skills: []share.CatalogItem{}, MCPs: []share.CatalogItem{}}
-	var problems []string
 	if len(detected) == 0 {
-		return rep, problems
+		return rep, nil, nil
 	}
 	if err := c.Fill(); err != nil {
-		return rep, append(problems, fmt.Sprintf("解析 agent 目录失败：%v", err))
+		return rep, nil, fmt.Errorf("解析 agent 目录失败：%w", err)
 	}
-	rep.Skills, problems = scanSkills(c, detected)
+	skills, problems := scanSkills(c, detected)
+	rep.Skills = skills
 	mcps, mcpProblems := scanMCP(c, detected)
 	rep.MCPs = mcps
 	problems = append(problems, mcpProblems...)
-	return rep, problems
+	return rep, problems, nil
 }
 
 // scanSkills 列出各 agent 的 skills 目录与共享目录，按真实路径归并。
@@ -133,14 +138,21 @@ func scanSkill(realDir string) (m share.SkillManifest, found bool, err error) {
 		if d.IsDir() {
 			return nil
 		}
-		sum, size, err := fileSHA(p)
+		// 读完之前先拦体积：混进一个大文件（误拷的 dump、模型权重）时，
+		// 不能每轮扫描都把它完整读一遍。
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		size := info.Size()
+		if size > maxSkillFile || total+size > maxSkillTotal {
+			return fmt.Errorf("%s：skill 超过体积上限", rel)
+		}
+		sum, err := fileSHA(p)
 		if err != nil {
 			return err
 		}
 		total += size
-		if size > maxSkillFile || total > maxSkillTotal {
-			return fmt.Errorf("%s：skill 超过体积上限", rel)
-		}
 		m.Files = append(m.Files, share.SkillFile{
 			Path: filepath.ToSlash(rel), SHA256: sum, Size: size, Executable: isExecutable(d),
 		})
@@ -189,6 +201,8 @@ func scanMCP(c agentcfg.Config, detected []string) ([]share.CatalogItem, []strin
 			if spec.Command != "" {
 				command = filepath.Base(spec.Command) // 只报可执行文件名
 			}
+			// 名字也过一遍密钥检查：粘进密钥的名字（复制粘贴事故）leftover
+			// 覆盖不到，标上 HasLeftover 才会被发布拦截。
 			byContent[key] = &share.CatalogItem{
 				Key:         agent + "/" + spec.Name,
 				Name:        spec.Name,
@@ -197,7 +211,7 @@ func scanMCP(c agentcfg.Config, detected []string) ([]share.CatalogItem, []strin
 				Transport:   spec.Transport,
 				Command:     command,
 				Secrets:     slots,
-				HasLeftover: len(leftover) > 0,
+				HasLeftover: len(leftover) > 0 || redact.ContainsSecret(spec.Name),
 			}
 		}
 	}
@@ -227,18 +241,17 @@ func markNameClashes(items []share.CatalogItem) {
 	}
 }
 
-func fileSHA(path string) (sum string, size int64, err error) {
+func fileSHA(path string) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
-		return "", 0, err
+		return "", err
 	}
 	defer f.Close()
 	h := sha256.New()
-	size, err = io.Copy(h, f)
-	if err != nil {
-		return "", 0, err
+	if _, err := io.Copy(h, f); err != nil {
+		return "", err
 	}
-	return hex.EncodeToString(h.Sum(nil)), size, nil
+	return hex.EncodeToString(h.Sum(nil)), nil
 }
 
 func isExecutable(d fs.DirEntry) bool {

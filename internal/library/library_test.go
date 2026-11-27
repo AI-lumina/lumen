@@ -78,7 +78,10 @@ func bothAgents() []string { return []string{share.AgentClaude, share.AgentCodex
 
 func TestScanNoAgents(t *testing.T) {
 	c := setUp(t)
-	rep, problems := Scan(c, nil)
+	rep, problems, err := Scan(c, nil)
+	if err != nil {
+		t.Fatalf("空扫描不该整轮失败：%v", err)
+	}
 	if rep.Skills == nil || rep.MCPs == nil || len(rep.Skills)+len(rep.MCPs) != 0 || len(problems) != 0 {
 		t.Errorf("空扫描 = %+v, %v", rep, problems)
 	}
@@ -101,7 +104,10 @@ func TestScanSkillsMergeByRealDir(t *testing.T) {
 	linkDir(t, real, filepath.Join(c.SkillsDir("claude"), "demo"))
 	linkDir(t, real, filepath.Join(c.SkillsDir("codex"), "renamed"))
 
-	rep, problems := Scan(c, bothAgents())
+	rep, problems, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(problems) != 0 {
 		t.Errorf("problems = %v", problems)
 	}
@@ -124,7 +130,9 @@ func TestScanSkillsMergeByRealDir(t *testing.T) {
 		t.Errorf("got %+v\nwant %+v", got, want)
 	}
 	// 只装了 Claude Code 时，只有它一个 agent。
-	rep, _ = Scan(c, []string{share.AgentClaude})
+	if rep, _, err = Scan(c, []string{share.AgentClaude}); err != nil {
+		t.Fatal(err)
+	}
 	if len(rep.Skills) != 1 || !reflect.DeepEqual(rep.Skills[0].Agents, []string{share.AgentClaude}) {
 		t.Errorf("只检测到 Claude Code 时 = %+v", rep.Skills)
 	}
@@ -134,13 +142,22 @@ func TestScanSkillFingerprintFollowsContent(t *testing.T) {
 	c := setUp(t)
 	real := filepath.Join(c.AgentsDir, "demo")
 	writeFile(t, filepath.Join(real, "SKILL.md"), "---\ndescription: v1\n---\n")
-	first, _ := Scan(c, bothAgents())
+	first, _, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
 	writeFile(t, filepath.Join(real, "SKILL.md"), "---\ndescription: v2\n---\n")
-	second, _ := Scan(c, bothAgents())
+	second, _, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if first.SHA() == second.SHA() || first.Skills[0].ContentSHA == second.Skills[0].ContentSHA {
 		t.Error("内容变了，指纹没变")
 	}
-	third, _ := Scan(c, bothAgents())
+	third, _, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if second.SHA() != third.SHA() {
 		t.Error("同样的内容两次扫描的指纹不同")
 	}
@@ -159,7 +176,10 @@ func TestScanSkillsProblems(t *testing.T) {
 	writeFile(t, filepath.Join(c.AgentsDir, "clash", "SKILL.md"), "---\ndescription: from shared dir\n---\n")
 	writeFile(t, filepath.Join(c.SkillsDir("claude"), "clash", "SKILL.md"), "---\ndescription: from claude\n---\n")
 
-	rep, problems := Scan(c, bothAgents())
+	rep, problems, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
 	names := make([]string, len(rep.Skills))
 	for i, item := range rep.Skills {
 		names[i] = item.Name
@@ -204,7 +224,10 @@ url = "https://api.githubcopilot.com/mcp/"
 bearer_token_env_var = "GITHUB_TOKEN"
 `)
 
-	rep, problems := Scan(c, bothAgents())
+	rep, problems, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
 	if len(problems) != 0 {
 		t.Errorf("problems = %v", problems)
 	}
@@ -235,6 +258,54 @@ bearer_token_env_var = "GITHUB_TOKEN"
 		"production", "api.githubcopilot.com", "private-account-uuid"} {
 		if strings.Contains(string(b), leak) {
 			t.Errorf("清单里带出了 %q", leak)
+		}
+	}
+}
+
+// 单个 agent 的配置文件手改坏了：记一条 problem，skill 照常上报，整轮不失败。
+func TestScanBadClaudeJSONKeepsSkills(t *testing.T) {
+	c := setUp(t)
+	writeFile(t, filepath.Join(c.AgentsDir, "demo", "SKILL.md"), "---\ndescription: d\n---\n")
+	writeFile(t, c.ClaudeJSON, "{not json")
+
+	rep, problems, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatalf("单个配置坏了不该整轮失败：%v", err)
+	}
+	if len(problems) != 1 || !strings.Contains(problems[0], "claude") || !strings.Contains(problems[0], "失败") {
+		t.Errorf("problems = %v", problems)
+	}
+	if len(rep.Skills) != 1 || rep.Skills[0].Name != "demo" {
+		t.Errorf("skills = %+v；坏了的配置不该拖累 skill 上报", rep.Skills)
+	}
+	if len(rep.MCPs) != 0 {
+		t.Errorf("mcps = %+v", rep.MCPs)
+	}
+}
+
+// 同名但内容不同的 MCP 定义跨 agent：两条都进清单，都标 nameClash。
+func TestScanMCPNameClashAcrossAgents(t *testing.T) {
+	c := setUp(t)
+	writeFile(t, c.ClaudeJSON, `{"mcpServers": {"shared": {"type": "stdio", "command": "npx", "args": ["a"]}}}`)
+	writeFile(t, filepath.Join(c.CodexDir, "config.toml"), `
+[mcp_servers.shared]
+command = "bun"
+args = ["b"]
+`)
+
+	rep, problems, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(problems) != 0 {
+		t.Errorf("problems = %v", problems)
+	}
+	if len(rep.MCPs) != 2 {
+		t.Fatalf("mcps = %+v", rep.MCPs)
+	}
+	for _, item := range rep.MCPs {
+		if item.Name != "shared" || !item.NameClash {
+			t.Errorf("%+v 该标 nameClash", item)
 		}
 	}
 }

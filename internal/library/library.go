@@ -39,13 +39,24 @@ const (
 // Syncer 记着两轮之间要记住的东西：上次登记与上次上报的指纹。都只在进程内：
 // 重启后第一轮会重新登记并重新上报一次，两者都是幂等的。
 type Syncer struct {
-	cfg        Config
-	registered string
-	reported   string
+	cfg             Config
+	registered      string
+	reported        string
+	fillErr         error // New 里 Fill 失败时非 nil：目录推不出来，每轮直接跳过
+	fillErrSeen     bool  // fillErr 是永久性的，日志只报一次
+	settingsErrSeen bool  // settings 读不了时只在状态变化时报日志
 }
 
-// New 建一个 Syncer。
-func New(cfg Config) *Syncer { return &Syncer{cfg: cfg} }
+// New 建一个 Syncer。Agents 在这里 Fill 一次：不能等 Tick 里 Detected() 才发现
+// 目录没解析——零值 Config 会按进程 CWD 推目录，登记出幽灵 agent，而且检测与
+// 扫描（Scan 对自己的拷贝 Fill）会看到两棵不同的树。
+func New(cfg Config) *Syncer {
+	s := &Syncer{cfg: cfg}
+	if err := s.cfg.Agents.Fill(); err != nil {
+		s.fillErr = err
+	}
+	return s
+}
 
 // Run 是分享循环：先跑一轮，之后每 TickEvery 一轮，直到 ctx 取消。
 func Run(ctx context.Context, cfg Config) {
@@ -70,6 +81,13 @@ func (s *Syncer) Tick(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, tickTimeout)
 	defer cancel()
 
+	if s.fillErr != nil {
+		if !s.fillErrSeen {
+			s.fillErrSeen = true
+			s.errorf("agent 目录不可用，分享循环停用：%v", s.fillErr)
+		}
+		return
+	}
 	agents := s.cfg.Agents.Detected()
 	catalogOn := s.catalogEnabled()
 	mark := strings.Join(agents, ",") + "|" + strconv.FormatBool(catalogOn)
@@ -87,9 +105,21 @@ func (s *Syncer) Tick(ctx context.Context) {
 	if !catalogOn {
 		return
 	}
-	report, problems := Scan(s.cfg.Agents, agents)
+	report, problems, err := Scan(s.cfg.Agents, agents)
+	if err != nil {
+		// 整轮性失败：这轮不上报（下一轮重试），绝不能把空清单发上去。
+		s.errorf("scan: %v", err)
+		return
+	}
 	for _, p := range problems {
-		s.infof("%s", p)
+		// 按措辞分流是务实做法：含「失败」的是持续且用户可修的毛病（如手改
+		// 坏了配置文件），静默模式下也必须让人看见；其余是良性的单条目跳过
+		// （链接、超限），留 infof。
+		if strings.Contains(p, "失败") {
+			s.errorf("%s", p)
+		} else {
+			s.infof("%s", p)
+		}
 	}
 	if sha := report.SHA(); sha != s.reported {
 		if err := client.PutCatalog(ctx, s.cfg.ServerURL, s.cfg.Token, report); err != nil {
@@ -115,12 +145,19 @@ func (s *Syncer) register(ctx context.Context, agents []string, catalogOn bool) 
 }
 
 // catalogEnabled 读清单上报的开关。settings.json 读不了时按开处理，与 watcher
-// 读不了设置时的 allow/deny 过滤一致。
+// 读不了设置时的 allow/deny 过滤一致；坏掉的设置只在状态变化时报一次日志，
+// 不然每 60 秒刷一条 error。
 func (s *Syncer) catalogEnabled() bool {
 	settings, err := client.LoadSettings()
 	if err != nil {
-		s.errorf("load settings: %v（清单上报按开处理）", err)
+		if !s.settingsErrSeen {
+			s.settingsErrSeen = true
+			s.errorf("load settings: %v（清单上报按开处理）", err)
+		}
 		return true
+	}
+	if s.settingsErrSeen {
+		s.settingsErrSeen = false // 恢复了：下次再坏还要报一次
 	}
 	return settings.CatalogEnabled()
 }
