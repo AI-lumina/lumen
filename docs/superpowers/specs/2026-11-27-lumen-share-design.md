@@ -617,3 +617,9 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 | F7 | 隐私显式承认：`item_key`（skill 的真实路径）含设备本地路径与 Windows 用户名，会存进服务端 | 这是设计已批准的决定（S2 prepare 需要它定位文件），§10 已补一句显式承认 |
 | F8 | 待裁决（Task 7 注入点）：`library.Run` 无 recover，而包注释承诺「任何失败只写日志不冒泡」对 panic 不成立；全仓库现状是 internal/ 零 recover | Task 7 实施时二选一：注入处包 recover，或收回注释措辞 |
 | F9 | 待接住（S2 计划）：catalog 关闭期间服务端旧行不清、设备也不补报，正确性依赖服务端按 `devices.catalog_enabled` 过滤——该契约必须在 S2 的查询里落实 | 已记入 S2 计划备注 |
+| G1 | 同一份清单报告里的重复 Key 落成 500（INSERT 违反 PK），客户端错误污染 500 监控 | `handleDeviceCatalog` 加 `seen` 检查，重复即 400 且整份被拒（事务保证旧清单完好）（提交 0abba35） |
+| G2 | 登记的 version 与清单条目的 Key/Name 无长度上限：900KB 的 version 实测被接受并毒化之后每个列表响应 | version ≤ 64、Key ≤ 512、Name ≤ `share.MaxNameLen`（私有常量导出，api 引用不抄数字）（提交 0abba35） |
+| G3 | **计划缺陷（验收标准 A4 不可达）**：网页移除设备后，长跑 watcher 的 `Tick` 把 `device_not_registered` 404 当整轮失败吞掉，`registered` 标记又不依赖服务端——永不重新登记，直到进程重启；与"重启会复活设备"不一致 | 控制器核准的跨包修复（提交 0abba35）：`client.IsDeviceNotRegistered`（errors.As 识别）+ `library.Tick` 命中后重置 `registered`/`reported`（新设备行是空目录，指纹必须作废）；e2e 钉住"删设备 → 两轮 → 新设备行 + 目录重报"。注：自愈实际间隔约两个 tick（先检测重置、再重登重报），A4 的意图（不重启即自愈）达成 |
+| G4 | 设备在 GetDevice 与写之间被删（竞态）时，改名/删除落成 500 | `errors.Is(err, db.ErrNotFound)` → 404，接住 DB 层专门建的语义（提交 0abba35） |
+| G5 | 已知取舍（挪最终整体审查裁决）：分享的 wire 设备类型存在三份（`db.Device` 序列化 / `share.Device` 解码 / e2e 测试类型），今天逐字段同形（`UserID` 靠 `json:"-"` 藏住）；e2e 未断言 userID 不在 JSON 里 | 维持现状，最终审查时决定是否收敛或加同形断言 |
+| G6 | 已知取舍（S2 备忘）：同一设备上同名同内容但不同 `item_key` 的条目，归并视图会出现重复 DeviceID 的 ref，且相互顺序不稳定（非稳定排序 + ORDER BY 不含 item_key）；S2 不得假设 ref 的 DeviceID 唯一 | 记录在案 |
