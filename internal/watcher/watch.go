@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 
@@ -129,14 +130,19 @@ func Run(ctx context.Context, cfg Config) error {
 //
 // goroutine 外面再包一层 recover（设计文档 §15.1 F8）：分享循环若 panic 会带走
 // 整个 watcher 进程——包括会话采集这个主功能——而 library「任何失败只写日志不
-// 冒泡」的承诺对 panic 不成立。这不是吞错误：panic 打日志、goroutine 结束、
-// 采集主循环照常继续。
+// 冒泡」的承诺对 panic 不成立。这不是吞错误：panic 连同堆栈打日志、goroutine
+// 结束、采集主循环照常继续。
+//
+// 日志写明后果：分享功能就此静默停摆，直到 watcher 进程重启（无人值守 + quiet
+// 模式下日志是唯一线索）。没有带退避的自动重启——那会把 library 的真 bug 掩盖
+// 成偶发噪音，停摆到重启是核准偏离下的合理取舍；诊断靠堆栈定位根因。
 func startShareLoop(ctx context.Context, cfg Config) {
 	if cfg.ShareLoop != nil && !cfg.Once {
 		go func(ctx context.Context) {
 			defer func() {
 				if r := recover(); r != nil {
-					log.Printf("[watcher] share loop panicked: %v", r)
+					cfg.logErrf("share loop panicked, it stays down until the watcher restarts: %v\n%s",
+						r, debug.Stack())
 				}
 			}()
 			cfg.ShareLoop(ctx)

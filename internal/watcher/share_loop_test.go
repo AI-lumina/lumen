@@ -16,7 +16,7 @@ func TestStartShareLoop(t *testing.T) {
 	select {
 	case <-started:
 		t.Fatal("没注入或 --once 时不该启动")
-	case <-time.After(50 * time.Millisecond):
+	case <-time.After(200 * time.Millisecond):
 	}
 
 	startShareLoop(context.Background(), Config{ShareLoop: loop})
@@ -27,10 +27,12 @@ func TestStartShareLoop(t *testing.T) {
 	}
 }
 
-// 分享循环与采集是两个互不相干的循环：前者启动与否、出了什么事，采集这一轮的
-// 失败数都不受影响（设计文档 §7.1、§12「采集隔离」）。两个循环不共享任何进程内
-// 状态，分享循环也不调用 runPass，这条测试把这个结构钉住。
-func TestShareLoopDoesNotTouchCapture(t *testing.T) {
+// 分享循环与采集的共存冒烟：分享循环启动与否、出了什么事，采集这一轮的失败数
+// 都不受影响（设计文档 §7.1、§12「采集隔离」）。边界：这里注入的是空函数，只验
+// 共存与文档化，不验深层隔离——结构上两个循环互不引用（分享循环不调用 runPass、
+// 不碰采集的进程内状态），靠依赖方向（watcher 不认识 library，ShareLoop 是函数
+// 字段）在编译期保证，测试钉不住那层。
+func TestShareLoopCoexistsWithCapture(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	startShareLoop(ctx, Config{ShareLoop: func(context.Context) {}}) // 起了一个立刻就结束的
