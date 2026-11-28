@@ -16,6 +16,10 @@ func TestConfigLockNoDirIsNoop(t *testing.T) {
 }
 
 func TestTakeLockExclusiveAndStale(t *testing.T) {
+	saved := lockWait
+	lockWait = 300 * time.Millisecond
+	defer func() { lockWait = saved }()
+
 	dir := t.TempDir()
 	p := filepath.Join(dir, "f.lock")
 

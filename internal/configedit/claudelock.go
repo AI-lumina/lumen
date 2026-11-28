@@ -11,9 +11,10 @@ import (
 	"time"
 )
 
+// lockWait 是取锁等待上限；Claude Code 自己约重试 5 次。var 供测试缩短等待。
+var lockWait = 20 * time.Second
+
 const (
-	// lockWait 是取锁等待上限；Claude Code 自己约重试 5 次。
-	lockWait = 20 * time.Second
 	// lockPoll 是等待轮询间隔。
 	lockPoll = 100 * time.Millisecond
 	// lockTouch 是持有者声明活着的触摸周期。

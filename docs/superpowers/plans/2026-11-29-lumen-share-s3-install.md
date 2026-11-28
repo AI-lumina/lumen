@@ -5059,7 +5059,7 @@ git commit -m "docs: share S3 acceptance record"
 
 | # | 偏差 | 裁决 |
 |---|---|---|
-| （空，执行时追加） | | |
+| 1 | Task 1：lockWait 是 const，锁被持有且不 stale 时测试必须等满 20s，同包后续每个任务都付这个测试税 | lockWait 改 var（默认值不变），测试临时缩短 |
 
 ## 明确推迟到 S4
 
