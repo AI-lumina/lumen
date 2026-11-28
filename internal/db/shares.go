@@ -255,6 +255,19 @@ var ErrContentUnchanged = errors.New("share: content unchanged")
 // ErrNotAllowed 表示对该对象的操作不被允许（非本人 / 非可见对象）。
 var ErrNotAllowed = errors.New("share: not allowed")
 
+// ErrCatalogMismatch 表示请求引用的清单条目与设备当前目录状态不符（条目不在
+// 清单里、已被设备改名或删除）。客户端/状态类错误：Task 4 的 writeDBErr 应把
+// 它映射为 409（请求引用的状态已变），不是 500。
+var ErrCatalogMismatch = errors.New("share: catalog item mismatch")
+
+// ErrDraftNotReady 表示草稿还不是 ready（设备尚未上传内容就发起发布）。
+// 冲突类错误：writeDBErr 映射 409。
+var ErrDraftNotReady = errors.New("share: draft not ready")
+
+// ErrBadVisibility 表示可见性取值非法（不是 team/private）。请求体错误：
+// writeDBErr 映射 400。
+var ErrBadVisibility = errors.New("share: bad visibility")
+
 // DraftRow 是草稿的库行投影。
 type DraftRow struct {
 	ID         string
@@ -285,6 +298,8 @@ type JobRow struct {
 // 幂等：同设备同条目已有 pending 草稿时复用（返回既有 job/draft id）。
 // 校验：设备属于 owner；条目在该设备清单里（prepare 要按 item_key 定位文件）。
 // 名字与内容指纹以清单行为准（网页只传 kind/deviceId/itemKey/shareId）。
+// 错误映射建议（Task 4 的 writeDBErr）：设备不属于 owner → ErrNotAllowed（403）；
+// 条目不在清单 → ErrCatalogMismatch（409）。
 func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) (string, string, error) {
 	var devOwner string
 	err := d.QueryRow(`SELECT user_id FROM devices WHERE id = ?`, deviceID).Scan(&devOwner)
@@ -299,7 +314,7 @@ func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) 
 		WHERE device_id = ? AND kind = ? AND item_key = ?`, deviceID, kind, itemKey).
 		Scan(&catName, &contentSHA)
 	if errors.Is(err, sql.ErrNoRows) {
-		return "", "", fmt.Errorf("share: item not in device catalog: %s", itemKey)
+		return "", "", fmt.Errorf("%w: %s", ErrCatalogMismatch, itemKey)
 	}
 	if err != nil {
 		return "", "", err
@@ -352,7 +367,9 @@ func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) 
 	case err != nil:
 		return "", "", err
 	}
-	// 已有 pending 草稿：找它的 pending 指令；没有（已被标过期）就补一条
+	// 已有 pending 草稿：找它的 pending 指令；没有（已被标过期）就补一条。
+	// 复用查询与插入非原子：并发 prepare 可能建出两份 pending 草稿；影响有限
+	// （重复发布会走 ErrContentUnchanged），接受。
 	err = d.QueryRow(`SELECT id FROM jobs WHERE draft_id = ? AND state = 'pending'`, draftID).Scan(&jobID)
 	if errors.Is(err, sql.ErrNoRows) {
 		jobID = NewID()
@@ -595,6 +612,9 @@ func (d *DB) SetShareFlag(shareID, callerID string, isAdmin bool, shared *bool, 
 // 草稿归属（owner）由 API 层在发布前经 GetDraft 校验，本层以 draftID 为准。
 // 两条出路都消费草稿：发布成功删除；内容没变（无可发布之物）也删除，否则
 // 一份永远发不出去的 ready 草稿会卡住发布动作直到过期。
+// 错误映射建议（Task 4 的 writeDBErr）：ErrDraftNotReady → 409（发布先于设备
+// 上传，状态冲突）；ErrCatalogMismatch → 409（设备端改名/删除）；ErrBadVisibility
+// → 400（请求体取值非法）。
 func (d *DB) PublishDraft(draftID, visibility string, now int64) error {
 	tx, err := d.Begin()
 	if err != nil {
@@ -616,23 +636,23 @@ func (d *DB) PublishDraft(draftID, visibility string, now int64) error {
 		return err
 	}
 	if state != "ready" || !contentSHA.Valid || !definition.Valid {
-		return fmt.Errorf("share: draft %s is not ready", draftID)
+		return fmt.Errorf("%w: %s", ErrDraftNotReady, draftID)
 	}
 	if visibility != "team" && visibility != "private" {
-		return fmt.Errorf("share: bad visibility %q", visibility)
+		return fmt.Errorf("%w: %q", ErrBadVisibility, visibility)
 	}
 	// 名字一致性：设备清单条目必须与草稿同名（§7.4）
 	var catName string
 	err = tx.QueryRow(`SELECT name FROM device_catalog
 		WHERE device_id = ? AND kind = ? AND item_key = ?`, deviceID, kind, itemKey).Scan(&catName)
 	if errors.Is(err, sql.ErrNoRows) {
-		return fmt.Errorf("share: device item %s no longer in catalog", itemKey)
+		return fmt.Errorf("%w: device item %s no longer in catalog", ErrCatalogMismatch, itemKey)
 	}
 	if err != nil {
 		return err
 	}
 	if catName != name {
-		return fmt.Errorf("share: device item renamed to %q, expected %q", catName, name)
+		return fmt.Errorf("%w: device item renamed to %q, expected %q", ErrCatalogMismatch, catName, name)
 	}
 
 	// 找现有分享（同 owner+kind+name）与当前版本的内容指纹

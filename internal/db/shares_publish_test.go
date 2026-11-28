@@ -70,9 +70,9 @@ func TestPrepareRejectsForeignDeviceAndUnknownItem(t *testing.T) {
 	if _, _, err := d.CreatePrepareJob(bob.ID, devID, "", share.KindSkill, "k1"); !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("foreign device must be rejected, got %v", err)
 	}
-	// 清单里不存在的条目 → 拒绝
-	if _, _, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k-ghost"); err == nil {
-		t.Fatal("unknown item must be rejected")
+	// 清单里不存在的条目 → 拒绝（ErrCatalogMismatch，可被 writeDBErr 判别）
+	if _, _, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k-ghost"); !errors.Is(err, ErrCatalogMismatch) {
+		t.Fatalf("unknown item must be rejected with ErrCatalogMismatch, got %v", err)
 	}
 }
 
@@ -175,6 +175,30 @@ func TestListSharesVisibility(t *testing.T) {
 	}
 	shareID := bobs[0].ID
 
+	// admin 可下架 team 分享（§8）：非本人的 bob 以 admin 身份把开关关掉
+	if err := d.SetShareFlag(shareID, bob.ID, true, ptrBool(false), nil); err != nil {
+		t.Fatal(err)
+	}
+	bobs, err = d.ListSharesForUser(bob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobs) != 0 {
+		t.Fatalf("bob sees %d shares after admin shared=0, want 0", len(bobs))
+	}
+
+	// admin 也能重新上架（恢复现场，让下面的 owner 流程照常走）
+	if err := d.SetShareFlag(shareID, bob.ID, true, ptrBool(true), nil); err != nil {
+		t.Fatal(err)
+	}
+	bobs, err = d.ListSharesForUser(bob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobs) != 1 {
+		t.Fatalf("bob sees %d shares after admin shared=1, want 1", len(bobs))
+	}
+
 	// 开关关掉 → 只剩 alice 自己看得到
 	if err := d.SetShareFlag(shareID, alice.ID, false, ptrBool(false), nil); err != nil {
 		t.Fatal(err)
@@ -197,6 +221,11 @@ func TestListSharesVisibility(t *testing.T) {
 	// bob 试图开关 alice 的分享 → 拒绝
 	if err := d.SetShareFlag(shareID, bob.ID, false, ptrBool(true), nil); !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("non-owner toggle must be rejected, got %v", err)
+	}
+
+	// admin 对 team 分享只能开关，不能改别人的可见性（§6 的偏离只覆盖开关）→ 拒绝
+	if err := d.SetShareFlag(shareID, bob.ID, true, nil, ptrString("private")); !errors.Is(err, ErrNotAllowed) {
+		t.Fatalf("admin must not change someone else's visibility, got %v", err)
 	}
 }
 
