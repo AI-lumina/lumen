@@ -2,8 +2,10 @@ package agentcfg
 
 import (
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -76,4 +78,105 @@ func ListSkillDirs(dir string) ([]SkillEntry, error) {
 		out = append(out, SkillEntry{Name: name, Path: p, RealDir: real, IsLink: isLink})
 	}
 	return out, nil
+}
+
+// IsOurSkillLink 判断 path 是不是指向 libraryRoot 之下实体目录的链接（§10.1
+// "只动自己的"：lumen 只收回自己建的链接；用户把链接换指向了别处就不是我们的）。
+// path 不是链接、或解析失败，都返回 false。
+func IsOurSkillLink(path, libraryRoot string) bool {
+	fi, err := os.Lstat(path)
+	if err != nil || !isDirLink(fi.Mode()) {
+		return false
+	}
+	target, err := os.Readlink(path)
+	if err != nil {
+		return false
+	}
+	if !filepath.IsAbs(target) {
+		target = filepath.Join(filepath.Dir(path), target)
+	}
+	return isUnder(libraryRoot, filepath.Clean(target))
+}
+
+func isUnder(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	if err != nil {
+		return false
+	}
+	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// SkillConflicts 做 §7.6 步骤 3 的冲突检查：对 detected 里每个 agent 的 skills
+// 目录、以及两个 agent 都要查的 AgentsDir，已有同名条目且不是我们的链接 → 冲突。
+// 返回冲突目录的路径列表（空 = 全部干净，可以落盘）。调用方先全量检查再落盘。
+func (c Config) SkillConflicts(detected []string, name, libraryRoot string) ([]string, error) {
+	dirs := map[string]bool{}
+	for _, a := range detected {
+		dirs[c.SkillsDir(a)] = true
+	}
+	dirs[c.AgentsDir] = true
+	var conflicts []string
+	for dir := range dirs {
+		p := filepath.Join(dir, name)
+		_, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return nil, err
+		}
+		if IsOurSkillLink(p, libraryRoot) {
+			continue
+		}
+		conflicts = append(conflicts, p)
+	}
+	sort.Strings(conflicts)
+	return conflicts, nil
+}
+
+// LinkSkill 在 dir 下建指向 target 的链接 name。已存在且是我们的链接时先删
+// 再建（重装/换版本）；已存在且不是我们的 → 返回 ErrConflict。
+var ErrConflict = errors.New("agentcfg: 已有同名的非 lumen 内容")
+
+func LinkSkill(dir, name, target, libraryRoot string) error {
+	p := filepath.Join(dir, name)
+	if _, err := os.Lstat(p); err == nil {
+		if !IsOurSkillLink(p, libraryRoot) {
+			return fmt.Errorf("%w: %s", ErrConflict, p)
+		}
+		if err := os.Remove(p); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return dirLink(target, p)
+}
+
+// RemoveSkillLink 删除 path 处的链接（§7.7：只删链接本身，禁止 RemoveAll）。
+// 返回 (repointed, err)：链接存在但已不指向 libraryRoot（被用户换掉了）→
+// 不动它，repointed=true。path 不是链接或不存在 → removed=false。
+func RemoveSkillLink(path, libraryRoot string) (removed, repointed bool, err error) {
+	fi, err := os.Lstat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, false, nil
+	}
+	if err != nil {
+		return false, false, err
+	}
+	if !isDirLink(fi.Mode()) {
+		return false, false, nil
+	}
+	if !IsOurSkillLink(path, libraryRoot) {
+		return false, true, nil
+	}
+	// os.Remove：目录链接只删链接本身，目标完好（Windows junction 与 Unix
+	// symlink 同语义；绝不对它用 RemoveAll，§10.1）
+	if err := os.Remove(path); err != nil {
+		return false, false, err
+	}
+	return true, false, nil
 }

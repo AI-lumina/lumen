@@ -1,0 +1,123 @@
+package agentcfg
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"testing"
+)
+
+func TestLinkAndRemoveSkillLink(t *testing.T) {
+	c := Config{ClaudeDir: filepath.Join(t.TempDir(), "claude"),
+		CodexDir:  filepath.Join(t.TempDir(), "codex"),
+		AgentsDir: filepath.Join(t.TempDir(), "agents")}
+	lib := filepath.Join(t.TempDir(), "library")
+	entity := filepath.Join(lib, "skills", "s1", "3")
+	if err := os.MkdirAll(entity, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(entity, "SKILL.md"), []byte("---\nname: x\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := LinkSkill(c.SkillsDir("claude"), "demo", entity, lib); err != nil {
+		t.Fatal(err)
+	}
+	// 链接可列出、可解析
+	entries, err := ListSkillDirs(c.SkillsDir("claude"))
+	if err != nil || len(entries) != 1 {
+		t.Fatalf("entries=%v err=%v", entries, err)
+	}
+	if entries[0].RealDir != filepath.Clean(entity) {
+		t.Fatalf("real = %s want %s", entries[0].RealDir, entity)
+	}
+	if !entries[0].IsLink {
+		t.Fatal("should be link")
+	}
+	// 是我们的链接
+	p := filepath.Join(c.SkillsDir("claude"), "demo")
+	if !IsOurSkillLink(p, lib) {
+		t.Fatal("should be ours")
+	}
+	// 重装（先删后建）成功
+	if err := LinkSkill(c.SkillsDir("claude"), "demo", entity, lib); err != nil {
+		t.Fatal(err)
+	}
+	// 用户换指向：不再算我们的
+	other := filepath.Join(t.TempDir(), "other")
+	os.MkdirAll(other, 0o755)
+	os.Remove(p)
+	dirLink(other, p)
+	if IsOurSkillLink(p, lib) {
+		t.Fatal("repointed link should not be ours")
+	}
+	removed, repointed, err := RemoveSkillLink(p, lib)
+	if err != nil || removed || !repointed {
+		t.Fatalf("removed=%v repointed=%v err=%v", removed, repointed, err)
+	}
+	if _, err := os.Stat(other); err != nil {
+		t.Fatal("repointed target must survive")
+	}
+	// 正常删除：只删链接
+	os.Remove(p)
+	if err := LinkSkill(c.SkillsDir("claude"), "demo", entity, lib); err != nil {
+		t.Fatal(err)
+	}
+	removed, repointed, err = RemoveSkillLink(p, lib)
+	if err != nil || !removed || repointed {
+		t.Fatalf("removed=%v repointed=%v err=%v", removed, repointed, err)
+	}
+	if _, err := os.Stat(entity); err != nil {
+		t.Fatal("entity must survive link removal")
+	}
+}
+
+func TestSkillConflicts(t *testing.T) {
+	c := Config{ClaudeDir: filepath.Join(t.TempDir(), "claude"),
+		CodexDir:  filepath.Join(t.TempDir(), "codex"),
+		AgentsDir: filepath.Join(t.TempDir(), "agents")}
+	lib := filepath.Join(t.TempDir(), "library")
+	entity := filepath.Join(lib, "skills", "s1", "1")
+	os.MkdirAll(entity, 0o755)
+	os.MkdirAll(c.SkillsDir("codex"), 0o755)
+
+	// 干净：无同名
+	conf, err := c.SkillConflicts([]string{"claude", "codex"}, "demo", lib)
+	if err != nil || len(conf) != 0 {
+		t.Fatalf("conf=%v err=%v", conf, err)
+	}
+	// 用户目录里已有同名（普通目录）→ 冲突
+	os.MkdirAll(filepath.Join(c.SkillsDir("codex"), "demo"), 0o755)
+	conf, err = c.SkillConflicts([]string{"claude", "codex"}, "demo", lib)
+	if err != nil || len(conf) != 1 {
+		t.Fatalf("conf=%v err=%v", conf, err)
+	}
+	// 我们的链接不算冲突
+	os.Remove(filepath.Join(c.SkillsDir("codex"), "demo"))
+	if err := LinkSkill(c.SkillsDir("codex"), "demo", entity, lib); err != nil {
+		t.Fatal(err)
+	}
+	conf, err = c.SkillConflicts([]string{"claude", "codex"}, "demo", lib)
+	if err != nil || len(conf) != 0 {
+		t.Fatalf("our link flagged: conf=%v err=%v", conf, err)
+	}
+	// AgentsDir 里的同名（无论哪个 agent 检测到）→ 冲突
+	os.Remove(filepath.Join(c.SkillsDir("codex"), "demo"))
+	os.MkdirAll(filepath.Join(c.AgentsDir, "demo"), 0o755)
+	conf, err = c.SkillConflicts([]string{"claude"}, "demo", lib)
+	if err != nil || len(conf) != 1 {
+		t.Fatalf("agentsdir conf=%v err=%v", conf, err)
+	}
+}
+
+func TestLinkSkillRefusesForeignConflict(t *testing.T) {
+	c := Config{ClaudeDir: filepath.Join(t.TempDir(), "claude")}
+	lib := filepath.Join(t.TempDir(), "library")
+	entity := filepath.Join(lib, "skills", "s1", "1")
+	os.MkdirAll(entity, 0o755)
+	os.MkdirAll(c.SkillsDir("claude"), 0o755)
+	os.MkdirAll(filepath.Join(c.SkillsDir("claude"), "demo"), 0o755)
+	err := LinkSkill(c.SkillsDir("claude"), "demo", entity, lib)
+	if err == nil || !errors.Is(err, ErrConflict) {
+		t.Fatalf("err = %v", err)
+	}
+}
