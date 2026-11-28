@@ -14,12 +14,19 @@ import (
 	"lumen/internal/client"
 )
 
-// cmdLogin 实现 lumen login <host>：设备码流程 → 浏览器授权 → token 入 keyring。
+// cmdLogin 实现 lumen login [host]：设备码流程 → 浏览器授权 → token 入 keyring。
+// host 缺省用内嵌的默认服务器（defaults.json，随发行包打包）；显式给出则覆盖。
 func cmdLogin(args []string) error {
-	if len(args) != 1 {
-		return errors.New("用法：lumen login <服务器地址>（如 lumen login http://127.0.0.1:3000）")
+	if len(args) > 1 {
+		return errors.New("用法：lumen login [服务器地址]（缺省用内置默认服务器；如 lumen login http://127.0.0.1:3000）")
 	}
-	return runLoginFlow(args[0], bufio.NewReader(os.Stdin))
+	host := defaultHost()
+	if len(args) == 1 {
+		host = args[0]
+	} else if host == "" {
+		return errors.New("未配置默认服务器：请运行 lumen login <服务器地址>")
+	}
+	return runLoginFlow(host, bufio.NewReader(os.Stdin))
 }
 
 // runLoginFlow 完整设备码登录（guided setup 与 login 子命令共用）：

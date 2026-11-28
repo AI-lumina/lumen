@@ -19,6 +19,15 @@ import (
 
 const defaultServerHost = "http://127.0.0.1:3000"
 
+// defaultHost 返回双击引导 / 缺省登录用的服务器地址：内嵌配置（defaults.json，
+// 随发行包打包）优先，回退本机 3000。显式 `lumen login <host>` / --host 永远可覆盖。
+func defaultHost() string {
+	if u := client.DefaultServerURL(); u != "" {
+		return u
+	}
+	return defaultServerHost
+}
+
 var commands = map[string]func([]string) error{
 	"login":   cmdLogin,
 	"status":  cmdStatus,
@@ -95,19 +104,24 @@ func guidedSetup(hostFlag string) error {
 	if !loggedIn {
 		if !isTTY(os.Stdin) {
 			// 非交互环境不进入轮询引导，只给出下一步指令
-			return errors.New("尚未登录：请运行 lumen login <服务器地址>（如 lumen login " + defaultServerHost + "）")
+			return errors.New("尚未登录：请运行 lumen login <服务器地址>（如 lumen login " + defaultHost() + "）")
 		}
 		if host == "" {
 			host = hostFlag
 		}
 		if host == "" {
-			host = defaultServerHost
+			host = defaultHost()
 		}
 		fmt.Println("欢迎使用 lumen —— AI 团队会话采集客户端")
-		fmt.Printf("服务器地址 [%s]：", host)
-		line, _ := in.ReadString('\n')
-		if line = strings.TrimSpace(line); line != "" {
-			host = line
+		if host == "" {
+			// 无内嵌默认（自定义构建清空了 defaults.json）：交互式输入服务器地址
+			fmt.Print("服务器地址：")
+			line, _ := in.ReadString('\n')
+			if host = strings.TrimSpace(line); host == "" {
+				return errors.New("服务器地址不能为空；或改用 lumen login <服务器地址>")
+			}
+		} else {
+			fmt.Printf("服务器：%s（如需其他服务器：lumen login <服务器地址>）\n", host)
 		}
 		if err := runLoginFlow(host, in); err != nil {
 			return err

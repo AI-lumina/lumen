@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { apiPost, ApiError, fetchMe, type SessionUser } from "../api";
 
 type Outcome = "idle" | "approved" | "denied";
@@ -9,6 +9,7 @@ const CODE_RE = /^[A-HJ-NP-Z2-9]{8}$/; // 服务端生成的 8 位无歧义字�
 
 export default function Device() {
   const [params] = useSearchParams();
+  const navigate = useNavigate();
   const [me, setMe] = useState<SessionUser | null | undefined>(undefined);
   const [code, setCode] = useState((params.get("code") ?? "").toUpperCase());
   const [outcome, setOutcome] = useState<Outcome>("idle");
@@ -21,6 +22,13 @@ export default function Device() {
       .then((r) => setMe(r.user))
       .catch(() => setMe(null));
   }, []);
+
+  // 批准成功：终端已拿到 token 继续走，页面稍后自动回首页
+  useEffect(() => {
+    if (outcome !== "approved") return;
+    const t = setTimeout(() => navigate("/", { replace: true }), 2000);
+    return () => clearTimeout(t);
+  }, [outcome, navigate]);
 
   const normalized = code.replace(/[^A-Z2-9]/gi, "").toUpperCase();
   const codeValid = CODE_RE.test(normalized);
@@ -82,7 +90,7 @@ export default function Device() {
           </h1>
           <p className="text-sm text-zinc-400">
             {outcome === "approved"
-              ? "授权成功，请回到终端继续。"
+              ? "授权成功，终端将继续；即将返回首页…"
               : "该设备登录请求已被拒绝。"}
           </p>
         </Card>

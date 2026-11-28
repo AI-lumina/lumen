@@ -77,7 +77,7 @@ func cmdInstall(_ []string) error {
 		fmt.Println("watcher 已在后台启动（watch --quiet）")
 	}
 
-	fmt.Println("\n完成。lumen status 查看状态；在仓库目录运行 lumen deny 可屏蔽上传。")
+	fmt.Println("\n完成。lumen status 查看状态。")
 	return nil
 }
 
