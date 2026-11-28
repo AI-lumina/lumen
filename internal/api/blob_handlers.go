@@ -46,6 +46,17 @@ type rowQuerier interface {
 	QueryRow(query string, args ...any) *sql.Row
 }
 
+// storeBlobBytes 把字节按内容寻址落到 BlobDir/blobs/<sha>。transcript 的 blob
+// （ingest）与 skill 的包（share 草稿，archive_sha 同时是 blobs 主键，主设计 §5）
+// 共用同一目录与同一写法。
+func (s *Server) storeBlobBytes(sha string, data []byte) error {
+	dir := filepath.Join(s.BlobDir, "blobs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, sha), data, 0o644)
+}
+
 // blobVisible 判断 sha 是否关联到至少一条 userID 可见的 transcript
 // （EXISTS(transcript_blobs JOIN transcripts 按 CanSee 谓词)）。
 func blobVisible(q rowQuerier, userID, sha string) bool {

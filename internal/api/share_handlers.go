@@ -7,8 +7,6 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"slices"
 	"strings"
 	"time"
@@ -404,8 +402,10 @@ func writeDBErr(w http.ResponseWriter, err error) {
 }
 
 // handleDraftUpload 设备上传打包好的草稿（只认 Bearer；主设计 §8）。
-// multipart 字段：kind、name、contentSha、definition（JSON）、secrets（JSON 数组）、
-// size、fileCount（skill）、archiveSha（skill）+ 文件字段 archive（仅 skill）。
+// multipart 字段：kind、name、contentSha、definition（JSON）、secrets（JSON 数组：
+// MCP 是槽名清单、skill 必须是空数组——打包时密钥命中是阻断不是转槽）、
+// archiveSha（skill）+ 文件字段 archive（仅 skill）。size 与 fileCount 是客户端
+// 协议字段、服务端不读（drafts 表无对应列，size 在发布时从 manifest 求和）。
 // 服务端纵深：解包逐文件再跑一次 redact 扫描（§10.4），客户端被绕过也拦得住。
 func (s *Server) handleDraftUpload(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
@@ -495,13 +495,26 @@ func (s *Server) handleDraftUpload(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 		}
+		// secrets 元数据锁定为空（§7.3：skill 打包不提取密钥槽，命中即阻断）。
+		// 设备被绕过时也不能借这个字段把密钥值夹带进 share_versions.secrets——
+		// 那会被 handleShareDetail 回显给每个查看者，正是纵深扫描要挡的威胁。
+		var skillSlots []string
+		if err := json.Unmarshal([]byte(secretsRaw), &skillSlots); err != nil {
+			writeErr(w, 400, "bad_secrets")
+			return
+		}
+		if len(skillSlots) != 0 {
+			writeErr(w, 400, "secrets_mismatch")
+			return
+		}
 		archiveSHA := sha256HexOfBytes(archive)
 		if r.FormValue("archiveSha") != archiveSHA {
 			writeErr(w, 400, "archive_sha_mismatch")
 			return
 		}
-		// 包落到 blob 目录（内容寻址；S3 安装时从这里下载）
-		if err := s.storeShareArchive(archiveSHA, archive); err != nil {
+		// 包落到 blob 目录（内容寻址；S3 安装时从这里下载；与 transcript blob
+		// 同目录：archive_sha 同时是 blobs 主键，主设计 §5）
+		if err := s.storeBlobBytes(archiveSHA, archive); err != nil {
 			writeErr(w, 500, "internal")
 			return
 		}
@@ -606,16 +619,6 @@ func sha256HexOfBytes(b []byte) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// storeShareArchive 把 skill 包落到 BlobDir（内容寻址：blobs/<archive_sha>）。
-// 与 transcript blob 同目录复用（主设计 §5：archive_sha 同时是 blobs 主键）。
-func (s *Server) storeShareArchive(sha string, data []byte) error {
-	dir := filepath.Join(s.BlobDir, "blobs")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, sha), data, 0o644)
-}
-
 // handleDraftPublish 草稿确认发布（网页；发布者本人）。
 func (s *Server) handleDraftPublish(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
@@ -624,8 +627,12 @@ func (s *Server) handleDraftPublish(w http.ResponseWriter, r *http.Request) {
 	var in struct {
 		Visibility string `json:"visibility"`
 	}
+	// 解码失败与显式空串同路：body 缺省、显式 "" 都取缺省 team（主设计 §7.4）。
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
-		in.Visibility = "team" // 缺省 team（主设计 §7.4）
+		in.Visibility = ""
+	}
+	if in.Visibility == "" {
+		in.Visibility = "team"
 	}
 	draft, err := s.DB.GetDraft(draftID)
 	if err != nil {

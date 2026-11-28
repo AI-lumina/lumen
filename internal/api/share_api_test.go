@@ -346,11 +346,29 @@ func TestTogglePermissions(t *testing.T) {
 	}
 }
 
+// TestValidCatalogRow 是 E12 行校验的单元测试（设计增补 §4）。现行 wire 形态下
+// meta 由服务端对整条目 marshal 生成、经 HTTP 恒合法，行级拒绝只能在包内直测。
+func TestValidCatalogRow(t *testing.T) {
+	if !validCatalogRow("n", `{"description":"d"}`) {
+		t.Fatal("valid row rejected")
+	}
+	for _, bad := range []struct{ name, meta string }{
+		{"", `{"a":1}`},  // 空 name
+		{"n", `{broken`}, // 非法 JSON
+		{"n", `[]`},      // 非对象
+		{"n", `{}`},      // 空对象
+	} {
+		if validCatalogRow(bad.name, bad.meta) {
+			t.Fatalf("bad row accepted: %q %q", bad.name, bad.meta)
+		}
+	}
+}
+
 func TestDeviceCatalogE12Validation(t *testing.T) {
 	_, tsrv, env := newShareEnv(t)
-	// meta 不是合法 JSON → 400 整批拒绝（E12：清单行校验进 API 层）。
-	// 服务端构造的 meta（整条目的 marshal）恒为合法 JSON，坏行只能从
-	// 字节层注入：在条目对象里塞一个畸形 meta 键，请求体整体畸形。
+	// 只测解码拒绝路径：条目对象里塞一个畸形 meta 键，请求体整体畸形 →
+	// 400 整批拒绝。行级校验（validCatalogRow）在现行 wire 下经 HTTP 不可能
+	// 返回 false，由 TestValidCatalogRow 单元测试覆盖。
 	rep := share.CatalogReport{
 		Skills: []share.CatalogItem{{
 			Key: "k", Name: "n", ContentSHA: "s", Agents: []string{"claude"},
@@ -369,5 +387,38 @@ func TestDeviceCatalogE12Validation(t *testing.T) {
 	resp.Body.Close()
 	if resp.StatusCode != 400 {
 		t.Fatalf("broken meta = %d, want 400", resp.StatusCode)
+	}
+}
+
+// TestSkillDraftSecretsPinnedEmpty 钉住 skill 的 secrets 元数据恒为空（§7.3）：
+// 设备被绕过时也不能把密钥值借 secrets 字段夹带进 share_versions.secrets
+// （否则 handleShareDetail 会回显给每个查看者）。
+func TestSkillDraftSecretsPinnedEmpty(t *testing.T) {
+	_, tsrv, env := newShareEnv(t)
+	arch, err := share.BuildArchive(map[string][]byte{"SKILL.md": []byte("hello")}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, draftID := prepareShare(t, tsrv, env.userToken, env.deviceID, "C:\\u\\skills\\demo")
+
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	fields := map[string]string{
+		"kind":       share.KindSkill,
+		"name":       "demo",
+		"contentSha": demoContentSHA(),
+		"definition": demoDefinition(),
+		"secrets":    `["TOKEN"]`, // 非空：服务端必须拒绝
+		"archiveSha": shaHexTest(string(arch)),
+	}
+	for k, v := range fields {
+		mw.WriteField(k, v)
+	}
+	fw, _ := mw.CreateFormFile("archive", "archive.tar.gz")
+	fw.Write(arch)
+	mw.Close()
+	st, body := uploadDraftRaw(t, tsrv, env.userToken, draftID, &buf, mw.FormDataContentType())
+	if st != 400 || !strings.Contains(body, "secrets_mismatch") {
+		t.Fatalf("secrets bypass = %d %s, want 400 secrets_mismatch", st, body)
 	}
 }

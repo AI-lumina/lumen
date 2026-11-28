@@ -221,10 +221,7 @@ func (s *Server) storeBlobFromFile(r *http.Request, key string, tx *sql.Tx) erro
 	if hex.EncodeToString(sum[:]) != sha {
 		return errors.New("sha256_mismatch")
 	}
-	if err := os.MkdirAll(filepath.Join(s.BlobDir, "blobs"), 0o755); err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(s.BlobDir, "blobs", sha), data, 0o644); err != nil {
+	if err := s.storeBlobBytes(sha, data); err != nil {
 		return err
 	}
 	_, err = tx.Exec(`INSERT INTO blobs (sha256, media_type, size, created_at) VALUES (?,?,?,?)
