@@ -422,3 +422,49 @@ func TestSkillDraftSecretsPinnedEmpty(t *testing.T) {
 		t.Fatalf("secrets bypass = %d %s, want 400 secrets_mismatch", st, body)
 	}
 }
+
+// 设备能取到 prepare 指令并回报结果；重复回报无副作用。
+func TestDeviceJobDistribution(t *testing.T) {
+	_, tsrv, env := newShareEnv(t)
+	jobID, _ := prepareShare(t, tsrv, env.userToken, env.deviceID, "C:\\u\\skills\\demo")
+
+	// 设备取指令
+	req, _ := http.NewRequest("GET", tsrv.URL+"/api/device/jobs", nil)
+	req.Header.Set("Authorization", "Bearer "+env.userToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobs share.JobsResponse
+	json.NewDecoder(resp.Body).Decode(&jobs)
+	resp.Body.Close()
+	if len(jobs.Jobs) != 1 || jobs.Jobs[0].ID != jobID || jobs.Jobs[0].Kind != "prepare" {
+		t.Fatalf("jobs = %+v", jobs.Jobs)
+	}
+
+	// 回报结果
+	res, _ := json.Marshal(share.JobResult{Status: "ok", Detail: "claude"})
+	req2, _ := http.NewRequest("POST", tsrv.URL+"/api/device/jobs/"+jobID+"/result", bytes.NewReader(res))
+	req2.Header.Set("Authorization", "Bearer "+env.userToken)
+	resp2, err := http.DefaultClient.Do(req2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp2.Body.Close()
+	if resp2.StatusCode != 200 {
+		t.Fatalf("result = %d", resp2.StatusCode)
+	}
+	// 再取：已完成的指令不再出现
+	req3, _ := http.NewRequest("GET", tsrv.URL+"/api/device/jobs", nil)
+	req3.Header.Set("Authorization", "Bearer "+env.userToken)
+	resp3, err := http.DefaultClient.Do(req3)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobs2 share.JobsResponse
+	json.NewDecoder(resp3.Body).Decode(&jobs2)
+	resp3.Body.Close()
+	if len(jobs2.Jobs) != 0 {
+		t.Fatalf("done job still listed: %+v", jobs2.Jobs)
+	}
+}

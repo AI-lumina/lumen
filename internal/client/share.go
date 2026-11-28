@@ -41,3 +41,8 @@ func PullJobs(ctx context.Context, host, token string) (*share.JobsResponse, err
 func PutCatalog(ctx context.Context, host, token string, rep share.CatalogReport) error {
 	return doJSON(ctx, http.MethodPut, host, "/api/device/catalog", rep, token, nil)
 }
+
+// PostJobResult 回报指令结果（重复回报无副作用：服务端只接受 pending 的更新）。
+func PostJobResult(ctx context.Context, host, token, jobID string, result share.JobResult) error {
+	return doJSON(ctx, http.MethodPost, host, "/api/device/jobs/"+jobID+"/result", result, token, nil)
+}

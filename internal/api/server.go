@@ -59,6 +59,7 @@ func New(d *db.DB, secret string) *Server {
 				dev.Use(s.requireBearer) // 设备端点只认 Bearer，网页的 cookie 不行
 				dev.Post("/device/register", s.handleDeviceRegister)
 				dev.Get("/device/jobs", s.handleDeviceJobs)
+				dev.Post("/device/jobs/{id}/result", s.handleJobResult)
 				dev.Put("/device/catalog", s.handleDeviceCatalog)
 				dev.Post("/shares/drafts/{id}", s.handleDraftUpload)
 			})

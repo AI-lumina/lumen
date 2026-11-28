@@ -67,9 +67,9 @@ func validDeviceInfo(in share.DeviceInfo) bool {
 	return true
 }
 
-// handleDeviceJobs 取指令（GET /api/device/jobs，只认 Bearer）。设备与清单这个
-// 里程碑里服务端还没有指令可发，响应的三个列表都是空的；取指令只是刷新设备的
-// 最近在线时间。
+// handleDeviceJobs 取指令（GET /api/device/jobs，只认 Bearer）：该设备的全部
+// pending 指令（DB 层先做过期清扫），顺带刷新设备的最近在线时间。撤销与更新
+// 提醒（Revoked/Updates）S2 还是空列表——安装侧在 S3 接。
 func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
 	if !ok {
@@ -79,11 +79,59 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
+	jobs, err := s.DB.ListPendingJobs(dev.ID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	out := make([]share.Job, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, share.Job{
+			ID:      j.ID,
+			Kind:    j.Kind,
+			ShareID: j.ShareID,
+			DraftID: j.DraftID,
+		})
+	}
 	writeJSON(w, 200, share.JobsResponse{
-		Jobs:    []share.Job{},
+		Jobs:    out,
 		Revoked: []share.ShareRef{},
 		Updates: []share.UpdateRef{},
 	})
+}
+
+// handleJobResult 设备回报指令结果（POST /api/device/jobs/{id}/result，只认
+// Bearer）。重复回报无副作用（DB 层只接受 pending 状态的更新）。
+// 只有设备所有者可回报：SessionHashFrom 定位设备 → 校验指令属于它——别人的
+// 指令 ID 不给 404（存在性不泄露），直接 403。
+func (s *Server) handleJobResult(w http.ResponseWriter, r *http.Request) {
+	dev, ok := s.registeredDevice(w, r)
+	if !ok {
+		return
+	}
+	jobID := chi.URLParam(r, "id")
+	job, err := s.DB.GetJob(jobID)
+	if err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	if job.DeviceID != dev.ID {
+		writeErr(w, 403, "not_allowed")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	var in share.JobResult
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil ||
+		(in.Status != "ok" && in.Status != "needs_secret" &&
+			in.Status != "conflict" && in.Status != "unsupported" && in.Status != "failed") {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	if err := s.DB.SetJobResult(jobID, in.Status, in.Detail); err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 // validCatalogRow 是 E12 的行校验（设计增补 2026-11-28 §4）：清单行的 meta

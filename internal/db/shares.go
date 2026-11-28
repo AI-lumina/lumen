@@ -286,12 +286,13 @@ type DraftRow struct {
 
 // JobRow 是指令的库行投影。
 type JobRow struct {
-	ID      string
-	Kind    string
-	ShareID string
-	DraftID string
-	State   string
-	Result  string
+	ID       string
+	DeviceID string
+	Kind     string
+	ShareID  string
+	DraftID  string
+	State    string
+	Result   string
 }
 
 // CreatePrepareJob 为（设备, 条目）建 prepare 指令与 pending 草稿。
@@ -446,10 +447,10 @@ func (d *DB) DeleteDraft(id string) error {
 
 // GetJob 读一条指令。
 func (d *DB) GetJob(id string) (*JobRow, error) {
-	row := d.QueryRow(`SELECT id, kind, share_id, draft_id, state, result FROM jobs WHERE id = ?`, id)
+	row := d.QueryRow(`SELECT id, device_id, kind, share_id, draft_id, state, result FROM jobs WHERE id = ?`, id)
 	var r JobRow
 	var shareID, draftID sql.NullString
-	err := row.Scan(&r.ID, &r.Kind, &shareID, &draftID, &r.State, &r.Result)
+	err := row.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &draftID, &r.State, &r.Result)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
@@ -466,7 +467,7 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	if _, err := d.Exec(`UPDATE jobs SET state='expired' WHERE device_id=? AND state='pending' AND expires_at < ?`, deviceID, now); err != nil {
 		return nil, err
 	}
-	rows, err := d.Query(`SELECT id, kind, share_id, draft_id, state, result FROM jobs
+	rows, err := d.Query(`SELECT id, device_id, kind, share_id, draft_id, state, result FROM jobs
 		WHERE device_id = ? AND state = 'pending' ORDER BY created_at`, deviceID)
 	if err != nil {
 		return nil, err
@@ -476,7 +477,7 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	for rows.Next() {
 		var r JobRow
 		var shareID, draftID sql.NullString
-		if err := rows.Scan(&r.ID, &r.Kind, &shareID, &draftID, &r.State, &r.Result); err != nil {
+		if err := rows.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &draftID, &r.State, &r.Result); err != nil {
 			return nil, err
 		}
 		r.ShareID, r.DraftID = shareID.String, draftID.String
