@@ -17,3 +17,15 @@ func TestJobResultJSON(t *testing.T) {
 		t.Fatalf("json = %s, want %s", b, want)
 	}
 }
+
+// InstallStates 是安装上报状态的白名单（device_installs.state 的 CHECK）。
+func TestValidInstallState(t *testing.T) {
+	for _, s := range []string{"ok", "modified", "missing", "needs_secret", "conflict", "source_revoked"} {
+		if !ValidInstallState(s) {
+			t.Fatalf("%s should be valid", s)
+		}
+	}
+	if ValidInstallState("okk") || ValidInstallState("") {
+		t.Fatal("invalid states accepted")
+	}
+}

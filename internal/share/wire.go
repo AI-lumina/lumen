@@ -114,3 +114,45 @@ var JobStatuses = []string{"ok", "needs_secret", "conflict", "unsupported", "fai
 
 // ValidJobStatus 报告 status 是否合法。
 func ValidJobStatus(s string) bool { return slices.Contains(JobStatuses, s) }
+
+// 安装侧（S3）：设备上报本机安装状态、按版本取定义、按 ID 查指令状态。
+
+// InstallStates 是设备能上报的安装状态（device_installs.state 的 CHECK 白名单，
+// 迁移 0002）。上报与记账都以它为准。
+var InstallStates = []string{"ok", "modified", "missing", "needs_secret", "conflict", "source_revoked"}
+
+// ValidInstallState 报告 state 是否合法。
+func ValidInstallState(s string) bool { return slices.Contains(InstallStates, s) }
+
+// InstallReport 是设备上报的一条本机安装状态（PUT /api/device/installs）。
+type InstallReport struct {
+	ShareID string   `json:"shareId"`
+	Version int      `json:"version"`
+	State   string   `json:"state"`
+	Agents  []string `json:"agents"`
+	Detail  string   `json:"detail,omitempty"`
+}
+
+// ShareVersion 是一个分享版本的完整定义（GET /api/shares/{kind}/{id}/versions/{v}）。
+// 设备装 MCP 时从这里取定义（含密钥槽），装 skill 时用它核对 archive_sha 与密钥
+// 槽清单。Definition 是原始 JSON：skill 是 SkillManifest，MCP 是 MCPSpec。
+type ShareVersion struct {
+	Kind       string   `json:"kind"`
+	Name       string   `json:"name"`
+	Version    int      `json:"version"`
+	ContentSHA string   `json:"contentSha"`
+	ArchiveSHA string   `json:"archiveSha,omitempty"` // 仅 skill
+	Definition string   `json:"definition"`
+	Secrets    []string `json:"secrets"`
+	Size       int64    `json:"size"`
+}
+
+// DeviceJobStatus 是一条指令的状态（GET /api/jobs/{id}，前端导入轮询用）。
+type DeviceJobStatus struct {
+	ID      string `json:"id"`
+	Kind    string `json:"kind"`
+	ShareID string `json:"shareId"`
+	State   string `json:"state"`            // pending|done|failed|expired
+	Status  string `json:"status,omitempty"` // 设备回报的结果状态（done 时有）
+	Detail  string `json:"detail,omitempty"`
+}
