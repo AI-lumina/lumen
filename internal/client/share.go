@@ -23,6 +23,18 @@ func IsDeviceNotRegistered(err error) bool {
 	return errors.As(err, &apiErr) && apiErr.Code == "device_not_registered"
 }
 
+// IsRejected 判断 err 是否为服务端的明确拒绝（4xx）：判定语义在服务端，重试
+// 不会变好（草稿已被消费、名字不匹配、被 redact 阻断等），调用方应按终态回报
+// 而不是重试。ok 为 true 时 status 是 HTTP 状态码；false 表示网络错误或 5xx，
+// 可以下一轮再试。
+func IsRejected(err error) (status int, ok bool) {
+	var apiErr *apiError
+	if errors.As(err, &apiErr) && apiErr.Status >= 400 && apiErr.Status < 500 {
+		return apiErr.Status, true
+	}
+	return 0, false
+}
+
 // RegisterDevice 登记或更新设备，返回服务端的设备记录。幂等：同一个 token
 // 永远对应同一台设备。
 func RegisterDevice(ctx context.Context, host, token string, in share.DeviceInfo) (*share.Device, error) {
@@ -50,6 +62,9 @@ func PutCatalog(ctx context.Context, host, token string, rep share.CatalogReport
 // UploadDraft 上传打包好的草稿（multipart；字段名与服务端 handleDraftUpload 对齐）。
 // archive 仅 skill 有；MCP 传 nil。
 func UploadDraft(ctx context.Context, host, token, draftID string, fields map[string]string, archive []byte) error {
+	// 与 client 其他调用一致的单请求硬超时。
+	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	defer cancel()
 	var buf bytes.Buffer
 	mw := multipart.NewWriter(&buf)
 	names := make([]string, 0, len(fields))

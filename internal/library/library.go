@@ -119,14 +119,18 @@ func (s *Syncer) Tick(ctx context.Context) {
 		}
 		status, detail, err := s.runPrepare(ctx, job, s.cfg.Agents)
 		if err != nil {
-			// 本轮环境级失败：不回报，下轮重试
-			s.errorf("prepare %s: %v", job.ID, err)
-			return
+			// 本轮环境级失败（网络、5xx、本机 IO）：不回报，下轮重试。
+			// 计划偏差：这里 continue 而不是 return——单个坏作业不该饿死
+			// 后续作业与清单上报；真正的终态在 runPrepare 里已是 failed。
+			s.errorf("prepare %s（%s）: %v", job.ID, job.ItemKey, err)
+			continue
 		}
 		if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
 			share.JobResult{Status: status, Detail: detail}); err != nil {
-			s.errorf("job result %s: %v", job.ID, err)
-			return
+			// 回报失败同样是环境级：作业在服务端仍 pending，下轮重做。
+			// 计划偏差：同上，continue 不中止本轮。
+			s.errorf("job result %s（%s）: %v", job.ID, job.ItemKey, err)
+			continue
 		}
 		s.infof("prepare %s → %s", job.ItemKey, status)
 	}

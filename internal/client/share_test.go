@@ -166,3 +166,38 @@ func TestIsDeviceNotRegistered(t *testing.T) {
 		t.Errorf("网络错误 = %v，want false", err)
 	}
 }
+
+// IsRejected 识别服务端的明确拒绝（4xx）：终态，重试无益；5xx 与网络错误
+// 不算，可重试。
+func TestIsRejected(t *testing.T) {
+	ctx := context.Background()
+
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+		_, _ = w.Write([]byte(`{"error":"draft_not_pending"}`))
+	}))
+	_, err := PullJobs(ctx, srv.URL, "t") // 任意设备端点都行：409 会在 PullJobs 里变成 *apiError
+	srv.Close()
+	st, ok := IsRejected(err)
+	if err == nil || !ok || st != http.StatusConflict {
+		t.Errorf("409 = (%d, %v)，want (%d, true)", st, ok, http.StatusConflict)
+	}
+
+	// 5xx 是可重试的服务端毛病，不是"明确拒绝"。
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusInternalServerError)
+	}))
+	defer srv.Close()
+	_, err = PullJobs(ctx, srv.URL, "t")
+	if _, ok := IsRejected(err); err == nil || ok {
+		t.Errorf("500 = %v，want not rejected", err)
+	}
+
+	// 网络错误同样可重试。
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {}))
+	srv.Close()
+	_, err = PullJobs(ctx, srv.URL, "t")
+	if _, ok := IsRejected(err); err == nil || ok {
+		t.Errorf("网络错误 = %v，want not rejected", err)
+	}
+}

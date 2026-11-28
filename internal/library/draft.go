@@ -1,5 +1,13 @@
 // prepare 指令的执行（设计文档 §7.3）：按 item_key 定位本机内容，打包成草稿
 // 并上传。密钥命中时阻断（failed），绝不上传命中内容。
+//
+// 计划偏差（2026-11-29 质量审查，记录于此备查）：
+//   - 终态与环境级分开：服务端 4xx 拒绝与空 item_key（草稿被放弃）按 failed
+//     回报终态，只有网络/5xx/本机 IO 才留在环境级等下一轮；Tick 分发处对环境
+//     级失败 continue 而不是 return，单个坏作业不再饿死本轮。
+//   - skill 名字一律取目录名（主设计 §7.2：目录名 = 清单名 = 草稿名，服务端
+//     校验三者一致），不读 SKILL.md frontmatter 的 name——它若与目录名不同，
+//     每次打包都会被服务端以名字不匹配拒绝。
 package library
 
 import (
@@ -11,6 +19,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"lumen/internal/agentcfg"
@@ -19,12 +28,22 @@ import (
 	"lumen/internal/share"
 )
 
+// maxPrepareBytes 是本机目录能打包上传的总字节上限，与服务端草稿上传的
+// multipart 上限（api.maxDraftBody，25MB）对齐：超过必然被拒，提前阻断，
+// 免得进入"必然失败的重试循环"。
+const maxPrepareBytes = 25 << 20
+
 // runPrepare 执行一条 prepare 指令，返回（结果状态, 给用户看的明细）。
-// err 非 nil 表示本轮环境级失败（如目录读不了），不回报，下一轮重试。
+// err 非 nil 表示本轮环境级失败（网络、5xx、本机 IO），不回报，下一轮重试；
+// 可判定的坏状态（服务端 4xx、草稿被放弃、密钥命中）返回 failed 终态。
 func (s *Syncer) runPrepare(ctx context.Context, job share.Job, agents agentcfg.Config) (string, string, error) {
 	switch {
 	case job.Kind != "prepare":
 		return "", "", fmt.Errorf("runPrepare got job kind %q", job.Kind)
+	case job.ItemKey == "":
+		// 草稿被用户放弃（draft 删除时 draft_id 置 NULL，JOIN 出来是空串）：
+		// 没有可打包的位置。这是终态，回报 failed，不能让设备静默重试 7 天。
+		return "failed", "草稿已被放弃，无法打包", nil
 	case strings.ContainsRune(job.ItemKey, 0):
 		return "", "", fmt.Errorf("bad item_key")
 	}
@@ -88,8 +107,17 @@ func (s *Syncer) prepareSkill(ctx context.Context, job share.Job, agents agentcf
 	if len(files) == 0 {
 		return "", "", fmt.Errorf("目录为空：%s", job.ItemKey)
 	}
-	// manifest 从文件集构造（与扫描同源）：sha、大小、可执行位；SKILL.md 的
-	// frontmatter 给名字与描述
+	var total int64
+	for _, body := range files {
+		total += int64(len(body))
+	}
+	if total > maxPrepareBytes {
+		return "failed", fmt.Sprintf("目录超出 25MB 上限（%d 字节），服务端必拒，先在本机瘦身", total), nil
+	}
+	// manifest 从文件集构造（与扫描同源）：sha、大小、可执行位。名字一律取
+	// 目录名：草稿名来自清单（清单名 = 目录名），服务端校验表单名 == 草稿名 ==
+	// manifest.Name，链上任何一环换成 frontmatter 的 name 都会在名字不同的
+	// 时候被打包-上传-拒绝的死循环。frontmatter 只给描述。
 	var manifest share.SkillManifest
 	for rel := range files {
 		manifest.Files = append(manifest.Files, share.SkillFile{
@@ -97,13 +125,12 @@ func (s *Syncer) prepareSkill(ctx context.Context, job share.Job, agents agentcf
 			Executable: exec[rel],
 		})
 	}
-	sortManifestFiles(manifest.Files)
+	slices.SortFunc(manifest.Files, func(a, b share.SkillFile) int {
+		return strings.Compare(a.Path, b.Path)
+	})
 	manifest.Name = filepath.Base(strings.TrimSuffix(job.ItemKey, "/"))
 	if body, ok := files["SKILL.md"]; ok {
-		n, desc := share.ParseFrontmatter(body)
-		if n != "" {
-			manifest.Name = n
-		}
+		_, desc := share.ParseFrontmatter(body)
 		manifest.Description = share.ClipDescription(desc)
 	}
 	if !share.ValidName(manifest.Name) {
@@ -128,6 +155,11 @@ func (s *Syncer) prepareSkill(ctx context.Context, job share.Job, agents agentcf
 		"archiveSha": shaHexOf(archive),
 	}
 	if err := client.UploadDraft(ctx, s.cfg.ServerURL, s.cfg.Token, job.DraftID, fields, archive); err != nil {
+		if st, rejected := client.IsRejected(err); rejected {
+			// 服务端明确拒绝（redact 阻断、名字不匹配、草稿已消费……）：
+			// 重试不会变好，回报终态。
+			return "failed", fmt.Sprintf("服务端拒绝（%d）：%v", st, err), nil
+		}
 		return "", "", err
 	}
 	return "ok", "", nil
@@ -139,21 +171,20 @@ type blockedErr struct{ detail string }
 
 func (e blockedErr) Error() string { return "blocked: " + e.detail }
 
-// sortManifestFiles 按路径排序文件清单，保证 definition 的字节稳定。
-func sortManifestFiles(files []share.SkillFile) {
-	for i := 1; i < len(files); i++ {
-		for j := i; j > 0 && files[j].Path < files[j-1].Path; j-- {
-			files[j], files[j-1] = files[j-1], files[j]
-		}
-	}
-}
-
 // prepareMCP 打包一个 MCP 条目：读原始定义 → 提取密钥槽 → leftover 阻断 → 上传。
 // item_key = <agent>/<name>；从该 agent 的配置读出的是原始值版本。
 func (s *Syncer) prepareMCP(ctx context.Context, job share.Job, agents agentcfg.Config) (string, string, error) {
 	agent, name, found := strings.Cut(strings.TrimPrefix(job.ItemKey, "mcp/"), "/")
 	if !found {
 		return "", "", fmt.Errorf("bad mcp item_key %q", job.ItemKey)
+	}
+	if !slices.Contains(share.SupportedAgents, agent) {
+		return "failed", "不支持的 agent：" + agent, nil
+	}
+	if redact.ContainsSecret(name) {
+		// 名字会原样进 definition 与表单字段回显，服务端不扫它——这里拦住，
+		// 明细里也不回显名字本身。
+		return "failed", "MCP 名字命中密钥规则，不能分享", nil
 	}
 	specs, err := agents.ReadMCP(agent)
 	if err != nil {
@@ -189,6 +220,9 @@ func (s *Syncer) prepareMCP(ctx context.Context, job share.Job, agents agentcfg.
 		"secrets":    string(slotsJSON),
 	}
 	if err := client.UploadDraft(ctx, s.cfg.ServerURL, s.cfg.Token, job.DraftID, fields, nil); err != nil {
+		if st, rejected := client.IsRejected(err); rejected {
+			return "failed", fmt.Sprintf("服务端拒绝（%d）：%v", st, err), nil
+		}
 		return "", "", err
 	}
 	return "ok", "", nil
