@@ -102,6 +102,15 @@ func Me(ctx context.Context, host, token string) (*UserInfo, error) {
 	return &res.User, nil
 }
 
+// Logout 吊销服务端会话（POST /api/auth/logout，Bearer 认证）。服务器不可达
+// 或会话已失效时返回错误——调用方按"尽力而为"处理，仍继续清本地凭据。
+func Logout(ctx context.Context, host, token string) error {
+	var res struct {
+		OK bool `json:"ok"`
+	}
+	return doJSON(ctx, http.MethodPost, host, "/api/auth/logout", nil, token, &res)
+}
+
 // apiError 是服务器返回的 {"error":"code"} 形态。
 type apiError struct {
 	Status int

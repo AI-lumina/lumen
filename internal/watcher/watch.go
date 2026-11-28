@@ -354,6 +354,24 @@ func openStateStore() (*LocalStore, error) {
 	return Open(filepath.Join(dir, stateDBName))
 }
 
+// ClearLocalState 删除本机采集状态库（指纹 + commit 去重，含 WAL 旁路文件）。
+// 供 lumen logout 使用：登录身份变了，指纹属于旧身份，保留会让新账号
+// "看不到任何上传"；清掉后下一轮按新账号重新采集（全量历史用 --backfill）。
+// 幂等：文件不存在不报错。
+func ClearLocalState() error {
+	dir, err := stateDir()
+	if err != nil {
+		return err
+	}
+	var firstErr error
+	for _, name := range []string{stateDBName, stateDBName + "-wal", stateDBName + "-shm"} {
+		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
 func stateDir() (string, error) {
 	if d := strings.TrimSpace(os.Getenv("LUMEN_CONFIG_DIR")); d != "" {
 		return d, nil

@@ -162,3 +162,23 @@ func TestDeviceCodeRespectsContext(t *testing.T) {
 		t.Fatal("want context error")
 	}
 }
+
+// Logout：POST /api/auth/logout + Bearer；服务端 200 才算成功。
+func TestLogout(t *testing.T) {
+	var gotMethod, gotPath, gotAuth string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotAuth = r.Method, r.URL.Path, r.Header.Get("Authorization")
+		w.Write([]byte(`{"ok":true}`))
+	}))
+	defer srv.Close()
+
+	if err := Logout(context.Background(), srv.URL, "tok-1"); err != nil {
+		t.Fatal(err)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/api/auth/logout" {
+		t.Fatalf("request = %s %s, want POST /api/auth/logout", gotMethod, gotPath)
+	}
+	if gotAuth != "Bearer tok-1" {
+		t.Fatalf("Authorization = %q, want Bearer tok-1", gotAuth)
+	}
+}

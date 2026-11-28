@@ -28,6 +28,7 @@ var commands = map[string]func([]string) error{
 	"allow":   cmdAllow,
 	"deny":    cmdDeny,
 	"share":   cmdShare,
+	"logout":  cmdLogout,
 }
 
 func main() {
@@ -56,7 +57,7 @@ func main() {
 
 	fn, ok := commands[args[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|allow|deny|share>\n", args[0])
+		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|allow|deny|share|logout>\n", args[0])
 		fmt.Fprintln(os.Stderr, "  login <host>   设备码登录（浏览器授权）")
 		fmt.Fprintln(os.Stderr, "  status         登录态 + watcher 运行状态")
 		fmt.Fprintln(os.Stderr, "  watch          启动会话采集循环 [--once|--backfill|--interval 10s|--quiet]")
@@ -64,6 +65,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  upload <file>  手动上传单个会话文件")
 		fmt.Fprintln(os.Stderr, "  allow / deny   允许/禁止当前目录对应仓库上传")
 		fmt.Fprintln(os.Stderr, "  share on|off   打开/关闭 skill 与 MCP 清单的上报")
+		fmt.Fprintln(os.Stderr, "  logout         退出登录（吊销服务端会话，清除本机凭据与采集指纹）")
 		os.Exit(2)
 	}
 	if err := fn(args[1:]); err != nil {

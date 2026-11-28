@@ -1,6 +1,8 @@
 package watcher
 
 import (
+	"errors"
+	"os"
 	"path/filepath"
 	"testing"
 )
@@ -69,5 +71,35 @@ func TestLocalStoreCommits(t *testing.T) {
 	}
 	if reopened.KnownCommit("deadbeef") {
 		t.Fatal("unrelated sha reported as known")
+	}
+}
+
+// ClearLocalState 删除 stateDir() 下的采集状态库（含 WAL 旁路文件），且幂等。
+// lumen logout 用它：登录身份变了，指纹属于旧身份，保留会让新账号看不到上传。
+func TestClearLocalState(t *testing.T) {
+	t.Setenv("LUMEN_CONFIG_DIR", t.TempDir())
+	dir, err := stateDir()
+	if err != nil {
+		t.Fatal(err)
+	}
+	dbPath := filepath.Join(dir, stateDBName)
+	store, err := Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.SetFingerprint("some-file", "1:2"); err != nil {
+		t.Fatal(err)
+	}
+	store.Close()
+
+	if err := ClearLocalState(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(dbPath); !errors.Is(err, os.ErrNotExist) {
+		t.Fatalf("state.db still exists after clear: %v", err)
+	}
+	// 幂等：状态不存在时再清一次不报错
+	if err := ClearLocalState(); err != nil {
+		t.Fatalf("second clear: %v", err)
 	}
 }

@@ -117,3 +117,30 @@ func TestLoadAuthEnvTokenFallback(t *testing.T) {
 		t.Fatalf("keyring should take priority, got %s", token2)
 	}
 }
+
+// ClearAuthWith：删 keyring 条目 + server.json host 置空 → LoadAuthWith 回 ErrNoToken。
+func TestClearAuthWith(t *testing.T) {
+	useConfigDir(t)
+	store := NewMemoryStore()
+	host := "http://127.0.0.1:3990"
+	if err := store.Save(host, "tok"); err != nil {
+		t.Fatal(err)
+	}
+	if err := SaveServerConfig(ServerConfig{Host: host}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadAuthWith(store); err != nil {
+		t.Fatalf("pre-clear load: %v", err)
+	}
+
+	if err := ClearAuthWith(store, host); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := LoadAuthWith(store); !errors.Is(err, ErrNoToken) {
+		t.Fatalf("post-clear load err = %v, want ErrNoToken", err)
+	}
+	sc, err := LoadServerConfig()
+	if err != nil || sc.Host != "" {
+		t.Fatalf("server.json host = %q, %v; want empty", sc.Host, err)
+	}
+}

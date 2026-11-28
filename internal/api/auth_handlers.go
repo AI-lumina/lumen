@@ -37,7 +37,20 @@ func (s *Server) handlePasswordLogin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	// M1：客户端直接丢弃 token；服务端清除 cookie 即可
+	// 吊销本次请求呈现的会话（Bearer = CLI / lumen_session cookie = 网页）。
+	// M1 占位只清 cookie，token 仍有效到过期——退出登录必须真正吊销。
+	token := bearerToken(r)
+	if token == "" {
+		if c, err := r.Cookie("lumen_session"); err == nil {
+			token = c.Value
+		}
+	}
+	if token != "" {
+		if _, err := s.DB.Exec(`DELETE FROM sessions WHERE token_hash = ?`, auth.TokenHash(token)); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+	}
 	http.SetCookie(w, &http.Cookie{Name: "lumen_session", Value: "", Path: "/", MaxAge: -1})
 	writeJSON(w, 200, map[string]any{"ok": true})
 }

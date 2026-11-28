@@ -162,6 +162,20 @@ func LoadAuth() (host, token string, err error) {
 	return LoadAuthWith(KeyringStore{})
 }
 
+// ClearAuthWith 清除指定 host 的登录态：删 keyring 条目并把 server.json 的
+// host 置空。幂等：条目不存在视为成功（与 Delete 语义一致）。
+func ClearAuthWith(store SecretStore, host string) error {
+	if err := store.Delete(host); err != nil {
+		return err
+	}
+	return SaveServerConfig(ServerConfig{Host: ""})
+}
+
+// ClearAuth 是 ClearAuthWith(KeyringStore{}) 的便捷封装（生产路径）。
+func ClearAuth(host string) error {
+	return ClearAuthWith(KeyringStore{}, host)
+}
+
 // SaveToken 保存登录态：token 进 keyring，host 进 server.json。
 func SaveToken(host, token string) error {
 	if err := (KeyringStore{}).Save(host, token); err != nil {
