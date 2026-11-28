@@ -1,6 +1,7 @@
 # lumen 部署指南
 
 面向内网部署：一台机器跑 `lumen-server`，同事电脑上放 `lumen.exe` 采集端。
+**宝塔面板环境**的分步部署（systemd + 站点反代 + HTTPS + 备份）见 [DEPLOY-BAOTA.md](DEPLOY-BAOTA.md)。
 
 服务端只有一个静态二进制（前端页面已内嵌），所有持久化数据集中在一个目录。
 Linux 二进制为纯静态编译（CGO 关闭），可直接放进 distroless 容器。
