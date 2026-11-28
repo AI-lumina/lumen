@@ -39,10 +39,18 @@ func TestWriteMCPClaudeCreatesEntry(t *testing.T) {
 	if e.Command != "npx" || len(e.Args) != 2 || e.Env["K"] != "V" || e.Type != "" {
 		t.Fatalf("entry = %+v", e)
 	}
-	// 备份落盘
+	// 备份落盘，且内容是写入前的旧内容（pin 住"备份先于写入"的时序：若备份
+	// 被挪到写后，这里读到的会是新内容而不是 {}）
 	matches, _ := filepath.Glob(filepath.Join(backup, "*", "claude-claude.json"))
 	if len(matches) != 1 {
 		t.Fatalf("backup = %v", matches)
+	}
+	b, err := os.ReadFile(matches[0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(b) != "{}\n" {
+		t.Fatalf("backup content = %q; want pre-write content %q", b, "{}\n")
 	}
 }
 
@@ -173,6 +181,11 @@ func TestDeleteMCPClaude(t *testing.T) {
 	changed, err = DeleteMCP(c, "claude", "demo", "")
 	if err != nil || changed {
 		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	// 与 WriteMCP 对齐（纵深防御）：非法名字在入口被拒，不进文件操作
+	changed, err = DeleteMCP(c, "claude", "../evil", "")
+	if err == nil || changed || !strings.Contains(err.Error(), "条目名不合法") {
+		t.Fatalf("invalid name must be rejected: changed=%v err=%v", changed, err)
 	}
 }
 

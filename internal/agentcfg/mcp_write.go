@@ -158,6 +158,10 @@ func tomlKVLines(m map[string]string) []string {
 // DeleteMCP 从 agent 配置删条目。changed=false 表示本来就没有（§7.5：目标
 // 已不存在，直接成功）。
 func DeleteMCP(c Config, agent, name string, backupDir string) (bool, error) {
+	// 与 WriteMCP 对齐的入口校验（纵深防御）：名字不合法就不该碰任何文件。
+	if !share.ValidName(name) {
+		return false, fmt.Errorf("agentcfg: 条目名不合法：%q", name)
+	}
 	switch agent {
 	case share.AgentClaude:
 		if err := c.Fill(); err != nil {

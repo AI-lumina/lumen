@@ -121,3 +121,35 @@ func TestLinkSkillRefusesForeignConflict(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// TestLinkToLibraryParentNotOurs 钉住 isUnder 的 rel == ".." 分支：链接指向
+// libraryRoot 的父目录本身（不是父目录之下的兄弟），filepath.Rel 恰好返回
+// ".."，只靠 "..\\" 前缀判断会漏判成我们的。§10.1 红线：这不是我们的链接，
+// 删除时不动它。
+func TestLinkToLibraryParentNotOurs(t *testing.T) {
+	c := Config{ClaudeDir: filepath.Join(t.TempDir(), "claude")}
+	root := t.TempDir()
+	lib := filepath.Join(root, "library")
+	keep := filepath.Join(root, "keep.txt")
+	if err := os.WriteFile(keep, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	// 实体就是 libraryRoot 的父目录（root 本身）
+	if err := LinkSkill(c.SkillsDir("claude"), "demo", root, lib); err != nil {
+		t.Fatal(err)
+	}
+	p := filepath.Join(c.SkillsDir("claude"), "demo")
+	if IsOurSkillLink(p, lib) {
+		t.Fatal("link to libraryRoot's parent must not be ours")
+	}
+	removed, repointed, err := RemoveSkillLink(p, lib)
+	if err != nil || removed || !repointed {
+		t.Fatalf("removed=%v repointed=%v err=%v", removed, repointed, err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatal("target directory must survive untouched")
+	}
+	if _, err := os.Lstat(p); err != nil {
+		t.Fatal("repointed link must be left alone")
+	}
+}
