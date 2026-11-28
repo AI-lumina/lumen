@@ -37,3 +37,19 @@ func archiveWithSymlink(name, target string) []byte {
 	gz.Close()
 	return out.Bytes()
 }
+
+// archiveWithDuplicate 构造含两条同名条目的包（内容不同）：tar 本身允许同名，
+// contents[e.Path] 式扫描只留后一条，前一条字节会绕过逐文件扫描。
+func archiveWithDuplicate(name string) []byte {
+	var out bytes.Buffer
+	gz := gzip.NewWriter(&out)
+	tw := tar.NewWriter(gz)
+	for _, body := range [][]byte{[]byte("first"), []byte("second")} {
+		hdr := &tar.Header{Name: name, Mode: 0o644, Size: int64(len(body)), Typeflag: tar.TypeReg}
+		tw.WriteHeader(hdr)
+		tw.Write(body)
+	}
+	tw.Close()
+	gz.Close()
+	return out.Bytes()
+}

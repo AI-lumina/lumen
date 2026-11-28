@@ -87,3 +87,10 @@ git 里的 `internal/api/webdist/index.html` 自 `b0e129f`（2026-11-20，M4 打
 - 门禁：`go vet ./...` 过；`test -z "$(gofmt -l .)"` 过；`go test ./... -count=1` 14 包全 ok（api 22.6s / zcode 21.0s / db 16.2s 最慢，总计约 2.5 分钟）。web：`bun install`（缓存）+ `bun run build` ≈2s，产物 embed 进两个二进制（server ≈19.4MB、client ≈18.5MB）。
 - 冒烟全程数据只在 `$TEMP/lumen-s2-smoke`；token/会话未写入本记录。临时目录连同假家目录里的探针串一起整体删除即完成清理（`rm -rf "$TEMP/lumen-s2-smoke"`）。
 - 冒烟进程已全部停止；49731 锁端口无残留。
+
+## 8. 终审记录与 S3 待办
+
+最终整体审查 Approved，两条不改代码的记录性备注（另有一条 private 可见性矩阵测试缺口与 InspectArchive 重复条目拒绝，已在本分支以测试/一行修复收口）：
+
+1. **skill 包只写 `BlobDir/blobs/<sha>` 文件、不插 `blobs` 表行**。ingest 路径（会话采集）是写文件的；S2 无下载端点，所以现在无影响。**S3 接安装下载时需决策是否补行**：`archive_sha` 同时是 blobs 主键——按值理解（按 sha 能取到字节）成立，按表行理解（blobs 表里有对应行、走既有查询）不成立。
+2. **API 层 admin 可下架 team 分享但不能重新上架**：`GetShareRow` 对非 owner 的 admin 隐藏 shared=0 的行（谓词无 admin 分支是铁律），admin 重开的调用会先 404；db 层 `SetShareFlag(isAdmin=true)` 本身支持重开。这与设计 §6「下架单向、owner 恢复」一致，但 S4 做 admin UI 时要注意这个不对称：admin 的列表里看不到已下架的行，「重新上架」不是 admin UI 能提供的操作（除非将来为 admin 单开经 db 层的通道）。

@@ -72,6 +72,19 @@ func TestInspectArchiveRejectsSymlinkEntry(t *testing.T) {
 	}
 }
 
+// 同名双条目（内容不同）必须整体拒绝：contents 按路径建映射会让前一条绕过
+// 发布时的逐文件 redact 扫描；错误信息含路径、不含内容。
+func TestInspectArchiveRejectsDuplicateEntry(t *testing.T) {
+	data := archiveWithDuplicate("SKILL.md")
+	entries, contents, err := InspectArchive(data)
+	if err == nil || !strings.Contains(err.Error(), "重复") || !strings.Contains(err.Error(), "SKILL.md") {
+		t.Fatalf("want duplicate entry rejected with path, got %v", err)
+	}
+	if entries != nil || contents != nil {
+		t.Fatalf("rejected archive must return nil results, got %d entries", len(entries))
+	}
+}
+
 func TestInspectArchiveRejectsOversize(t *testing.T) {
 	big := strings.Repeat("A", MaxArchiveBytes+1)
 	data, _ := BuildArchive(map[string][]byte{"SKILL.md": []byte(big)}, nil)

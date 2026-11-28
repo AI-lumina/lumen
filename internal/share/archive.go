@@ -119,6 +119,11 @@ func InspectArchive(data []byte) ([]ArchiveEntry, map[string][]byte, error) {
 		if hdr.Typeflag != tar.TypeReg {
 			return nil, nil, fmt.Errorf("只允许普通文件，%s 是链接或其他类型", name)
 		}
+		// 重复条目拒绝（纵深防御）：发布扫描按路径建 contents 映射，同名双条目
+		// 只留后一条，前一条字节会绕过逐文件 redact 扫描。tar 本身允许同名。
+		if _, dup := contents[name]; dup {
+			return nil, nil, fmt.Errorf("包内有重复条目：%s", name)
+		}
 		if len(out) >= MaxArchiveFiles {
 			return nil, nil, fmt.Errorf("文件数超过上限 %d", MaxArchiveFiles)
 		}

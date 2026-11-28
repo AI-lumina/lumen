@@ -227,6 +227,59 @@ func TestListSharesVisibility(t *testing.T) {
 	if err := d.SetShareFlag(shareID, bob.ID, true, nil, ptrString("private")); !errors.Is(err, ErrNotAllowed) {
 		t.Fatalf("admin must not change someone else's visibility, got %v", err)
 	}
+
+	// ---- private 可见性分支（设计 §12 矩阵）：谓词无 admin 分支的铁律 ----
+	// 把 bob 升为库里的真 admin（此前 SetShareFlag 只是显式传参假扮），
+	// 钉住「非 owner 的 admin 也看不到 private」；carol 是普通成员对照。
+	if err := d.SetUserRole(bob.ID, "admin"); err != nil {
+		t.Fatal(err)
+	}
+	carol := createShareUser(t, d, "carol")
+	devPriv := seedCatalog(t, d, alice.ID, "sess-p", "dev-p", true, "k-priv", "privitem", "sha-priv")
+	_, draftPriv, err := d.CreatePrepareJob(alice.ID, devPriv, "", share.KindSkill, "k-priv")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDraftReady(draftPriv, "sha-priv", "arch-priv", `{"name":"privitem","files":[]}`, `[]`, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PublishDraft(draftPriv, "private", nowMs()); err != nil {
+		t.Fatal(err)
+	}
+
+	// owner 自己看得到（owner_id 分支；alice 恰好也是本库首号 admin，可见靠的是 owner 身份）
+	alices, err = d.ListSharesForUser(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var priv *ShareRow
+	for i := range alices {
+		if alices[i].Visibility == "private" {
+			priv = &alices[i]
+		}
+	}
+	if priv == nil || !priv.Shared || priv.OwnerUsername != "alice" || priv.Name != "privitem" {
+		t.Fatalf("owner must see own private share: %+v", alices)
+	}
+
+	// 非 owner 一律不可见：普通用户与 admin 同判（ShareCanSeeSQL 无 admin 分支）；
+	// GetShareRow 返回 NotFound（404 语义，不泄露存在性）。
+	for _, viewer := range []*User{carol, bob} {
+		rows, err := d.ListSharesForUser(viewer.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(rows) != 0 {
+			t.Fatalf("%s must not see private share, got %+v", viewer.Username, rows)
+		}
+		if _, err := d.GetShareRow(viewer.ID, priv.ID); !errors.Is(err, ErrNotFound) {
+			t.Fatalf("%s GetShareRow on private must be NotFound, got %v", viewer.Username, err)
+		}
+	}
+	// owner 的 GetShareRow 正常返回
+	if got, err := d.GetShareRow(alice.ID, priv.ID); err != nil || got.Visibility != "private" || !got.Shared {
+		t.Fatalf("owner GetShareRow = %+v, %v", got, err)
+	}
 }
 
 func TestJobResultAndExpiry(t *testing.T) {
