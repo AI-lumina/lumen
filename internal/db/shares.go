@@ -437,6 +437,13 @@ func (d *DB) SetDraftFailed(id, errMsg string) error {
 	return nil
 }
 
+// DeleteDraft 删除草稿（网页放弃）。归属校验在 API 层（先 GetDraft 比较
+// OwnerID）；关联指令的 draft_id 随外键置空。
+func (d *DB) DeleteDraft(id string) error {
+	_, err := d.Exec(`DELETE FROM drafts WHERE id = ?`, id)
+	return err
+}
+
 // GetJob 读一条指令。
 func (d *DB) GetJob(id string) (*JobRow, error) {
 	row := d.QueryRow(`SELECT id, kind, share_id, draft_id, state, result FROM jobs WHERE id = ?`, id)
@@ -560,6 +567,45 @@ func (d *DB) listShares(userID, id string) ([]ShareRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// ShareVersionRow 是版本历史的一行。
+type ShareVersionRow struct {
+	Version    int    `json:"version"`
+	ContentSHA string `json:"contentSha"`
+	Size       int64  `json:"size"`
+	CreatedAt  int64  `json:"createdAt"`
+}
+
+// ShareVersions 返回版本历史（新在前）与当前版本的定义、密钥清单。调用方
+// （api.handleShareDetail）先用 GetShareRow 过可见性，这里不再校验。
+func (d *DB) ShareVersions(shareID string) ([]ShareVersionRow, string, string, error) {
+	rows, err := d.Query(`SELECT version, content_sha, size, created_at FROM share_versions
+		WHERE share_id = ? ORDER BY version DESC`, shareID)
+	if err != nil {
+		return nil, "", "", err
+	}
+	defer rows.Close()
+	var versions []ShareVersionRow
+	for rows.Next() {
+		var v ShareVersionRow
+		if err := rows.Scan(&v.Version, &v.ContentSHA, &v.Size, &v.CreatedAt); err != nil {
+			return nil, "", "", err
+		}
+		versions = append(versions, v)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, "", "", err
+	}
+	var definition, secrets string
+	if len(versions) > 0 {
+		err = d.QueryRow(`SELECT definition, secrets FROM share_versions WHERE share_id = ? AND version = ?`,
+			shareID, versions[0].Version).Scan(&definition, &secrets)
+		if err != nil {
+			return nil, "", "", err
+		}
+	}
+	return versions, definition, secrets, nil
 }
 
 // SetShareFlag 更新共享开关与可见性。权限：发布者；或 admin 对 team 分享

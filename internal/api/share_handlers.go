@@ -1,15 +1,22 @@
 package api
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"lumen/internal/db"
+	"lumen/internal/redact"
 	"lumen/internal/share"
 )
 
@@ -81,6 +88,22 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
+// validCatalogRow 是 E12 的行校验（设计增补 2026-11-28 §4）：清单行的 meta
+// 必须是合法 JSON 且非空对象，name 非空。S1 时 DB 层原样保存；S2 起由 API 层
+// 校验，坏行拒绝整批上报。meta 由本层对整条目 marshal 得出，正常路径恒合法；
+// 校验是留给 wire 形态演变后的不变量锚点（DB 层注释的同款承诺）。
+func validCatalogRow(name, meta string) bool {
+	if name == "" {
+		return false
+	}
+	var v any
+	if err := json.Unmarshal([]byte(meta), &v); err != nil {
+		return false
+	}
+	obj, ok := v.(map[string]any)
+	return ok && len(obj) > 0
+}
+
 // handleDeviceCatalog 整体替换设备的清单（PUT /api/device/catalog，只认 Bearer）。
 func (s *Server) handleDeviceCatalog(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
@@ -107,6 +130,11 @@ func (s *Server) handleDeviceCatalog(w http.ResponseWriter, r *http.Request) {
 			if err != nil || item.Key == "" || item.Name == "" ||
 				len(item.Key) > maxCatalogKey || len(item.Name) > share.MaxNameLen {
 				writeErr(w, 400, "bad_request")
+				return
+			}
+			// E12：行校验（meta 合法 JSON 且非空对象、name 非空），坏行整批 400。
+			if !validCatalogRow(item.Name, string(meta)) {
+				writeErr(w, 400, "bad_catalog_row")
 				return
 			}
 			key := group.kind + "\x00" + item.Key
@@ -323,4 +351,393 @@ func (s *Server) ownedDevice(w http.ResponseWriter, r *http.Request) (*db.Device
 		return nil, false
 	}
 	return dev, true
+}
+
+// ---- S2 发布（设计文档 §7.4、§8）：prepare、草稿、发布、列表、详情、开关 ----
+
+// maxDraftBody 是草稿上传的 multipart 上限：20MB 的包 + 表单余量。
+const maxDraftBody = 25 << 20
+
+// handleSharePrepare 网页（cookie/Bearer）：开启分享或发新版本——为
+// （设备, 条目）建 prepare 指令与 pending 草稿。幂等：复用进行中的草稿。
+func (s *Server) handleSharePrepare(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	user := UserFrom(r)
+	var in struct {
+		Kind     string `json:"kind"`
+		DeviceID string `json:"deviceId"`
+		ItemKey  string `json:"itemKey"`
+		ShareID  string `json:"shareId,omitempty"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil ||
+		(in.Kind != share.KindSkill && in.Kind != share.KindMCP) ||
+		in.DeviceID == "" || in.ItemKey == "" {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	jobID, draftID, err := s.DB.CreatePrepareJob(user.ID, in.DeviceID, in.ShareID, in.Kind, in.ItemKey)
+	if err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"jobId": jobID, "draftId": draftID})
+}
+
+// writeDBErr 把 db 层哨兵映射为 HTTP 状态码（哨兵注释里的映射建议）。
+func writeDBErr(w http.ResponseWriter, err error) {
+	switch {
+	case errors.Is(err, db.ErrNotFound):
+		writeErr(w, 404, "not_found")
+	case errors.Is(err, db.ErrNotAllowed):
+		writeErr(w, 403, "not_allowed")
+	case errors.Is(err, db.ErrContentUnchanged):
+		writeErr(w, 409, "content_unchanged")
+	case errors.Is(err, db.ErrCatalogMismatch):
+		writeErr(w, 409, "catalog_mismatch")
+	case errors.Is(err, db.ErrDraftNotReady):
+		writeErr(w, 409, "draft_not_ready")
+	case errors.Is(err, db.ErrBadVisibility):
+		writeErr(w, 400, "bad_visibility")
+	default:
+		writeErr(w, 500, "internal")
+	}
+}
+
+// handleDraftUpload 设备上传打包好的草稿（只认 Bearer；主设计 §8）。
+// multipart 字段：kind、name、contentSha、definition（JSON）、secrets（JSON 数组）、
+// size、fileCount（skill）、archiveSha（skill）+ 文件字段 archive（仅 skill）。
+// 服务端纵深：解包逐文件再跑一次 redact 扫描（§10.4），客户端被绕过也拦得住。
+func (s *Server) handleDraftUpload(w http.ResponseWriter, r *http.Request) {
+	dev, ok := s.registeredDevice(w, r)
+	if !ok {
+		return
+	}
+	draftID := chi.URLParam(r, "id")
+	r.Body = http.MaxBytesReader(w, r.Body, maxDraftBody)
+	if err := r.ParseMultipartForm(maxDraftBody); err != nil {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	draft, err := s.DB.GetDraft(draftID)
+	if err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	// 草稿必须属于这台设备（所有者 + 来源设备一致）
+	if draft.OwnerID != dev.UserID || draft.DeviceID != dev.ID {
+		writeErr(w, 403, "not_allowed")
+		return
+	}
+	if draft.State != "pending" {
+		writeErr(w, 409, "draft_not_pending")
+		return
+	}
+	kind := r.FormValue("kind")
+	name := r.FormValue("name")
+	contentSha := r.FormValue("contentSha")
+	definition := r.FormValue("definition")
+	secretsRaw := r.FormValue("secrets")
+	if kind != draft.Kind || name != draft.Name || contentSha != deref(draft.ContentSHA) {
+		writeErr(w, 400, "mismatch")
+		return
+	}
+
+	switch kind {
+	case share.KindSkill:
+		file, _, err := r.FormFile("archive")
+		if err != nil {
+			writeErr(w, 400, "archive_required")
+			return
+		}
+		defer file.Close()
+		archive, err := io.ReadAll(file)
+		if err != nil {
+			writeErr(w, 400, "archive_read")
+			return
+		}
+		entries, contents, err := share.InspectArchive(archive)
+		if err != nil {
+			writeJSON(w, 400, map[string]string{"error": "archive_invalid", "detail": err.Error()})
+			return
+		}
+		// 与清单逐条比对
+		var manifest share.SkillManifest
+		if err := json.Unmarshal([]byte(definition), &manifest); err != nil {
+			writeErr(w, 400, "bad_definition")
+			return
+		}
+		if !share.ValidName(manifest.Name) || manifest.Name != name {
+			writeErr(w, 400, "bad_name")
+			return
+		}
+		if manifest.ContentSHA() != contentSha {
+			writeErr(w, 400, "content_sha_mismatch")
+			return
+		}
+		if len(entries) != len(manifest.Files) {
+			writeErr(w, 400, "manifest_mismatch")
+			return
+		}
+		for i, e := range entries {
+			f := manifest.Files[i]
+			if e.Path != f.Path || e.SHA256 != f.SHA256 || e.Size != f.Size || e.Executable != f.Executable {
+				writeErr(w, 400, "manifest_mismatch")
+				return
+			}
+			// 纵深扫描：命中即阻止（客户端已拦过一次，这里是第二道闸）。
+			// 一个文件命中就整体拒绝（全有或全无，不落任何东西）；
+			// 错误体只给文件路径，不给命中值。
+			if hits := redact.MatchFileBytes(e.Path, contents[e.Path]); len(hits) > 0 {
+				writeJSON(w, 400, map[string]string{
+					"error":  "blocked_by_redact",
+					"detail": e.Path,
+				})
+				return
+			}
+		}
+		archiveSHA := sha256HexOfBytes(archive)
+		if r.FormValue("archiveSha") != archiveSHA {
+			writeErr(w, 400, "archive_sha_mismatch")
+			return
+		}
+		// 包落到 blob 目录（内容寻址；S3 安装时从这里下载）
+		if err := s.storeShareArchive(archiveSHA, archive); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		if err := s.DB.SetDraftReady(draftID, contentSha, archiveSHA, definition, secretsRaw,
+			int64(len(archive)), int64(len(entries))); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+
+	case share.KindMCP:
+		var spec share.MCPSpec
+		if err := json.Unmarshal([]byte(definition), &spec); err != nil {
+			writeErr(w, 400, "bad_definition")
+			return
+		}
+		if !share.ValidName(spec.Name) || spec.Name != name {
+			writeErr(w, 400, "bad_name")
+			return
+		}
+		switch spec.Transport {
+		case share.TransportStdio, share.TransportHTTP, share.TransportSSE:
+		default:
+			writeErr(w, 400, "bad_transport")
+			return
+		}
+		if spec.ContentSHA() != contentSha {
+			writeErr(w, 400, "content_sha_mismatch")
+			return
+		}
+		// 槽一致性：definition 里出现的每个 {{lumen-secret:X}} 都在 secrets 清单
+		// 里，反之亦然（leftover 的"阻止"发生在客户端，服务端拿不到原始值）
+		var slots []string
+		if err := json.Unmarshal([]byte(secretsRaw), &slots); err != nil {
+			writeErr(w, 400, "bad_secrets")
+			return
+		}
+		if !sameStrings(collectSlots(spec), slots) {
+			writeErr(w, 400, "secrets_mismatch")
+			return
+		}
+		if err := s.DB.SetDraftReady(draftID, contentSha, "", definition, secretsRaw, 0, 0); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"ok": true})
+	default:
+		writeErr(w, 400, "bad_request")
+	}
+}
+
+// collectSlots 收集中立定义里出现的全部密钥槽名。
+func collectSlots(spec share.MCPSpec) []string {
+	seen := map[string]bool{}
+	var out []string
+	add := func(v string) {
+		if slot, ok := share.SecretSlot(v); ok && !seen[slot] {
+			seen[slot] = true
+			out = append(out, slot)
+		}
+	}
+	for _, a := range spec.Args {
+		add(a)
+	}
+	for _, v := range spec.Env {
+		add(v)
+	}
+	for _, v := range spec.Headers {
+		add(v)
+	}
+	add(spec.URL)
+	return out
+}
+
+// sameStrings 判断两个槽名集合是否相同（个数相等 + 互为子集，顺序无关）。
+func sameStrings(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	set := make(map[string]bool, len(a))
+	for _, s := range a {
+		set[s] = true
+	}
+	for _, s := range b {
+		if !set[s] {
+			return false
+		}
+	}
+	return true
+}
+
+// deref 解引用 *string，nil 记空串（draft 的可空列在 pending 时的比对）。
+func deref(s *string) string {
+	if s == nil {
+		return ""
+	}
+	return *s
+}
+
+func sha256HexOfBytes(b []byte) string {
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
+
+// storeShareArchive 把 skill 包落到 BlobDir（内容寻址：blobs/<archive_sha>）。
+// 与 transcript blob 同目录复用（主设计 §5：archive_sha 同时是 blobs 主键）。
+func (s *Server) storeShareArchive(sha string, data []byte) error {
+	dir := filepath.Join(s.BlobDir, "blobs")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, sha), data, 0o644)
+}
+
+// handleDraftPublish 草稿确认发布（网页；发布者本人）。
+func (s *Server) handleDraftPublish(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	draftID := chi.URLParam(r, "id")
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	var in struct {
+		Visibility string `json:"visibility"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		in.Visibility = "team" // 缺省 team（主设计 §7.4）
+	}
+	draft, err := s.DB.GetDraft(draftID)
+	if err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	if draft.OwnerID != user.ID {
+		writeErr(w, 403, "not_allowed")
+		return
+	}
+	if err := s.DB.PublishDraft(draftID, in.Visibility, time.Now().UnixMilli()); err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// handleDraftDiscard 放弃草稿（网页；发布者本人）。
+func (s *Server) handleDraftDiscard(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	draftID := chi.URLParam(r, "id")
+	draft, err := s.DB.GetDraft(draftID)
+	if err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	if draft.OwnerID != user.ID {
+		writeErr(w, 403, "not_allowed")
+		return
+	}
+	if err := s.DB.DeleteDraft(draftID); err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
+}
+
+// handleSharesList 我可见的分享（共享 tab 数据源；行带 @发布者用户名）。
+func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	shares, err := s.DB.ListSharesForUser(user.ID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	kind := r.URL.Query().Get("kind")
+	if kind != "" {
+		filtered := shares[:0]
+		for _, row := range shares {
+			if row.Kind == kind {
+				filtered = append(filtered, row)
+			}
+		}
+		shares = filtered
+	}
+	writeJSON(w, 200, map[string]any{"shares": shares})
+}
+
+// handleShareDetail 分享详情：版本历史 + 当前版本定义预览。可见性先经
+// GetShareRow（ShareCanSeeSQL）把关，版本历史只对可见者返回。
+func (s *Server) handleShareDetail(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	kind := chi.URLParam(r, "kind")
+	id := chi.URLParam(r, "id")
+	if kind != share.KindSkill && kind != share.KindMCP {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	row, err := s.DB.GetShareRow(user.ID, id)
+	if err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	versions, definition, secrets, err := s.DB.ShareVersions(id)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{
+		"share":      row,
+		"versions":   versions,
+		"definition": definition,
+		"secrets":    secrets,
+	})
+}
+
+// handleShareToggle 共享开关与可见性（发布者；admin 可对 team 分享）。
+func (s *Server) handleShareToggle(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	kind := chi.URLParam(r, "kind")
+	id := chi.URLParam(r, "id")
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	var in struct {
+		Shared     *bool   `json:"shared"`
+		Visibility *string `json:"visibility"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	row, err := s.DB.GetShareRow(user.ID, id)
+	if err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	if row.Kind != kind {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if err := s.DB.SetShareFlag(id, user.ID, user.Role == "admin", in.Shared, in.Visibility); err != nil {
+		writeDBErr(w, err)
+		return
+	}
+	writeJSON(w, 200, map[string]any{"ok": true})
 }

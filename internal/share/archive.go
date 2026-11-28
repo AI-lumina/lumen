@@ -89,17 +89,20 @@ type ArchiveEntry struct {
 }
 
 // InspectArchive 解析并检验一个 skill 包：只允许普通文件、相对安全路径，
-// 总量与文件数不超上限。返回按路径排序的条目（含每个文件的 sha256）。
-func InspectArchive(data []byte) ([]ArchiveEntry, error) {
+// 总量与文件数不超上限。返回按路径排序的条目（含每个文件的 sha256），以及
+// 路径 → 文件内容的映射（与条目一一对应；服务端发布时的纵深扫描逐文件
+// 跑 redact 用它，见设计文档 §10.4）。
+func InspectArchive(data []byte) ([]ArchiveEntry, map[string][]byte, error) {
 	if len(data) > MaxArchiveBytes {
-		return nil, fmt.Errorf("包大小 %d 超过上限 %d 字节", len(data), MaxArchiveBytes)
+		return nil, nil, fmt.Errorf("包大小 %d 超过上限 %d 字节", len(data), MaxArchiveBytes)
 	}
 	gz, err := gzip.NewReader(bytes.NewReader(data))
 	if err != nil {
-		return nil, fmt.Errorf("不是 gzip 包：%w", err)
+		return nil, nil, fmt.Errorf("不是 gzip 包：%w", err)
 	}
 	tr := tar.NewReader(gz)
 	var out []ArchiveEntry
+	contents := map[string][]byte{}
 	var total int64
 	for {
 		hdr, err := tr.Next()
@@ -107,26 +110,26 @@ func InspectArchive(data []byte) ([]ArchiveEntry, error) {
 			break
 		}
 		if err != nil {
-			return nil, fmt.Errorf("包损坏：%w", err)
+			return nil, nil, fmt.Errorf("包损坏：%w", err)
 		}
 		name := hdr.Name
 		if strings.HasPrefix(name, "/") || strings.Contains(name, "..") {
-			return nil, fmt.Errorf("路径不安全：%s", name)
+			return nil, nil, fmt.Errorf("路径不安全：%s", name)
 		}
 		if hdr.Typeflag != tar.TypeReg {
-			return nil, fmt.Errorf("只允许普通文件，%s 是链接或其他类型", name)
+			return nil, nil, fmt.Errorf("只允许普通文件，%s 是链接或其他类型", name)
 		}
 		if len(out) >= MaxArchiveFiles {
-			return nil, fmt.Errorf("文件数超过上限 %d", MaxArchiveFiles)
+			return nil, nil, fmt.Errorf("文件数超过上限 %d", MaxArchiveFiles)
 		}
 		// 每条目限流读取：单条目永远不可能超过剩余配额，否则立即拒绝。
 		// 不能先全量缓冲再查总量——恶意包可以声明 200MB 的条目把内存放大百倍。
 		body, err := io.ReadAll(io.LimitReader(tr, MaxArchiveBytes-total+1))
 		if err != nil {
-			return nil, fmt.Errorf("读 %s：%w", name, err)
+			return nil, nil, fmt.Errorf("读 %s：%w", name, err)
 		}
 		if int64(len(body)) > MaxArchiveBytes-total {
-			return nil, fmt.Errorf("解包后总量超过上限 %d 字节", MaxArchiveBytes)
+			return nil, nil, fmt.Errorf("解包后总量超过上限 %d 字节", MaxArchiveBytes)
 		}
 		total += int64(len(body))
 		sum := sha256.Sum256(body)
@@ -136,11 +139,12 @@ func InspectArchive(data []byte) ([]ArchiveEntry, error) {
 			Size:       int64(len(body)),
 			Executable: hdr.Mode&0o111 != 0,
 		})
+		contents[name] = body
 	}
 	if len(out) == 0 {
-		return nil, errors.New("空包")
+		return nil, nil, errors.New("空包")
 	}
-	// 排序：调用方逐条与清单比对时顺序确定。
+	// 排序：调用方逐条与清单比对时顺序确定。contents 按路径索引，不受排序影响。
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
-	return out, nil
+	return out, contents, nil
 }

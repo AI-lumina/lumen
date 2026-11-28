@@ -21,17 +21,25 @@ func TestBuildArchiveThenInspectRoundtrip(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	entries, err := InspectArchive(data)
+	entries, contents, err := InspectArchive(data)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if len(entries) != 3 {
 		t.Fatalf("entries = %d, want 3", len(entries))
 	}
+	// contents 与条目一一对应：路径集合相同，内容逐字节一致（服务端纵深
+	// 扫描逐文件跑 redact 靠它）。
+	if len(contents) != len(entries) {
+		t.Fatalf("contents = %d, want %d", len(contents), len(entries))
+	}
 	for _, e := range entries {
 		want := sampleFiles()[e.Path]
 		if shaHexOf(want) != e.SHA256 {
 			t.Errorf("%s sha mismatch", e.Path)
+		}
+		if got, ok := contents[e.Path]; !ok || string(got) != string(want) {
+			t.Errorf("%s content mismatch", e.Path)
 		}
 		if e.Path == "scripts/run.sh" && !e.Executable {
 			t.Errorf("run.sh should be executable")
@@ -50,7 +58,7 @@ func TestBuildArchiveDeterministic(t *testing.T) {
 
 func TestInspectArchiveRejectsTraversal(t *testing.T) {
 	data := renameEntry("../evil.md")
-	_, err := InspectArchive(data)
+	_, _, err := InspectArchive(data)
 	if err == nil || !strings.Contains(err.Error(), "路径") {
 		t.Fatalf("want traversal rejected, got %v", err)
 	}
@@ -58,7 +66,7 @@ func TestInspectArchiveRejectsTraversal(t *testing.T) {
 
 func TestInspectArchiveRejectsSymlinkEntry(t *testing.T) {
 	data := archiveWithSymlink("SKILL.md", "/etc/passwd")
-	_, err := InspectArchive(data)
+	_, _, err := InspectArchive(data)
 	if err == nil || !strings.Contains(err.Error(), "链接") {
 		t.Fatalf("want symlink rejected, got %v", err)
 	}
@@ -67,7 +75,7 @@ func TestInspectArchiveRejectsSymlinkEntry(t *testing.T) {
 func TestInspectArchiveRejectsOversize(t *testing.T) {
 	big := strings.Repeat("A", MaxArchiveBytes+1)
 	data, _ := BuildArchive(map[string][]byte{"SKILL.md": []byte(big)}, nil)
-	_, err := InspectArchive(data)
+	_, _, err := InspectArchive(data)
 	if err == nil || !strings.Contains(err.Error(), "上限") {
 		t.Fatalf("want oversize rejected, got %v", err)
 	}
@@ -75,7 +83,7 @@ func TestInspectArchiveRejectsOversize(t *testing.T) {
 
 func TestInspectArchiveRejectionBranches(t *testing.T) {
 	// 非 gzip
-	if _, err := InspectArchive([]byte("not a gzip")); err == nil || !strings.Contains(err.Error(), "gzip") {
+	if _, _, err := InspectArchive([]byte("not a gzip")); err == nil || !strings.Contains(err.Error(), "gzip") {
 		t.Fatalf("non-gzip: %v", err)
 	}
 	// 空 tar（只有结束块）
@@ -84,11 +92,11 @@ func TestInspectArchiveRejectionBranches(t *testing.T) {
 	tw := tar.NewWriter(gz)
 	tw.Close()
 	gz.Close()
-	if _, err := InspectArchive(empty.Bytes()); err == nil || !strings.Contains(err.Error(), "空包") {
+	if _, _, err := InspectArchive(empty.Bytes()); err == nil || !strings.Contains(err.Error(), "空包") {
 		t.Fatalf("empty tar: %v", err)
 	}
 	// 压缩后的外部上限：>20MB 的非 gzip 字节
-	if _, err := InspectArchive(make([]byte, MaxArchiveBytes+1)); err == nil || !strings.Contains(err.Error(), "包大小") {
+	if _, _, err := InspectArchive(make([]byte, MaxArchiveBytes+1)); err == nil || !strings.Contains(err.Error(), "包大小") {
 		t.Fatalf("compressed cap: %v", err)
 	}
 }

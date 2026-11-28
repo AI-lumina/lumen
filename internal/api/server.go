@@ -43,7 +43,15 @@ func New(d *db.DB, secret string) *Server {
 			prot.Post("/commit-track", s.handleCommitTrack)
 
 			// Skill / MCP 分享（设计文档 2026-11-27-lumen-share-design.md §8）。
+			// S2 发布：prepare、草稿确认、列表、详情、开关。静态段 /shares/catalog
+			// 在 {kind} 参数段之前注册，详情路由内部再校验 kind 的合法值。
 			prot.Get("/shares/catalog", s.handleShareCatalog)
+			prot.Post("/shares/prepare", s.handleSharePrepare)
+			prot.Get("/shares", s.handleSharesList)
+			prot.Get("/shares/{kind}/{id}", s.handleShareDetail)
+			prot.Put("/shares/{kind}/{id}", s.handleShareToggle)
+			prot.Post("/shares/drafts/{id}/publish", s.handleDraftPublish)
+			prot.Delete("/shares/drafts/{id}", s.handleDraftDiscard)
 			prot.Get("/devices", s.handleListMyDevices)
 			prot.Put("/devices/{id}", s.handleUpdateDevice)
 			prot.Delete("/devices/{id}", s.handleDeleteDevice)
@@ -52,6 +60,7 @@ func New(d *db.DB, secret string) *Server {
 				dev.Post("/device/register", s.handleDeviceRegister)
 				dev.Get("/device/jobs", s.handleDeviceJobs)
 				dev.Put("/device/catalog", s.handleDeviceCatalog)
+				dev.Post("/shares/drafts/{id}", s.handleDraftUpload)
 			})
 			prot.Group(func(admin chi.Router) {
 				admin.Use(s.requireAdmin)
