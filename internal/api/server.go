@@ -43,9 +43,10 @@ func New(d *db.DB, secret string) *Server {
 			prot.Post("/commit-track", s.handleCommitTrack)
 
 			// Skill / MCP 分享（设计文档 2026-11-27-lumen-share-design.md §8）。
-			// S2 发布：prepare、草稿确认、列表、详情、开关。静态段 /shares/catalog
-			// 在 {kind} 参数段之前注册，详情路由内部再校验 kind 的合法值。
+			// S2 发布：prepare、草稿确认、列表、详情、开关。静态段 /shares/catalog、
+			// /shares/drafts 在 {kind} 参数段之前注册，详情路由内部再校验 kind 的合法值。
 			prot.Get("/shares/catalog", s.handleShareCatalog)
+			prot.Get("/shares/drafts", s.handleDraftsList)
 			prot.Post("/shares/prepare", s.handleSharePrepare)
 			prot.Get("/shares", s.handleSharesList)
 			prot.Get("/shares/{kind}/{id}", s.handleShareDetail)

@@ -1,24 +1,54 @@
-// /shares 分享：skill 与 MCP 的清单、分享与安装（本地 state 切换 tab）。
-// 设备与清单这个里程碑只有"我的清单"与"我的设备"两个区块（设计文档
-// docs/superpowers/specs/2026-11-27-lumen-share-design.md §9）；分享列表、草稿确认、
-// 安装在后面的里程碑里加。
+// /shares 资源库：我的 / 共享 / 设备 三个 tab（S2「发布」，本地 state 切换 tab）。
 //
-// 清单由各台设备上的 lumen watcher 每分钟上报一次，只有元数据：名字、描述、指纹、
-// 来源设备。配置值要等用户开启某一项的分享之后才上传。
-// 设备管理（internal/api/share_handlers.go）：改名（PUT）、移除（confirm 后 DELETE）。
+// 「我的」= 各台设备上报的 skill 与 MCP 清单（跨设备归并视图）+ 分享开关：
+// 开启分享只是给设备下发 prepare 指令，设备打包完成后生成草稿，用户在草稿
+// 确认卡里选可见性发布或放弃；全程默认不分享。「共享」= 我可见的
+// 全部分享（只读列表 + @发布者；导入按钮置灰，S3 落地后启用）。「设备」=
+// 只读展示；S1 的改名 / 移除操作按钮暂缺，S3 随安装功能一起恢复。
+//
+// 数据源（internal/api/share_handlers.go）：GET /api/shares/catalog（归并清单）、
+// GET /api/shares/drafts（草稿确认卡）、GET /api/shares、GET /api/devices。
 
-import { useState } from "react";
-import type { FormEvent, ReactNode } from "react";
-import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
+import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { api, ApiError } from "../api";
+import { api, fetchMe, type SessionUser } from "../api";
 import { formatRelativeTime } from "../lib/format";
-import type { CatalogEntry, CatalogView, Device } from "../types";
+import type { CatalogDeviceRef, CatalogEntry, CatalogView, Device } from "../types";
 
-type Tab = "catalog" | "devices";
+type Tab = "mine" | "shared" | "devices";
 
-// 超过这么久没取过指令的设备算离线（分享循环每 60 秒取一次）。
-const OFFLINE_AFTER_MS = 5 * 60 * 1000;
+// GET /api/shares 的行（db.ShareRow 的 JSON 投影）。
+interface ShareRow {
+  id: string;
+  kind: "skill" | "mcp";
+  name: string;
+  ownerUsername: string;
+  visibility: string;
+  shared: boolean;
+  currentVersion: number;
+  updatedAt: number;
+}
+
+// GET /api/shares/drafts 的行（db.DraftListRow 的 JSON 投影）。
+interface DraftRow {
+  id: string;
+  shareId: string; // 空串 = 新分享的草稿
+  kind: "skill" | "mcp";
+  name: string;
+  deviceId: string;
+  state: "pending" | "ready" | "failed";
+  definition?: string;
+  secrets?: string; // JSON 数组串：MCP 是槽名清单
+  error?: string;
+}
+
+// 归并清单里的一行：kind 来自它在 skills / mcps 哪个数组。
+interface CatalogRow {
+  kind: "skill" | "mcp";
+  entry: CatalogEntry;
+}
+
+const OFFLINE_MS = 3 * 60 * 1000; // 分享循环每 60s 取一次指令，3 分钟没动静算离线
 
 const AGENT_LABEL: Record<string, string> = { claude: "Claude Code", codex: "Codex" };
 const TRANSPORT_LABEL: Record<string, string> = {
@@ -27,32 +57,17 @@ const TRANSPORT_LABEL: Record<string, string> = {
   sse: "SSE",
 };
 
-export default function Shares() {
-  const [tab, setTab] = useState<Tab>("catalog");
-
+function KindBadge({ kind }: { kind: string }) {
   return (
-    <div className="mx-auto max-w-4xl px-4 py-6">
-      <div className="mb-1 flex items-end justify-between gap-4">
-        <h1 className="text-xl font-semibold tracking-tight">分享</h1>
-        <Link to="/" className="text-xs text-zinc-500 hover:text-zinc-300">
-          ← 返回列表
-        </Link>
-      </div>
-      <p className="mb-4 text-sm text-zinc-500">
-        这里是各台设备上的 lumen 上报的 skill 与 MCP 清单，只有名字、描述这类元数据。
-      </p>
-
-      <div className="mb-4 flex gap-1 border-b border-zinc-800">
-        <TabButton active={tab === "catalog"} onClick={() => setTab("catalog")}>
-          我的清单
-        </TabButton>
-        <TabButton active={tab === "devices"} onClick={() => setTab("devices")}>
-          我的设备
-        </TabButton>
-      </div>
-
-      {tab === "catalog" ? <CatalogTab /> : <DevicesTab />}
-    </div>
+    <span
+      className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
+        kind === "skill"
+          ? "border-sky-800 bg-sky-950/60 text-sky-300"
+          : "border-amber-800 bg-amber-950/60 text-amber-300"
+      }`}
+    >
+      {kind === "skill" ? "Skill" : "MCP"}
+    </span>
   );
 }
 
@@ -68,10 +83,10 @@ function TabButton({
   return (
     <button
       onClick={onClick}
-      className={`-mb-px border-b-2 px-3 py-2 text-sm transition-colors ${
+      className={`rounded-md px-3 py-1.5 text-sm transition-colors ${
         active
-          ? "border-zinc-100 font-medium text-zinc-100"
-          : "border-transparent text-zinc-500 hover:text-zinc-300"
+          ? "bg-zinc-100 font-medium text-zinc-900"
+          : "border border-zinc-700 text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
       }`}
     >
       {children}
@@ -79,433 +94,416 @@ function TabButton({
   );
 }
 
-function Loading() {
-  return <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>;
+// secrets 落库是 JSON 数组串；解析失败原样兜底成单元素，不让确认卡崩掉。
+function parseSecrets(s: string | undefined): string[] {
+  if (!s) return [];
+  try {
+    const v: unknown = JSON.parse(s);
+    return Array.isArray(v) ? v.map(String) : [s];
+  } catch {
+    return [s];
+  }
 }
 
-function LoadError({ error }: { error: unknown }) {
+// DraftCard 是单条草稿：打包中只展示，失败给出原因，就绪后选可见性发布或放弃。
+function DraftCard({
+  draft,
+  device,
+  busy,
+  onPublish,
+  onDiscard,
+}: {
+  draft: DraftRow;
+  device: string;
+  busy: boolean;
+  onPublish: (d: DraftRow, visibility: string) => void;
+  onDiscard: (d: DraftRow) => void;
+}) {
+  const [visibility, setVisibility] = useState("team");
+
   return (
-    <p className="py-16 text-center text-sm text-red-400">
-      加载失败：{error instanceof Error ? error.message : "未知错误"}
-    </p>
+    <div className="mb-2 rounded-lg border border-zinc-800 bg-zinc-900/60 p-3 text-sm last:mb-0">
+      <div className="flex items-center gap-2">
+        <KindBadge kind={draft.kind} />
+        <span className="font-medium text-zinc-100">{draft.name}</span>
+        <span className="text-xs text-zinc-500">来自 {device}</span>
+        <span className="ml-auto text-xs">
+          {draft.state === "pending" && <span className="text-zinc-500">打包中…</span>}
+          {draft.state === "failed" && (
+            <span className="text-red-400">{draft.error || "打包失败"}</span>
+          )}
+        </span>
+      </div>
+      {draft.state === "ready" && parseSecrets(draft.secrets).length > 0 && (
+        <p className="mt-1 text-xs text-amber-400">
+          需要录入的密钥槽：{parseSecrets(draft.secrets).join("、")}
+        </p>
+      )}
+      {draft.state !== "pending" && (
+        <div className="mt-2 flex items-center gap-3 text-xs">
+          {draft.state === "ready" && (
+            <>
+              <label className="flex items-center gap-1.5 text-zinc-400">
+                可见性
+                <select
+                  value={visibility}
+                  onChange={(e) => setVisibility(e.target.value)}
+                  className="rounded border border-zinc-700 bg-zinc-950 px-1.5 py-1 text-xs text-zinc-300 outline-none focus:border-zinc-500"
+                >
+                  <option value="team">团队</option>
+                  <option value="private">仅自己</option>
+                </select>
+              </label>
+              <button
+                onClick={() => onPublish(draft, visibility)}
+                disabled={busy}
+                className="font-medium text-emerald-400 hover:text-emerald-300 disabled:opacity-40"
+              >
+                {busy ? "发布中…" : "发布"}
+              </button>
+            </>
+          )}
+          <button
+            onClick={() => onDiscard(draft)}
+            disabled={busy}
+            className="text-zinc-500 hover:text-zinc-300 disabled:opacity-40"
+          >
+            放弃
+          </button>
+        </div>
+      )}
+    </div>
   );
 }
 
-// 我的清单：各台设备上报的 skill 与 MCP。
-function CatalogTab() {
-  const q = useQuery({
-    queryKey: ["share-catalog"],
-    queryFn: () => api<CatalogView>("/api/shares/catalog"),
-  });
-  if (q.isLoading) {
-    return <Loading />;
+export default function Shares() {
+  const [tab, setTab] = useState<Tab>("mine");
+  const [me, setMe] = useState<SessionUser | null | undefined>(undefined);
+  const [view, setView] = useState<CatalogView | null>(null);
+  const [catalogFailed, setCatalogFailed] = useState(false);
+  const [devices, setDevices] = useState<Device[]>([]);
+  const [shares, setShares] = useState<ShareRow[]>([]);
+  const [drafts, setDrafts] = useState<DraftRow[]>([]);
+  const [busyItem, setBusyItem] = useState<string | null>(null);
+
+  useEffect(() => {
+    fetchMe()
+      .then((r) => setMe(r.user))
+      .catch(() => setMe(null));
+  }, []);
+
+  function reload() {
+    api<CatalogView>("/api/shares/catalog")
+      .then((v) => {
+        setView(v);
+        setCatalogFailed(false);
+      })
+      .catch(() => setCatalogFailed(true));
+    api<{ devices: Device[] }>("/api/devices")
+      .then((r) => setDevices(r.devices ?? []))
+      .catch(() => {});
+    api<{ shares: ShareRow[] }>("/api/shares")
+      .then((r) => setShares(r.shares ?? []))
+      .catch(() => {});
+    api<{ drafts: DraftRow[] }>("/api/shares/drafts")
+      .then((r) => setDrafts(r.drafts ?? []))
+      .catch(() => {});
   }
-  if (q.error || !q.data) {
-    return <LoadError error={q.error} />;
+  useEffect(reload, []);
+
+  const now = Date.now();
+  const myShares = shares.filter((s) => s.ownerUsername === me?.username);
+
+  // 归并清单摊平成行（kind 取自所在数组），再按"最近在线的那台设备"分组。
+  const catalogRows = useMemo<CatalogRow[]>(() => {
+    if (!view) return [];
+    return [
+      ...view.skills.map((entry) => ({ kind: "skill" as const, entry })),
+      ...view.mcps.map((entry) => ({ kind: "mcp" as const, entry })),
+    ];
+  }, [view]);
+
+  const catalogByDevice = useMemo(() => {
+    const map = new Map<string, CatalogRow[]>();
+    for (const row of catalogRows) {
+      const deviceId = row.entry.devices[0]?.deviceId;
+      if (!deviceId) continue; // 归并后必有一台；脏数据兜底不渲染
+      const list = map.get(deviceId) ?? [];
+      list.push(row);
+      map.set(deviceId, list);
+    }
+    return map;
+  }, [catalogRows]);
+
+  function deviceName(id: string): string {
+    return (
+      view?.devices.find((d) => d.id === id)?.name ??
+      devices.find((d) => d.id === id)?.name ??
+      "设备"
+    );
   }
 
-  const view = q.data;
-  if (view.devices.length === 0) {
+  function rowKey(row: CatalogRow): string {
+    return `${row.kind}:${row.entry.contentSha}:${row.entry.name}`;
+  }
+
+  // 清单行的小字：skill 是文件数，MCP 是传输方式与命令；已发布的带上版本号。
+  function rowDetail(row: CatalogRow, published?: ShareRow): string {
+    const e = row.entry;
+    const base =
+      row.kind === "skill"
+        ? e.description ||
+          (e.fileCount !== undefined ? `${e.fileCount} 个文件` : "")
+        : [TRANSPORT_LABEL[e.transport ?? ""], e.command]
+            .filter(Boolean)
+            .join(" · ");
+    const extra: string[] = [];
+    if (published) extra.push(`v${published.currentVersion}`);
+    if (e.devices.length > 1) extra.push(`也在其他 ${e.devices.length - 1} 台设备`);
+    return [base, ...extra].filter(Boolean).join(" · ");
+  }
+
+  async function toggleShare(row: CatalogRow) {
+    const ref: CatalogDeviceRef | undefined = row.entry.devices[0];
+    if (!ref) return;
+    const key = rowKey(row);
+    setBusyItem(key);
+    try {
+      // 幂等：同设备同条目的进行中草稿会被复用，重复点击无副作用。
+      await api("/api/shares/prepare", {
+        method: "POST",
+        body: JSON.stringify({ kind: row.kind, deviceId: ref.deviceId, itemKey: ref.itemKey }),
+      });
+      setTimeout(reload, 1500); // 给设备留一轮取指令 + 上传草稿的时间
+    } finally {
+      setBusyItem(null);
+    }
+  }
+
+  async function setShared(s: ShareRow, shared: boolean) {
+    setBusyItem(s.id);
+    try {
+      await api(`/api/shares/${s.kind}/${s.id}`, {
+        method: "PUT",
+        body: JSON.stringify({ shared }),
+      });
+      setTimeout(reload, 300);
+    } finally {
+      setBusyItem(null);
+    }
+  }
+
+  async function publishDraft(d: DraftRow, visibility: string) {
+    setBusyItem(d.id);
+    try {
+      await api(`/api/shares/drafts/${d.id}/publish`, {
+        method: "POST",
+        body: JSON.stringify({ visibility }),
+      });
+      setTimeout(reload, 500);
+    } finally {
+      setBusyItem(null);
+    }
+  }
+
+  async function discardDraft(d: DraftRow) {
+    if (!window.confirm(`放弃「${d.name}」的草稿？设备已打包的内容会被删除。`)) return;
+    setBusyItem(d.id);
+    try {
+      await api(`/api/shares/drafts/${d.id}`, { method: "DELETE" });
+      setTimeout(reload, 500);
+    } finally {
+      setBusyItem(null);
+    }
+  }
+
+  if (me === undefined) {
     return (
-      <div className="rounded-xl border border-dashed border-zinc-800 py-16 text-center">
-        <p className="text-sm text-zinc-400">还没有设备上报清单。</p>
-        <p className="mt-1 text-sm text-zinc-500">
-          在电脑上登录 lumen 并运行 lumen watch，一分钟内会出现在这里。
-        </p>
+      <div className="flex min-h-screen items-center justify-center text-sm text-zinc-500">
+        加载中…
       </div>
     );
   }
 
-  const sources = (entry: CatalogEntry) =>
-    entry.devices.map((d) => deviceName(view, d.deviceId)).join("、");
-
   return (
-    <div className="space-y-8">
-      <Section title="Skill" count={view.skills.length}>
-        <table className="w-full text-left text-sm">
-          <thead>
-            <tr className="border-b border-zinc-800 text-xs text-zinc-500">
-              <th className="px-4 py-2 font-medium">名字</th>
-              <th className="px-4 py-2 font-medium">描述</th>
-              <th className="px-4 py-2 font-medium">来源设备</th>
-            </tr>
-          </thead>
-          <tbody>
-            {view.skills.map((s) => (
-              <tr
-                key={`${s.name}|${s.contentSha}`}
-                className="border-b border-zinc-800 last:border-b-0"
-              >
-                <td className="px-4 py-2.5 align-top">
-                  <span className="font-medium text-zinc-200">{s.name}</span>
-                  <EntryNotes
-                    validName={s.validName}
-                    nameClash={s.nameClash}
-                    detail={
-                      s.fileCount !== undefined
-                        ? `${s.fileCount} 个文件${s.size ? `，${formatSize(s.size)}` : ""}`
-                        : undefined
-                    }
-                  />
-                </td>
-                <td className="px-4 py-2.5 align-top text-zinc-400">{s.description ?? "—"}</td>
-                <td className="px-4 py-2.5 align-top text-zinc-400">{sources(s)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {view.skills.length === 0 && <EmptyLine text="没有 skill" />}
-      </Section>
-
-      <Section title="MCP" count={view.mcps.length}>
-        <table className="w-full text-left text-sm">
-          <thead>
-            <tr className="border-b border-zinc-800 text-xs text-zinc-500">
-              <th className="px-4 py-2 font-medium">名字</th>
-              <th className="px-4 py-2 font-medium">传输</th>
-              <th className="px-4 py-2 font-medium">需要录入的密钥</th>
-              <th className="px-4 py-2 font-medium">来源设备</th>
-            </tr>
-          </thead>
-          <tbody>
-            {view.mcps.map((m) => (
-              <tr
-                key={`${m.name}|${m.contentSha}`}
-                className="border-b border-zinc-800 last:border-b-0"
-              >
-                <td className="px-4 py-2.5 align-top">
-                  <span className="font-medium text-zinc-200">{m.name}</span>
-                  <EntryNotes
-                    validName={m.validName}
-                    nameClash={m.nameClash}
-                    detail={m.command ? `命令：${m.command}` : undefined}
-                  />
-                </td>
-                <td className="px-4 py-2.5 align-top text-zinc-400">
-                  {TRANSPORT_LABEL[m.transport ?? ""] ?? (m.transport || "—")}
-                </td>
-                <td className="px-4 py-2.5 align-top text-zinc-400">
-                  {m.secrets && m.secrets.length > 0 ? m.secrets.join("、") : "无"}
-                  {m.hasLeftover && (
-                    <span className="mt-1 block text-xs text-amber-400">
-                      有像密钥、却无法自动处理的值
-                    </span>
-                  )}
-                </td>
-                <td className="px-4 py-2.5 align-top text-zinc-400">{sources(m)}</td>
-              </tr>
-            ))}
-          </tbody>
-        </table>
-        {view.mcps.length === 0 && <EmptyLine text="没有 MCP" />}
-      </Section>
-    </div>
-  );
-}
-
-// EntryNotes 是名字下面的一两行小字：文件数或命令，以及不能分享的原因。
-function EntryNotes({
-  validName,
-  nameClash,
-  detail,
-}: {
-  validName: boolean;
-  nameClash: boolean;
-  detail?: string;
-}) {
-  return (
-    <div className="mt-0.5 space-y-0.5 text-xs">
-      {detail && <div className="text-zinc-500">{detail}</div>}
-      {!validName && (
-        <div className="text-amber-400">名字含有不能用于分享的字符或形式（会用作目录名）</div>
-      )}
-      {nameClash && <div className="text-amber-400">本机另有同名而内容不同的条目，先在本机改名</div>}
-    </div>
-  );
-}
-
-function Section({ title, count, children }: { title: string; count: number; children: ReactNode }) {
-  return (
-    <section>
-      <h2 className="mb-2 text-sm font-medium text-zinc-300">
-        {title} <span className="font-normal text-zinc-500">{count}</span>
-      </h2>
-      <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">
-        {children}
-      </div>
-    </section>
-  );
-}
-
-function EmptyLine({ text }: { text: string }) {
-  return <p className="py-8 text-center text-sm text-zinc-500">{text}</p>;
-}
-
-function deviceName(view: CatalogView, id: string): string {
-  return view.devices.find((d) => d.id === id)?.name ?? "已移除的设备";
-}
-
-function formatSize(bytes: number): string {
-  if (bytes >= 1 << 20) return `${(bytes / (1 << 20)).toFixed(1)} MB`;
-  if (bytes >= 1 << 10) return `${Math.round(bytes / (1 << 10))} KB`;
-  return `${bytes} B`;
-}
-
-// 我的设备：改名与移除。
-function DevicesTab() {
-  const qc = useQueryClient();
-  const [error, setError] = useState<string | null>(null);
-  const [notice, setNotice] = useState<string | null>(null);
-  const [editingId, setEditingId] = useState<string | null>(null);
-
-  const q = useQuery({
-    queryKey: ["my-devices"],
-    queryFn: () => api<{ devices: Device[] }>("/api/devices"),
-  });
-
-  const updateMut = useMutation({
-    mutationFn: ({ id, name }: { id: string; name: string }) =>
-      api(`/api/devices/${id}`, { method: "PUT", body: JSON.stringify({ name }) }),
-    onSuccess: (_data, { name }) => {
-      setError(null);
-      setNotice(`已改名为「${name}」`);
-      setEditingId(null);
-    },
-    onError: (err) => {
-      setNotice(null);
-      setError(describeError(err));
-    },
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: ["my-devices"] });
-      qc.invalidateQueries({ queryKey: ["share-catalog"] });
-    },
-  });
-
-  const deleteMut = useMutation({
-    mutationFn: (id: string) => api(`/api/devices/${id}`, { method: "DELETE" }),
-    onSuccess: () => {
-      setError(null);
-      setNotice("设备已移除；它再次运行 lumen watch 时会重新出现");
-      setEditingId(null);
-    },
-    onError: (err) => {
-      setNotice(null);
-      setError(describeError(err));
-    },
-    onSettled: () => {
-      qc.invalidateQueries({ queryKey: ["my-devices"] });
-      qc.invalidateQueries({ queryKey: ["share-catalog"] });
-    },
-  });
-
-  if (q.isLoading) {
-    return <Loading />;
-  }
-  if (q.error || !q.data) {
-    return <LoadError error={q.error} />;
-  }
-  const devices = q.data.devices;
-
-  return (
-    <div>
-      {error && (
-        <p className="mb-3 rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
-          {error}
-        </p>
-      )}
-      {!error && notice && (
-        <p className="mb-3 rounded-md border border-emerald-900 bg-emerald-950/50 px-3 py-2 text-sm text-emerald-300">
-          {notice}
-        </p>
-      )}
-
-      <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">
-        <table className="w-full text-left text-sm">
-          <thead>
-            <tr className="border-b border-zinc-800 text-xs text-zinc-500">
-              <th className="px-4 py-2 font-medium">名字</th>
-              <th className="px-4 py-2 font-medium">agent</th>
-              <th className="px-4 py-2 font-medium">最近在线</th>
-              <th className="px-4 py-2 font-medium">清单上报</th>
-              <th className="px-4 py-2 font-medium">操作</th>
-            </tr>
-          </thead>
-          <tbody>
-            {devices.map((d) => (
-              <DeviceRow
-                key={d.id}
-                device={d}
-                editing={editingId === d.id}
-                saving={updateMut.isPending && updateMut.variables?.id === d.id}
-                deleting={deleteMut.isPending && deleteMut.variables === d.id}
-                onEditStart={() => setEditingId(d.id)}
-                onCancel={() => setEditingId(null)}
-                onSave={(name) => updateMut.mutate({ id: d.id, name })}
-                onSaveError={setError}
-                onDelete={() => {
-                  if (window.confirm(`移除设备「${d.name}」？它再次运行 lumen watch 时会重新出现。`)) {
-                    deleteMut.mutate(d.id);
-                  }
-                }}
-              />
-            ))}
-          </tbody>
-        </table>
-        {devices.length === 0 && <EmptyLine text="还没有设备" />}
-      </div>
-    </div>
-  );
-}
-
-function DeviceRow({
-  device,
-  editing,
-  saving,
-  deleting,
-  onEditStart,
-  onCancel,
-  onSave,
-  onSaveError,
-  onDelete,
-}: {
-  device: Device;
-  editing: boolean;
-  saving: boolean;
-  deleting: boolean;
-  onEditStart: () => void;
-  onCancel: () => void;
-  onSave: (name: string) => void;
-  onSaveError: (message: string) => void;
-  onDelete: () => void;
-}) {
-  const offline = Date.now() - device.lastSeenAt > OFFLINE_AFTER_MS;
-
-  return (
-    <tr className="border-b border-zinc-800 last:border-b-0">
-      <td className="px-4 py-2.5">
-        {editing ? (
-          <RenameForm
-            initial={device.name}
-            saving={saving}
-            onSave={onSave}
-            onCancel={onCancel}
-            onError={onSaveError}
-          />
-        ) : (
-          <span className="font-medium text-zinc-200">{device.name}</span>
-        )}
-        <div className="text-xs text-zinc-500">
-          {device.platform} · lumen {device.version}
-        </div>
-      </td>
-      <td className="px-4 py-2.5 text-zinc-400">
-        {device.agents.length > 0
-          ? device.agents.map((a) => AGENT_LABEL[a] ?? a).join("、")
-          : "没有受支持的 agent"}
-      </td>
-      <td className="px-4 py-2.5 text-zinc-400">
-        {formatRelativeTime(device.lastSeenAt)}
-        {offline && <span className="ml-2 text-xs text-zinc-500">离线</span>}
-      </td>
-      <td className="px-4 py-2.5 text-zinc-400">
-        {device.catalogEnabled ? "开" : "已关闭"}
-        {!device.catalogEnabled && (
-          <div className="text-xs text-zinc-500">在设备上运行 lumen share on 打开</div>
-        )}
-      </td>
-      <td className="px-4 py-2.5">
-        <div className="flex items-center gap-3">
-          {!editing && (
-            <button
-              onClick={onEditStart}
-              className="text-xs text-zinc-400 hover:text-zinc-100"
-            >
-              改名
-            </button>
-          )}
-          <button
-            onClick={onDelete}
-            disabled={deleting}
-            className="text-xs text-red-400 hover:text-red-300 disabled:opacity-50"
+    <div className="mx-auto max-w-4xl px-4 py-6">
+      <div className="mb-4 flex items-end justify-between gap-4">
+        <h1 className="text-xl font-semibold tracking-tight">资源库</h1>
+        <div className="flex items-center gap-2">
+          <TabButton active={tab === "mine"} onClick={() => setTab("mine")}>
+            我的
+          </TabButton>
+          <TabButton active={tab === "shared"} onClick={() => setTab("shared")}>
+            共享
+          </TabButton>
+          <TabButton active={tab === "devices"} onClick={() => setTab("devices")}>
+            设备
+          </TabButton>
+          <Link
+            to="/"
+            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
           >
-            {deleting ? "移除中…" : "移除"}
-          </button>
+            ← 返回
+          </Link>
         </div>
-      </td>
-    </tr>
-  );
-}
-
-// RenameForm 是行内的改名小表单：Enter 保存，Escape 取消。
-function RenameForm({
-  initial,
-  saving,
-  onSave,
-  onCancel,
-  onError,
-}: {
-  initial: string;
-  saving: boolean;
-  onSave: (name: string) => void;
-  onCancel: () => void;
-  onError: (message: string) => void;
-}) {
-  const [name, setName] = useState(initial);
-
-  function submit(e: FormEvent<HTMLFormElement>) {
-    e.preventDefault();
-    const trimmed = name.trim();
-    if (trimmed !== "" && trimmed !== initial) {
-      // 服务端按字节限长（100 字节 ≈ 33 个中文，UTF-8 一个汉字 3 字节），前端
-      // maxLength 只数得字符，先在本地按字节拦下来，别让用户提交后被 400。
-      if (new TextEncoder().encode(trimmed).length > 100) {
-        onError("名字过长：最多 100 字节（中文约 33 个字）");
-        return;
-      }
-      onSave(trimmed);
-    } else {
-      onCancel();
-    }
-  }
-
-  return (
-    <form onSubmit={submit}>
-      <input
-        value={name}
-        onChange={(e) => setName(e.target.value)}
-        onKeyDown={(e) => {
-          if (e.key === "Escape") onCancel();
-        }}
-        maxLength={100}
-        autoFocus
-        aria-label="新的设备名"
-        className="w-40 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-500"
-      />
-      <div className="mt-1 flex gap-3 text-xs">
-        <button type="submit" disabled={saving} className="text-zinc-100 hover:underline disabled:opacity-50">
-          {saving ? "保存中…" : "保存"}
-        </button>
-        <button type="button" onClick={onCancel} className="text-zinc-500 hover:text-zinc-300">
-          取消
-        </button>
       </div>
-    </form>
-  );
-}
 
-// 把服务端错误码翻成中文文案（未知码原样透出，便于排查）。
-function describeError(err: unknown): string {
-  if (!(err instanceof ApiError)) {
-    return err instanceof Error ? err.message : "操作失败";
-  }
-  switch (err.code) {
-    case "bad_request":
-      return "请求无效（名字为空或超过 100 字节）";
-    case "not_found":
-      return "设备不存在（可能已被移除）";
-    case "internal":
-      return "服务器内部错误";
-    default:
-      return `操作失败（${err.code}）`;
-  }
+      {tab === "mine" && (
+        <div className="space-y-4">
+          {drafts.length > 0 && (
+            <div className="rounded-xl border border-amber-800/60 bg-amber-950/30 p-4">
+              <h2 className="mb-2 text-sm font-semibold text-amber-300">待确认的草稿</h2>
+              {drafts.map((d) => (
+                <DraftCard
+                  key={d.id}
+                  draft={d}
+                  device={deviceName(d.deviceId)}
+                  busy={busyItem === d.id}
+                  onPublish={publishDraft}
+                  onDiscard={discardDraft}
+                />
+              ))}
+              <p className="mt-2 text-xs text-zinc-500">
+                草稿打包完成后出现在这里；完整预览渲染在下一版本提供。
+              </p>
+            </div>
+          )}
+
+          <p className="rounded-lg border border-zinc-800 bg-zinc-900/50 px-4 py-3 text-sm text-zinc-400">
+            这是各台设备上报的 skill 与 MCP 清单（只有名字、描述等元数据）。点「开启分享」
+            后设备打包内容生成草稿，确认发布才进入共享；全程默认不分享。
+          </p>
+
+          {catalogFailed && (
+            <p className="rounded-lg border border-red-900 bg-red-950/50 px-4 py-3 text-sm text-red-300">
+              清单加载失败，请稍后重试。
+            </p>
+          )}
+
+          {[...catalogByDevice.entries()].map(([deviceId, rows]) => (
+            <div key={deviceId} className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+              <h2 className="mb-2 text-sm font-semibold text-zinc-300">
+                {deviceName(deviceId)}
+                <span className="ml-2 text-xs text-zinc-600">{rows.length} 项</span>
+              </h2>
+              <div className="space-y-2">
+                {rows.map((row) => {
+                  const e = row.entry;
+                  const published = myShares.find(
+                    (s) => s.kind === row.kind && s.name === e.name,
+                  );
+                  const blocked = !e.validName || e.nameClash;
+                  return (
+                    <div
+                      key={rowKey(row)}
+                      className="flex items-center gap-3 rounded-lg border border-zinc-800 px-3 py-2"
+                    >
+                      <KindBadge kind={row.kind} />
+                      <div className="min-w-0 flex-1">
+                        <div className="truncate text-sm text-zinc-200">{e.name}</div>
+                        <div className="truncate text-xs text-zinc-500">
+                          {rowDetail(row, published)}
+                        </div>
+                        {(!e.validName || e.nameClash) && (
+                          <div className="text-xs text-amber-400">
+                            {!e.validName && "名字含有不能用于分享的字符或形式（会用作目录名）"}
+                            {e.nameClash && "本机另有同名而内容不同的条目，先在本机改名"}
+                          </div>
+                        )}
+                      </div>
+                      {published ? (
+                        <label className="flex shrink-0 items-center gap-2 text-xs text-zinc-400">
+                          共享
+                          <input
+                            type="checkbox"
+                            checked={published.shared}
+                            onChange={(ev) => setShared(published, ev.target.checked)}
+                            className="h-4 w-4"
+                          />
+                        </label>
+                      ) : (
+                        <button
+                          onClick={() => toggleShare(row)}
+                          disabled={busyItem === rowKey(row) || blocked}
+                          title={blocked ? "先解决名字问题才能分享" : undefined}
+                          className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500 hover:text-zinc-100 disabled:opacity-40"
+                        >
+                          {busyItem === rowKey(row) ? "处理中…" : "开启分享"}
+                        </button>
+                      )}
+                    </div>
+                  );
+                })}
+              </div>
+            </div>
+          ))}
+
+          {view !== null && catalogRows.length === 0 && (
+            <p className="text-sm text-zinc-500">
+              设备还没有上报清单；装了 lumen 的设备每分钟上报一次。
+            </p>
+          )}
+        </div>
+      )}
+
+      {tab === "shared" && (
+        <div className="space-y-2">
+          {shares.length === 0 && (
+            <p className="text-sm text-zinc-500">团队还没有共享任何 skill 或 MCP。</p>
+          )}
+          {shares.map((s) => (
+            <div
+              key={s.id}
+              className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-900/50 px-3 py-2"
+            >
+              <KindBadge kind={s.kind} />
+              <div className="min-w-0 flex-1">
+                <div className="truncate text-sm text-zinc-200">{s.name}</div>
+                <div className="truncate text-xs text-zinc-500">
+                  @{s.ownerUsername} · v{s.currentVersion} ·{" "}
+                  {new Date(s.updatedAt).toLocaleString()}
+                  {s.ownerUsername === me?.username && " （自己的）"}
+                </div>
+              </div>
+              <button
+                disabled
+                title="导入功能在 v0.2.0 后半部分上线"
+                className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-500"
+              >
+                导入
+              </button>
+            </div>
+          ))}
+        </div>
+      )}
+
+      {tab === "devices" && (
+        <div className="space-y-2">
+          {devices.map((d) => (
+            <div
+              key={d.id}
+              className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-900/50 px-3 py-2"
+            >
+              <div className="min-w-0 flex-1">
+                <div className="text-sm text-zinc-200">
+                  {d.name}
+                  {now - d.lastSeenAt < OFFLINE_MS ? (
+                    <span className="ml-2 text-xs text-emerald-400">在线</span>
+                  ) : (
+                    <span className="ml-2 text-xs text-zinc-600">离线</span>
+                  )}
+                </div>
+                <div className="text-xs text-zinc-500">
+                  {formatRelativeTime(d.lastSeenAt)} · {d.platform} ·{" "}
+                  {d.agents.map((a) => AGENT_LABEL[a] ?? a).join(" / ")} · 清单上报
+                  {d.catalogEnabled ? "开" : "关"}
+                </div>
+              </div>
+            </div>
+          ))}
+          {devices.length === 0 && <p className="text-sm text-zinc-500">还没有登记过设备。</p>}
+        </div>
+      )}
+    </div>
+  );
 }

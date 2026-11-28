@@ -800,6 +800,51 @@ func (d *DB) ListCatalogMerged(userID string) ([]CatalogEntry, error) {
 	return out, rows.Err()
 }
 
+// DraftListRow 是草稿确认卡的行（GET /api/shares/drafts）。secrets/definition
+// 是打包时的原文（JSON 串）；确认卡本里程碑展示名字、来源设备、状态、密钥槽
+// 名与放弃/发布入口，definition 的完整预览渲染在 S3。
+type DraftListRow struct {
+	ID         string `json:"id"`
+	ShareID    string `json:"shareId"`
+	Kind       string `json:"kind"`
+	Name       string `json:"name"`
+	DeviceID   string `json:"deviceId"`
+	State      string `json:"state"`
+	ContentSHA string `json:"-"`
+	Definition string `json:"definition,omitempty"`
+	Secrets    string `json:"secrets,omitempty"`
+	Error      string `json:"error,omitempty"`
+}
+
+// ListDraftsForUser 当前用户全部未过期草稿（新在前）。已过期的草稿对
+// GetDraft 已不可见，列表同样过滤，两边口径一致。
+func (d *DB) ListDraftsForUser(userID string) ([]DraftListRow, error) {
+	rows, err := d.Query(`SELECT id, share_id, kind, name, device_id, state, content_sha,
+		definition, secrets, error
+		FROM drafts WHERE owner_id = ? AND expires_at > ? ORDER BY created_at DESC`,
+		userID, time.Now().UnixMilli())
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []DraftListRow{}
+	for rows.Next() {
+		var r DraftListRow
+		var shareID, contentSHA, definition, secrets, errText sql.NullString
+		if err := rows.Scan(&r.ID, &shareID, &r.Kind, &r.Name, &r.DeviceID, &r.State,
+			&contentSHA, &definition, &secrets, &errText); err != nil {
+			return nil, err
+		}
+		r.ShareID = shareID.String
+		r.ContentSHA = contentSHA.String
+		r.Definition = definition.String
+		r.Secrets = secrets.String
+		r.Error = errText.String
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
 func nilIfEmpty(s string) any {
 	if s == "" {
 		return nil

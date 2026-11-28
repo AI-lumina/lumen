@@ -305,3 +305,85 @@ func TestListCatalogMergedStableOrder(t *testing.T) {
 		t.Fatalf("order not deterministic by item_key (G6): %+v", merged)
 	}
 }
+
+// 草稿列表（GET /api/shares/drafts 的数据源）：owner 过滤、过期过滤、
+// 新在前，字段映射齐全（shareId/definition/secrets/error）。
+func TestListDraftsForUser(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	bob := createShareUser(t, d, "bob")
+	devID := seedCatalog(t, d, alice.ID, "sess-a", "dev1", true, "k1", "demo", "sha-1")
+
+	// alice 两条（先旧后新：第二条应是列表第一条），bob 一条
+	_, oldID, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	time.Sleep(2 * time.Millisecond) // created_at 是毫秒时间戳，保证排序可辨
+	dev2 := seedCatalog(t, d, alice.ID, "sess-b", "dev2", true, "k2", "mcp-a", "sha-2")
+	_, newID, err := d.CreatePrepareJob(alice.ID, dev2, "", share.KindSkill, "k2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	bobDev, err := d.UpsertDevice(bob.ID, "sess-bob", DeviceUpsert{
+		Name: "dev-bob", Platform: "windows", Version: "t",
+		Agents: []string{"claude"}, CatalogEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReplaceCatalog(bobDev.ID, []CatalogRow{{
+		Kind: share.KindSkill, ItemKey: "kb", Name: "bobitem",
+		ContentSHA: "sha-b", Meta: `{}`,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.CreatePrepareJob(bob.ID, bobDev.ID, "", share.KindSkill, "kb"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 状态流转：old → ready（带 definition/secrets），new → failed（带 error）
+	if err := d.SetDraftReady(oldID, "sha-pkg", "", `{"a":1}`, `["TOKEN"]`, 1, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDraftFailed(newID, "打包失败：文件消失"); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := d.ListDraftsForUser(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rows) != 2 {
+		t.Fatalf("alice drafts = %d rows (want 2): %+v", len(rows), rows)
+	}
+	first, second := rows[0], rows[1]
+	if first.ID != newID || second.ID != oldID {
+		t.Fatalf("order not newest-first: %s then %s", first.ID, second.ID)
+	}
+	if first.State != "failed" || first.Error != "打包失败：文件消失" {
+		t.Fatalf("failed draft row = %+v", first)
+	}
+	if second.State != "ready" || second.Definition != `{"a":1}` || second.Secrets != `["TOKEN"]` {
+		t.Fatalf("ready draft row = %+v", second)
+	}
+	if second.ShareID != "" || second.ContentSHA != "sha-pkg" {
+		t.Fatalf("shareId/contentSha mapping wrong: %+v", second)
+	}
+
+	// 过期草稿不出现（GetDraft 同口径）
+	if _, err := d.Exec(`UPDATE drafts SET expires_at = ? WHERE id = ?`,
+		time.Now().UnixMilli()-1, oldID); err != nil {
+		t.Fatal(err)
+	}
+	rows, err = d.ListDraftsForUser(alice.ID)
+	if err != nil || len(rows) != 1 || rows[0].ID != newID {
+		t.Fatalf("expired draft must be filtered: rows=%+v err=%v", rows, err)
+	}
+
+	// owner 过滤：bob 只看得到自己那条
+	bobRows, err := d.ListDraftsForUser(bob.ID)
+	if err != nil || len(bobRows) != 1 || bobRows[0].Name != "bobitem" {
+		t.Fatalf("bob drafts = %+v err=%v; owner scoping broken", bobRows, err)
+	}
+}

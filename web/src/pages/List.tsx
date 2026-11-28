@@ -126,7 +126,7 @@ export default function List() {
             to="/shares"
             className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
           >
-            分享
+            资源库
           </Link>
           {meQ.data?.user.role === "admin" && (
             <Link

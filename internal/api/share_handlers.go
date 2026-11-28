@@ -717,6 +717,17 @@ func (s *Server) handleDraftDiscard(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// handleDraftsList 当前用户的进行中草稿（网页"我的"tab 的草稿确认卡）。
+func (s *Server) handleDraftsList(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	drafts, err := s.DB.ListDraftsForUser(user.ID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"drafts": drafts})
+}
+
 // handleSharesList 我可见的分享（共享 tab 数据源；行带 @发布者用户名）。
 func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)

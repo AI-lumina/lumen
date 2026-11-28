@@ -3218,7 +3218,9 @@ git commit -m "docs: share S2 acceptance record"
 
 | # | 偏差 | 裁决 |
 |---|---|---|
-| — | （空） | — |
+| 1 | Task 7 前端草图期望 `GET /api/shares/catalog` 返回 `{catalog: CatalogEntry[]}` 扁平逐设备行（还用了不存在的 `agents` 字段）；实际 handler 保持 S1 归并视图 `{devices, skills, mcps}`（catalogEntry 带 `devices: [{deviceId, itemKey}]` 引用），计划全文没有任何步骤改这个 handler | 前端改按归并视图渲染：行按条目 `devices[0]`（最近在线优先）分组与发起 prepare；行小字用 description / transport+command 替代 agents；validName/nameClash 照旧展示并禁用「开启分享」。服务端 handler 不动 |
+| 2 | `GET /api/shares/drafts`（Task 7 Step 2 明确要求，"为避免半成品 UI"）在执行 Task 7 前并未落地——`handleDraftsList`/`ListDraftsForUser`/路由均不存在，任务下发时误称"服务端 API 已全部落地" | 按计划 Step 2 原文补齐：`DraftListRow` + `ListDraftsForUser`（db）+ `handleDraftsList` + 路由（api），另加 db 测试 `TestListDraftsForUser`（owner/过期过滤、新在前、字段映射） |
+| 3 | 草稿确认卡：Task 7 草图为纯展示卡（"预览与确认发布在下一版本提供"），但"明确推迟"一节写 S2 应给出"放弃/发布"按钮与可见性选择，且 Task 8 真机冒烟第 3 步要求网页上"确认发布"后条目出现在共享 tab；publish/discard 端点与测试均已存在 | 草稿卡补上「发布」（仅 ready；可见性下拉：团队/仅自己，说明 4 的"可见性下拉在草稿确认卡"）与「放弃」按钮，密钥槽清单随卡展示；完整预览渲染仍推迟 S3。设备改名/移除按钮（S1 已有）本任务不保留，S3 随安装功能恢复 |
 
 ## 明确推迟到 S3/S4
 
