@@ -15,26 +15,65 @@ import (
 // tomlRange 是一个表块在行切片里的闭区间 [start, end]。
 type tomlRange struct{ start, end int }
 
-// tomlHeaderKey 解析一行表头（含 [[…]] 数组表头）的点分键；非表头返回 (nil,false,nil)。
-func tomlHeaderKey(line string) ([]string, bool, error) {
+// tomlHeaderKey 解析一行表头（含 [[…]] 数组表头）的点分键；非表头返回 (nil,false)。
+// 定位配对闭括号时跳过引号段（引号里的 ] 不参与结构，如 [mcp_servers."a]b"]），
+// 闭括号之后只接受空白与 # 注释（注释读到行尾，不解析内容）。其余一律不算表头：
+// 表头尾注释在真实 Codex 配置里常见，多行数组值里行首恰为 [ 的行也必须放行——
+// 误定界交由编辑后的 tomlValid 门禁兜底（产出非法即拒绝），扫描器自身不硬拒任何行。
+func tomlHeaderKey(line string) ([]string, bool) {
 	t := strings.TrimSpace(line)
 	if !strings.HasPrefix(t, "[") {
-		return nil, false, nil
+		return nil, false
 	}
 	array := strings.HasPrefix(t, "[[")
-	closer := "]"
+	open := 1
 	if array {
-		closer = "]]"
+		open = 2
 	}
-	if !strings.HasSuffix(t, closer) {
-		return nil, false, fmt.Errorf("toml: 坏表头 %q", line)
+	end := matchTOMLCloser(t, open, array)
+	if end < 0 {
+		return nil, false // 括号未闭合：不是表头
 	}
-	inner := strings.TrimSpace(t[len(closer) : len(t)-len(closer)])
+	rest := strings.TrimSpace(t[end:])
+	if rest != "" && rest[0] != '#' {
+		return nil, false // 闭括号后不是空白/注释：数组内容或坏行
+	}
+	inner := strings.TrimSpace(t[open : end-1])
+	if array {
+		inner = strings.TrimSpace(t[open : end-2])
+	}
 	if inner == "" {
-		return nil, false, fmt.Errorf("toml: 空表头 %q", line)
+		return nil, false // [] 或 [[]]：只可能是多行数组值里的元素
 	}
 	parts, err := splitTOMLKey(inner)
-	return parts, array, err
+	if err != nil {
+		return nil, false // 键切不动（如 [[1, 2]] 数组元素）：不是表头
+	}
+	return parts, array
+}
+
+// matchTOMLCloser 从 s[open:] 找与行首括号配对的闭括号，返回闭括号之后的
+// 下标；找不到返回 -1。引号段（基本字符串，转义感知，沿用 scanBasicString）
+// 整体跳过，引号里的 ] 或 ]] 不参与配对。
+func matchTOMLCloser(s string, open int, array bool) int {
+	i := open
+	for i < len(s) {
+		switch c := s[i]; {
+		case c == '"':
+			end, err := scanBasicString(s, i)
+			if err != nil {
+				return -1
+			}
+			i = end
+		case array && c == ']' && i+1 < len(s) && s[i+1] == ']':
+			return i + 2
+		case !array && c == ']':
+			return i + 1
+		default:
+			i++
+		}
+	}
+	return -1
 }
 
 // splitTOMLKey 把表头点分键切成段：裸键 [A-Za-z0-9_-]+ 或基本字符串 "…"。
@@ -194,10 +233,7 @@ func tomlTableRange(lines []string, name []string) (tomlRange, bool, error) {
 	want := strings.Join(name, ".")
 	var found *tomlRange
 	for i, line := range lines {
-		parts, array, err := tomlHeaderKey(line)
-		if err != nil {
-			return tomlRange{}, false, err
-		}
+		parts, array := tomlHeaderKey(line)
 		if parts == nil {
 			continue
 		}

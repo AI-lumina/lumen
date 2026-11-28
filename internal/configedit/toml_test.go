@@ -192,6 +192,99 @@ func TestSetTOMLTableRejectsInvalidLines(t *testing.T) {
 	}
 }
 
+const sampleCodexCommented = `# 顶部注释
+[mcp_servers.old] # 官方服务
+command = "old"
+
+[mcp_servers.old.env] # 环境变量表
+OLD_KEY = "v"
+
+[profiles.fast] # 保留我
+model = "m"
+`
+
+func TestSetTOMLTableHeaderTailComment(t *testing.T) {
+	// 表头尾注释在真实 Codex 配置里常见；父表与子表头都带注释的变体。
+	lines := []string{`[mcp_servers.old]`, `command = "new"`}
+	out, err := SetTOMLTable([]byte(sampleCodexCommented), []string{"mcp_servers", "old"}, lines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := toml.Unmarshal(out, &cfg); err != nil {
+		t.Fatalf("invalid toml: %v\n%s", err, out)
+	}
+	s := string(out)
+	if strings.Contains(s, `"old"`) || strings.Contains(s, "OLD_KEY") {
+		t.Fatalf("stale content kept:\n%s", s)
+	}
+	if !strings.Contains(s, `command = "new"`) {
+		t.Fatalf("new content missing:\n%s", s)
+	}
+	// 目标块之外的内容（含其他表头的尾注释）原样保留
+	if !strings.Contains(s, `# 顶部注释`) || !strings.Contains(s, `[profiles.fast] # 保留我`) ||
+		!strings.Contains(s, `model = "m"`) {
+		t.Fatalf("other content disturbed:\n%s", s)
+	}
+}
+
+func TestDelTOMLTableHeaderTailComment(t *testing.T) {
+	out, changed, err := DelTOMLTable([]byte(sampleCodexCommented), []string{"mcp_servers", "old"})
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if strings.Contains(string(out), "old") || strings.Contains(string(out), "OLD_KEY") {
+		t.Fatalf("block not fully removed:\n%s", out)
+	}
+	if !strings.Contains(string(out), `[profiles.fast] # 保留我`) {
+		t.Fatalf("other tables disturbed:\n%s", out)
+	}
+	var cfg map[string]any
+	if err := toml.Unmarshal(out, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if _, changed2, err := DelTOMLTable([]byte(sampleCodexCommented), []string{"mcp_servers", "ghost"}); err != nil || changed2 {
+		t.Fatalf("changed=%v err=%v", changed2, err)
+	}
+}
+
+func TestTOMLQuotedNameWithCloseBracket(t *testing.T) {
+	// 引号段里的 ] 不参与表头结构；行尾注释与引号含 ] 叠加也要正确定位。
+	raw := `[mcp_servers."a]b"] # 引号里的括号
+command = "old"
+
+[profiles.fast]
+model = "m"
+`
+	lines := []string{`[mcp_servers."a]b"]`, `command = "new"`}
+	out, err := SetTOMLTable([]byte(raw), []string{"mcp_servers", "a]b"}, lines)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg struct {
+		MCPServers map[string]map[string]any `toml:"mcp_servers"`
+	}
+	if err := toml.Unmarshal(out, &cfg); err != nil {
+		t.Fatalf("invalid toml: %v\n%s", err, out)
+	}
+	if got := cfg.MCPServers["a]b"]["command"]; got != "new" {
+		t.Fatalf("command = %v\n%s", got, out)
+	}
+	if !strings.Contains(string(out), `[profiles.fast]`) || strings.Contains(string(out), `"old"`) {
+		t.Fatalf("other content disturbed:\n%s", out)
+	}
+	out2, changed2, err := DelTOMLTable([]byte(raw), []string{"mcp_servers", "a]b"})
+	if err != nil || !changed2 {
+		t.Fatalf("changed=%v err=%v", changed2, err)
+	}
+	if strings.Contains(string(out2), "a]b") || !strings.Contains(string(out2), `[profiles.fast]`) {
+		t.Fatalf("del wrong:\n%s", out2)
+	}
+	if err := toml.Unmarshal(out2, &cfg); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestTOMLRefusesWhenScanAmbiguous(t *testing.T) {
 	// 多行字符串里混入表头样式的行：行级扫描会误定界，编辑产出不合法 →
 	// 出口门禁必须拒绝（扫描器局限的最后防线，不产出坏文件）

@@ -5062,6 +5062,7 @@ git commit -m "docs: share S3 acceptance record"
 | 1 | Task 1：lockWait 是 const，锁被持有且不 stale 时测试必须等满 20s，同包后续每个任务都付这个测试税 | lockWait 改 var（默认值不变），测试临时缩短 |
 | 2 | Task 2：计划 json.go 两处转义笔误（`case '\'`、`"\u 转义"`）编译不过；文档注释承诺「改完后再校验」但三个 splice 出口都没校验 | 笔误照修；补 `jsonGate` 出口校验（value 字节非法即拒绝，不产出坏文件），注释承诺为准 |
 | 3 | Task 2：计划测试 `TestSetTOMLTableQuotedName` 把无括号点分键直接当表头行写入，go-toml 门禁正确拒绝——`TOMLTableKey` 契约（无括号、供 kv 裸键用）没错，是测试用法错 | 测试改为表头行自补方括号。**同根预警给 Task 3**：`writeCodexMCP` 里 `lines := []string{table}` / `envName` / `hdrName` 都是表头行，必须写成 `"[" + TOMLTableKey(...) + "]"`，否则 tomlValid 拒绝、写不进去 |
+| 4 | Task 2 审查 flag：tomlHeaderKey 对表头尾注释（[mcp_servers.x] # note）硬拒——真实 Codex 配置常见，落 writeCodexMCP 是无限重试循环 | 闭括号定位跳过引号段，尾随空白/注释接受；多行嵌套数组误定界仍由 tomlValid 门禁兜底 |
 
 ## 明确推迟到 S4
 
