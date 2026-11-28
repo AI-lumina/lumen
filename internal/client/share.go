@@ -1,9 +1,14 @@
 package client
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"io"
+	"mime/multipart"
 	"net/http"
+	"sort"
+	"strings"
 
 	"lumen/internal/share"
 )
@@ -40,6 +45,52 @@ func PullJobs(ctx context.Context, host, token string) (*share.JobsResponse, err
 // PutCatalog 整体替换本机的清单。
 func PutCatalog(ctx context.Context, host, token string, rep share.CatalogReport) error {
 	return doJSON(ctx, http.MethodPut, host, "/api/device/catalog", rep, token, nil)
+}
+
+// UploadDraft 上传打包好的草稿（multipart；字段名与服务端 handleDraftUpload 对齐）。
+// archive 仅 skill 有；MCP 传 nil。
+func UploadDraft(ctx context.Context, host, token, draftID string, fields map[string]string, archive []byte) error {
+	var buf bytes.Buffer
+	mw := multipart.NewWriter(&buf)
+	names := make([]string, 0, len(fields))
+	for k := range fields {
+		names = append(names, k)
+	}
+	sort.Strings(names) // 稳定顺序，测试断言友好
+	for _, k := range names {
+		if err := mw.WriteField(k, fields[k]); err != nil {
+			return err
+		}
+	}
+	if archive != nil {
+		fw, err := mw.CreateFormFile("archive", "archive.tar.gz")
+		if err != nil {
+			return err
+		}
+		if _, err := fw.Write(archive); err != nil {
+			return err
+		}
+	}
+	if err := mw.Close(); err != nil {
+		return err
+	}
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		normalizeHost(host)+"/api/shares/drafts/"+draftID, &buf)
+	if err != nil {
+		return err
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", mw.FormDataContentType())
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		b, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
+		return &apiError{Status: resp.StatusCode, Code: strings.TrimSpace(string(b))}
+	}
+	return nil
 }
 
 // PostJobResult 回报指令结果（重复回报无副作用：服务端只接受 pending 的更新）。

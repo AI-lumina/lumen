@@ -91,6 +91,7 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 			Kind:    j.Kind,
 			ShareID: j.ShareID,
 			DraftID: j.DraftID,
+			ItemKey: j.ItemKey, // prepare：客户端按它定位本机文件（主设计 §10）
 		})
 	}
 	writeJSON(w, 200, share.JobsResponse{

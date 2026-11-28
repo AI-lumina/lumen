@@ -441,6 +441,10 @@ func TestDeviceJobDistribution(t *testing.T) {
 	if len(jobs.Jobs) != 1 || jobs.Jobs[0].ID != jobID || jobs.Jobs[0].Kind != "prepare" {
 		t.Fatalf("jobs = %+v", jobs.Jobs)
 	}
+	// item_key 经 LEFT JOIN 从草稿带出（Task 6）：prepare 客户端靠它定位文件
+	if jobs.Jobs[0].ItemKey != "C:\\u\\skills\\demo" {
+		t.Fatalf("job itemKey = %q", jobs.Jobs[0].ItemKey)
+	}
 
 	// 回报结果
 	res, _ := json.Marshal(share.JobResult{Status: "ok", Detail: "claude"})

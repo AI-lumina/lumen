@@ -74,9 +74,9 @@ func Run(ctx context.Context, cfg Config) {
 	}
 }
 
-// Tick 是一轮（设计文档 §7.1）：登记设备 → 取指令 → 清单有变化才上报。
-// 设备与清单这个里程碑里服务端还没有指令可发，取指令只是刷新设备的最近在线时间。
-// 任何一步失败就结束这一轮，写日志，下一轮重来。
+// Tick 是一轮（设计文档 §7.1）：登记设备 → 取指令并执行 → 清单有变化才上报。
+// S2 起服务端会下发 prepare 指令（网页点了分享，设备在本机打包上传草稿）；
+// 指令优先于清单上报。任何一步失败就结束这一轮，写日志，下一轮重来。
 func (s *Syncer) Tick(ctx context.Context) {
 	ctx, cancel := context.WithTimeout(ctx, tickTimeout)
 	defer cancel()
@@ -98,7 +98,8 @@ func (s *Syncer) Tick(ctx context.Context) {
 		}
 		s.registered = mark
 	}
-	if _, err := client.PullJobs(ctx, s.cfg.ServerURL, s.cfg.Token); err != nil {
+	pulled, err := client.PullJobs(ctx, s.cfg.ServerURL, s.cfg.Token)
+	if err != nil {
 		// 设备在网页上被移除（验收 A4）：重置进程内的登记与清单指纹，下一轮
 		// 重新登记、重新上报——长跑的 watcher 不需要重启。新设备行是空目录，
 		// 清单指纹必须一并作废，不然会把新设备当成"清单没变"而漏报。
@@ -109,6 +110,25 @@ func (s *Syncer) Tick(ctx context.Context) {
 		}
 		s.errorf("pull jobs: %v", err)
 		return
+	}
+	for _, job := range pulled.Jobs {
+		if job.Kind != "prepare" {
+			// S3 才有 install/uninstall；出现即记录并跳过
+			s.infof("job %s kind=%s 需要更新的客户端，跳过", job.ID, job.Kind)
+			continue
+		}
+		status, detail, err := s.runPrepare(ctx, job, s.cfg.Agents)
+		if err != nil {
+			// 本轮环境级失败：不回报，下轮重试
+			s.errorf("prepare %s: %v", job.ID, err)
+			return
+		}
+		if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
+			share.JobResult{Status: status, Detail: detail}); err != nil {
+			s.errorf("job result %s: %v", job.ID, err)
+			return
+		}
+		s.infof("prepare %s → %s", job.ItemKey, status)
 	}
 	if !catalogOn {
 		return

@@ -284,7 +284,8 @@ type DraftRow struct {
 	Error      string
 }
 
-// JobRow 是指令的库行投影。
+// JobRow 是指令的库行投影。ItemKey 只有 ListPendingJobs 填充（JOIN 草稿取出，
+// prepare 客户端要靠它定位文件）；草稿已被丢弃/消费的指令该列为空串。
 type JobRow struct {
 	ID       string
 	DeviceID string
@@ -293,6 +294,7 @@ type JobRow struct {
 	DraftID  string
 	State    string
 	Result   string
+	ItemKey  string
 }
 
 // CreatePrepareJob 为（设备, 条目）建 prepare 指令与 pending 草稿。
@@ -462,13 +464,18 @@ func (d *DB) GetJob(id string) (*JobRow, error) {
 }
 
 // ListPendingJobs 设备取指令：该设备全部 pending 指令（先做过期清扫）。
+// item_key 经 LEFT JOIN 从草稿取出（prepare 要按它定位设备上的文件）；草稿可能
+// 已被用户丢弃（draft_id 随 ON DELETE SET NULL 置空），COALESCE 把那时的 NULL
+// 归一成空串——设备侧拿空 item_key 走不了 prepare，只能等指令过期。
 func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	now := time.Now().UnixMilli()
 	if _, err := d.Exec(`UPDATE jobs SET state='expired' WHERE device_id=? AND state='pending' AND expires_at < ?`, deviceID, now); err != nil {
 		return nil, err
 	}
-	rows, err := d.Query(`SELECT id, device_id, kind, share_id, draft_id, state, result FROM jobs
-		WHERE device_id = ? AND state = 'pending' ORDER BY created_at`, deviceID)
+	rows, err := d.Query(`SELECT j.id, j.device_id, j.kind, j.share_id, j.draft_id, j.state, j.result,
+		COALESCE(d.item_key, '') AS item_key
+		FROM jobs j LEFT JOIN drafts d ON d.id = j.draft_id
+		WHERE j.device_id = ? AND j.state = 'pending' ORDER BY j.created_at`, deviceID)
 	if err != nil {
 		return nil, err
 	}
@@ -477,7 +484,7 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	for rows.Next() {
 		var r JobRow
 		var shareID, draftID sql.NullString
-		if err := rows.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &draftID, &r.State, &r.Result); err != nil {
+		if err := rows.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &draftID, &r.State, &r.Result, &r.ItemKey); err != nil {
 			return nil, err
 		}
 		r.ShareID, r.DraftID = shareID.String, draftID.String

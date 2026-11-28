@@ -7,6 +7,8 @@ import (
 	"reflect"
 	"testing"
 	"time"
+
+	"lumen/internal/share"
 )
 
 func openShareTestDB(t *testing.T) *DB {
@@ -387,5 +389,45 @@ func TestDeviceInstallsStateCheck(t *testing.T) {
 	}
 	if err := inst("bogus"); err == nil {
 		t.Errorf("非法 state 应当被 CHECK 拒绝")
+	}
+}
+
+// ListPendingJobs 的 item_key 经 LEFT JOIN 从草稿带出（Task 6，prepare 客户端
+// 靠它定位文件）；草稿被丢弃后 draft_id 置空，item_key 必须归一成空串而不是
+// 让 NULL 卡死扫描——否则用户丢弃草稿后设备的取指令端点会 500 到指令过期。
+func TestListPendingJobsItemKey(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	hash := createSession(t, d, alice.ID)
+	dev, err := d.UpsertDevice(alice.ID, hash, DeviceUpsert{Name: "a"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReplaceCatalog(dev.ID, []CatalogRow{
+		{Kind: share.KindSkill, ItemKey: "k1", Name: "demo", ContentSHA: "sha", Meta: "{}"},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	jobID, draftID, err := d.CreatePrepareJob(alice.ID, dev.ID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	jobs, err := d.ListPendingJobs(dev.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(jobs) != 1 || jobs[0].ID != jobID || jobs[0].DraftID != draftID || jobs[0].ItemKey != "k1" {
+		t.Fatalf("jobs = %+v; want one job with item_key k1", jobs)
+	}
+	// 丢弃草稿：指令仍 pending，item_key 空串
+	if err := d.DeleteDraft(draftID); err != nil {
+		t.Fatal(err)
+	}
+	after, err := d.ListPendingJobs(dev.ID)
+	if err != nil {
+		t.Fatalf("丢弃草稿后取指令不应报错：%v", err)
+	}
+	if len(after) != 1 || after[0].ItemKey != "" {
+		t.Fatalf("丢弃草稿后 jobs = %+v; want item_key 归一为空串", after)
 	}
 }

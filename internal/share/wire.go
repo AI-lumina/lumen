@@ -66,14 +66,16 @@ func (r CatalogReport) SHA() string {
 // 指令（GET /api/device/jobs 的响应）。S2 起返回 pending 的 prepare 指令；
 // Revoked/Updates 在 S3 之前保持为空。类型一次定义好，后面的里程碑不再改。
 
-// Job 是服务端下发给设备的一条指令。只带分享的 ID 与版本号，不带内容。
+// Job 是服务端下发给设备的一条指令。只带分享的 ID 与版本号，不带内容；
+// ItemKey 是例外（主设计 §10 有意为之）：prepare 要按它定位设备上的真实文件。
 type Job struct {
 	ID      string `json:"id"`
 	Kind    string `json:"kind"` // prepare | install | uninstall
 	ShareID string `json:"shareId"`
 	Version int    `json:"version,omitempty"`
 	DraftID string `json:"draftId,omitempty"`
-	Reason  string `json:"reason,omitempty"` // uninstall：user 或 revoked
+	ItemKey string `json:"itemKey,omitempty"` // prepare：设备上的真实路径或 <agent>/<name>
+	Reason  string `json:"reason,omitempty"`  // uninstall：user 或 revoked
 }
 
 // ShareRef 指向一个分享。
