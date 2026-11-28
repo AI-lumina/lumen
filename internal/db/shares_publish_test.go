@@ -1,0 +1,278 @@
+package db
+
+import (
+	"errors"
+	"strings"
+	"testing"
+	"time"
+
+	"lumen/internal/share"
+)
+
+// seedCatalog 造一台设备与最小清单（单条 skill 行），供发布链路测试用。
+// devices.session_hash 故意无外键（迁移 0002 注释），测试可以用固定串。
+func seedCatalog(t *testing.T, d *DB, owner, sessionHash, deviceName string, catalogOn bool, itemKey, itemName, contentSHA string) string {
+	t.Helper()
+	dev, err := d.UpsertDevice(owner, sessionHash, DeviceUpsert{
+		Name: deviceName, Platform: "windows", Version: "t",
+		Agents: []string{"claude", "codex"}, CatalogEnabled: catalogOn,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReplaceCatalog(dev.ID, []CatalogRow{{
+		Kind: share.KindSkill, ItemKey: itemKey, Name: itemName,
+		ContentSHA: contentSHA, Meta: `{"description":"d"}`,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	return dev.ID
+}
+
+// nowMs 是发布时间戳的固定值：发布链路断言只看版本号与可见性，不看绝对时间。
+func nowMs() int64 { return 1795800000000 }
+
+func TestPrepareJobAndDraft(t *testing.T) {
+	d := openShareTestDB(t)
+	owner := createShareUser(t, d, "alice")
+	devID := seedCatalog(t, d, owner.ID, "sess-a", "dev1", true, "k1", "demo", "sha-1")
+
+	jobID, draftID, err := d.CreatePrepareJob(owner.ID, devID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jobID == "" || draftID == "" {
+		t.Fatalf("empty ids: %q %q", jobID, draftID)
+	}
+	job, err := d.GetJob(jobID)
+	if err != nil || job.Kind != "prepare" || job.State != "pending" || job.DraftID != draftID {
+		t.Fatalf("job = %+v, %v", job, err)
+	}
+	draft, err := d.GetDraft(draftID)
+	if err != nil || draft.State != "pending" || draft.ItemKey != "k1" {
+		t.Fatalf("draft = %+v, %v", draft, err)
+	}
+
+	// 幂等：同设备同条目再 prepare → 复用同一份 pending 草稿与指令
+	jobID2, draftID2, err := d.CreatePrepareJob(owner.ID, devID, "", share.KindSkill, "k1")
+	if err != nil || jobID2 != jobID || draftID2 != draftID {
+		t.Fatalf("prepare not idempotent: %q/%q vs %q/%q (%v)", jobID2, draftID2, jobID, draftID, err)
+	}
+}
+
+func TestPrepareRejectsForeignDeviceAndUnknownItem(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	bob := createShareUser(t, d, "bob")
+	devID := seedCatalog(t, d, alice.ID, "sess-a", "dev1", true, "k1", "demo", "sha-1")
+
+	// bob 对 alice 的设备建 prepare → 拒绝
+	if _, _, err := d.CreatePrepareJob(bob.ID, devID, "", share.KindSkill, "k1"); !errors.Is(err, ErrNotAllowed) {
+		t.Fatalf("foreign device must be rejected, got %v", err)
+	}
+	// 清单里不存在的条目 → 拒绝
+	if _, _, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k-ghost"); err == nil {
+		t.Fatal("unknown item must be rejected")
+	}
+}
+
+func TestPublishFlow(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	devID := seedCatalog(t, d, alice.ID, "sess-a", "dev1", true, "k1", "demo", "sha-1")
+	_, draftID, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 设备把草稿置为 ready
+	manifest := `{"name":"demo","files":[{"path":"SKILL.md","sha256":"abc","size":3,"executable":false}]}`
+	if err := d.SetDraftReady(draftID, "sha-1", "arch-1", manifest, `[]`, 3, 1); err != nil {
+		t.Fatal(err)
+	}
+
+	// 首次发布 → 版本 1
+	if err := d.PublishDraft(draftID, "team", nowMs()); err != nil {
+		t.Fatal(err)
+	}
+	shares, err := d.ListSharesForUser(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(shares) != 1 {
+		t.Fatalf("shares = %d, want 1", len(shares))
+	}
+	s := shares[0]
+	if s.Kind != "skill" || s.Name != "demo" || s.OwnerUsername != "alice" ||
+		s.Visibility != "team" || !s.Shared || s.CurrentVersion != 1 {
+		t.Fatalf("share = %+v", s)
+	}
+
+	// 草稿已消费：成功发布后草稿删除
+	if _, err := d.GetDraft(draftID); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("consumed draft must be gone, got %v", err)
+	}
+
+	// 内容没变再发布 → ErrContentUnchanged：重新 prepare，内容指纹不变
+	_, draftSame, err := d.CreatePrepareJob(alice.ID, devID, s.ID, share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDraftReady(draftSame, "sha-1", "arch-1", manifest, `[]`, 3, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PublishDraft(draftSame, "team", nowMs()); !errors.Is(err, ErrContentUnchanged) {
+		t.Fatalf("err = %v, want ErrContentUnchanged", err)
+	}
+	// 内容没变的草稿同样被消费：无可发布之物，留着只会卡住发布动作直到过期
+	if _, err := d.GetDraft(draftSame); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("unchanged draft must be consumed, got %v", err)
+	}
+
+	// 内容变化 → 版本 2
+	_, draftID2, err := d.CreatePrepareJob(alice.ID, devID, s.ID, share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDraftReady(draftID2, "sha-2", "arch-2", manifest, `[]`, 3, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PublishDraft(draftID2, "team", nowMs()); err != nil {
+		t.Fatal(err)
+	}
+	shares, err = d.ListSharesForUser(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if shares[0].CurrentVersion != 2 {
+		t.Fatalf("version = %d, want 2", shares[0].CurrentVersion)
+	}
+}
+
+func TestListSharesVisibility(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	bob := createShareUser(t, d, "bob")
+	devID := seedCatalog(t, d, alice.ID, "sess-a", "dev1", true, "k1", "demo", "sha-1")
+	_, draftID, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDraftReady(draftID, "sha-1", "arch-1", `{"name":"demo","files":[]}`, `[]`, 0, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PublishDraft(draftID, "team", nowMs()); err != nil {
+		t.Fatal(err)
+	}
+
+	// bob（team 可见）看得到，行里带 @发布者用户名
+	bobs, err := d.ListSharesForUser(bob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobs) != 1 || bobs[0].OwnerUsername != "alice" {
+		t.Fatalf("bob sees %+v", bobs)
+	}
+	shareID := bobs[0].ID
+
+	// 开关关掉 → 只剩 alice 自己看得到
+	if err := d.SetShareFlag(shareID, alice.ID, false, ptrBool(false), nil); err != nil {
+		t.Fatal(err)
+	}
+	bobs, err = d.ListSharesForUser(bob.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(bobs) != 0 {
+		t.Fatalf("bob sees %d shares after shared=0, want 0", len(bobs))
+	}
+	alices, err := d.ListSharesForUser(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(alices) != 1 || alices[0].Shared {
+		t.Fatalf("owner must still see own (off) share: %+v", alices)
+	}
+
+	// bob 试图开关 alice 的分享 → 拒绝
+	if err := d.SetShareFlag(shareID, bob.ID, false, ptrBool(true), nil); !errors.Is(err, ErrNotAllowed) {
+		t.Fatalf("non-owner toggle must be rejected, got %v", err)
+	}
+}
+
+func TestJobResultAndExpiry(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	devID := seedCatalog(t, d, alice.ID, "sess-a", "dev1", true, "k1", "demo", "sha-1")
+	jobID, _, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if err := d.SetJobResult(jobID, "ok", `{"status":"ok","detail":"claude,codex"}`); err != nil {
+		t.Fatal(err)
+	}
+	job, err := d.GetJob(jobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job.State != "done" {
+		t.Fatalf("state = %s, want done", job.State)
+	}
+	if !strings.Contains(job.Result, "ok") {
+		t.Fatalf("result = %q", job.Result)
+	}
+
+	// 过期清扫：pending 且 expires_at < now → expired。阈值取真实时间的 8 天后，
+	// 必然晚于指令 7 天的 expires_at；固定时间戳会随真实日期漂移成 flakes。
+	jobID2, _, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ExpireStale(time.Now().Add(8 * 24 * time.Hour).UnixMilli()); err != nil {
+		t.Fatal(err)
+	}
+	job2, err := d.GetJob(jobID2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if job2.State != "expired" {
+		t.Fatalf("state = %s, want expired", job2.State)
+	}
+}
+
+func TestListCatalogMergedFiltersDisabled(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	// catalog 关闭的设备：清单行保留在库里，但归并视图不出现（F9）
+	seedCatalog(t, d, alice.ID, "sess-off", "dev-off", false, "k-off", "offitem", "sha-off")
+	seedCatalog(t, d, alice.ID, "sess-on", "dev-on", true, "k-on", "onitem", "sha-on")
+
+	merged, err := d.ListCatalogMerged(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged) != 1 || merged[0].Name != "onitem" {
+		t.Fatalf("merged = %+v; catalog_enabled=0 must be filtered (F9)", merged)
+	}
+}
+
+// 归并排序确定性（G6）：同设备同名列的顺序必须含 item_key 决胜。
+func TestListCatalogMergedStableOrder(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	devID := seedCatalog(t, d, alice.ID, "sess-a", "dev1", true, "k-b", "same", "sha-b")
+	if err := d.ReplaceCatalog(devID, []CatalogRow{
+		{Kind: share.KindSkill, ItemKey: "k-b", Name: "same", ContentSHA: "sha-b", Meta: `{}`},
+		{Kind: share.KindSkill, ItemKey: "k-a", Name: "same", ContentSHA: "sha-a", Meta: `{}`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	merged, err := d.ListCatalogMerged(alice.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(merged) != 2 || merged[0].ItemKey != "k-a" || merged[1].ItemKey != "k-b" {
+		t.Fatalf("order not deterministic by item_key (G6): %+v", merged)
+	}
+}

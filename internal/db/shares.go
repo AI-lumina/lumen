@@ -4,7 +4,10 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"time"
+
+	"lumen/internal/share"
 )
 
 // devices 与 device_catalog 的读写（设计文档 2026-11-27-lumen-share-design.md §5）。
@@ -236,4 +239,508 @@ func nonNil(s []string) []string {
 		return []string{}
 	}
 	return s
+}
+
+// ---- S2 发布：指令、草稿、版本、可见列表 ----
+
+// ShareCanSeeSQL 是分享资源的唯一可见性谓词（主设计 §6），作用于别名为 s 的
+// shares 表，占位符是 userID。开关开启的 team 分享对全员可见；其余只有发布者
+// 本人可见（含已关闭的——否则无法重新开启）。admin 看不到 private 是有意偏离。
+// 新增查询不得另写条件。
+const ShareCanSeeSQL = `((s.visibility = 'team' AND s.shared = 1) OR s.owner_id = ?)`
+
+// ErrContentUnchanged 表示草稿的 content_sha 与当前版本相同，没有可发布的变化。
+var ErrContentUnchanged = errors.New("share: content unchanged")
+
+// ErrNotAllowed 表示对该对象的操作不被允许（非本人 / 非可见对象）。
+var ErrNotAllowed = errors.New("share: not allowed")
+
+// DraftRow 是草稿的库行投影。
+type DraftRow struct {
+	ID         string
+	OwnerID    string
+	DeviceID   string
+	ItemKey    string
+	Kind       string
+	Name       string
+	State      string
+	ContentSHA *string
+	ArchiveSHA *string
+	Definition *string
+	Secrets    *string
+	Error      string
+}
+
+// JobRow 是指令的库行投影。
+type JobRow struct {
+	ID      string
+	Kind    string
+	ShareID string
+	DraftID string
+	State   string
+	Result  string
+}
+
+// CreatePrepareJob 为（设备, 条目）建 prepare 指令与 pending 草稿。
+// 幂等：同设备同条目已有 pending 草稿时复用（返回既有 job/draft id）。
+// 校验：设备属于 owner；条目在该设备清单里（prepare 要按 item_key 定位文件）。
+// 名字与内容指纹以清单行为准（网页只传 kind/deviceId/itemKey/shareId）。
+func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) (string, string, error) {
+	var devOwner string
+	err := d.QueryRow(`SELECT user_id FROM devices WHERE id = ?`, deviceID).Scan(&devOwner)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && devOwner != ownerID) {
+		return "", "", ErrNotAllowed
+	}
+	if err != nil {
+		return "", "", err
+	}
+	var catName, contentSHA string
+	err = d.QueryRow(`SELECT name, content_sha FROM device_catalog
+		WHERE device_id = ? AND kind = ? AND item_key = ?`, deviceID, kind, itemKey).
+		Scan(&catName, &contentSHA)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", "", fmt.Errorf("share: item not in device catalog: %s", itemKey)
+	}
+	if err != nil {
+		return "", "", err
+	}
+	if shareID != "" {
+		var cnt int
+		if err := d.QueryRow(`SELECT count(*) FROM shares
+			WHERE id = ? AND owner_id = ? AND kind = ? AND name = ?`,
+			shareID, ownerID, kind, catName).Scan(&cnt); err != nil {
+			return "", "", err
+		}
+		if cnt != 1 {
+			return "", "", ErrNotAllowed
+		}
+	}
+	// 复用 pending：同设备同条目的进行中草稿（连同其指令）直接返回
+	var draftID, jobID string
+	err = d.QueryRow(`SELECT id FROM drafts
+		WHERE device_id = ? AND kind = ? AND item_key = ? AND state = 'pending'`,
+		deviceID, kind, itemKey).Scan(&draftID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		// 新建：draft + job 同事务。drafts.share_id 可空（NULL 表示新分享）；
+		// jobs.share_id 是 NOT NULL（无外键），新分享的 prepare 以空串占位。
+		tx, err := d.Begin()
+		if err != nil {
+			return "", "", err
+		}
+		defer tx.Rollback()
+		draftID = NewID()
+		now := time.Now().UnixMilli()
+		if _, err := tx.Exec(`INSERT INTO drafts (id, owner_id, share_id, kind, name, device_id,
+			item_key, content_sha, state, created_at, expires_at)
+			VALUES (?,?,?,?,?,?,?,?, 'pending', ?, ?)`,
+			draftID, ownerID, nilIfEmpty(shareID), kind, catName, deviceID, itemKey, contentSHA,
+			now, now+24*3600*1000); err != nil {
+			return "", "", err
+		}
+		jobID = NewID()
+		if _, err := tx.Exec(`INSERT INTO jobs (id, device_id, user_id, kind, share_id, draft_id,
+			state, created_by, created_at, expires_at)
+			VALUES (?,?,?,?,?,?, 'pending', ?, ?, ?)`,
+			jobID, deviceID, ownerID, "prepare", shareID, draftID, ownerID, now, now+7*24*3600*1000); err != nil {
+			return "", "", err
+		}
+		if err := tx.Commit(); err != nil {
+			return "", "", err
+		}
+		return jobID, draftID, nil
+	case err != nil:
+		return "", "", err
+	}
+	// 已有 pending 草稿：找它的 pending 指令；没有（已被标过期）就补一条
+	err = d.QueryRow(`SELECT id FROM jobs WHERE draft_id = ? AND state = 'pending'`, draftID).Scan(&jobID)
+	if errors.Is(err, sql.ErrNoRows) {
+		jobID = NewID()
+		now := time.Now().UnixMilli()
+		if _, err := d.Exec(`INSERT INTO jobs (id, device_id, user_id, kind, share_id, draft_id,
+			state, created_by, created_at, expires_at)
+			VALUES (?,?,?,?,?,?, 'pending', ?, ?, ?)`,
+			jobID, deviceID, ownerID, "prepare", shareID, draftID, ownerID,
+			now, now+7*24*3600*1000); err != nil {
+			return "", "", err
+		}
+		return jobID, draftID, nil
+	}
+	if err != nil {
+		return "", "", err
+	}
+	return jobID, draftID, nil
+}
+
+// GetDraft 读一份草稿；已消费（删除）/不存在/已过期返回 ErrNotFound。
+func (d *DB) GetDraft(id string) (*DraftRow, error) {
+	row := d.QueryRow(`SELECT id, owner_id, device_id, item_key, kind, name, state,
+		content_sha, archive_sha, definition, secrets, error
+		FROM drafts WHERE id = ? AND expires_at > ?`, id, time.Now().UnixMilli())
+	var r DraftRow
+	var contentSHA, archiveSHA, definition, secrets sql.NullString
+	err := row.Scan(&r.ID, &r.OwnerID, &r.DeviceID, &r.ItemKey, &r.Kind, &r.Name, &r.State,
+		&contentSHA, &archiveSHA, &definition, &secrets, &r.Error)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.ContentSHA, r.ArchiveSHA, r.Definition, r.Secrets =
+		ptrFromNull(contentSHA), ptrFromNull(archiveSHA), ptrFromNull(definition), ptrFromNull(secrets)
+	return &r, nil
+}
+
+// SetDraftReady 设备把草稿置为 ready（内容就绪）。size 与 fileCount 不落库——
+// drafts 表没有对应列（schema 冻结）；share_versions.size 在发布时从 skill
+// manifest 求和得出（见 PublishDraft）。草稿不存在或已消费返回 ErrNotFound。
+func (d *DB) SetDraftReady(id, contentSHA, archiveSHA, definition, secrets string, size, fileCount int64) error {
+	res, err := d.Exec(`UPDATE drafts SET state='ready', content_sha=?, archive_sha=?,
+		definition=?, secrets=? WHERE id=? AND state='pending'`,
+		contentSHA, archiveSHA, definition, secrets, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// SetDraftFailed 设备打包失败：草稿标记 failed 并记录原因。
+func (d *DB) SetDraftFailed(id, errMsg string) error {
+	res, err := d.Exec(`UPDATE drafts SET state='failed', error=? WHERE id=? AND state='pending'`, errMsg, id)
+	if err != nil {
+		return err
+	}
+	if n, _ := res.RowsAffected(); n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+// GetJob 读一条指令。
+func (d *DB) GetJob(id string) (*JobRow, error) {
+	row := d.QueryRow(`SELECT id, kind, share_id, draft_id, state, result FROM jobs WHERE id = ?`, id)
+	var r JobRow
+	var shareID, draftID sql.NullString
+	err := row.Scan(&r.ID, &r.Kind, &shareID, &draftID, &r.State, &r.Result)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	r.ShareID, r.DraftID = shareID.String, draftID.String
+	return &r, nil
+}
+
+// ListPendingJobs 设备取指令：该设备全部 pending 指令（先做过期清扫）。
+func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
+	now := time.Now().UnixMilli()
+	if _, err := d.Exec(`UPDATE jobs SET state='expired' WHERE device_id=? AND state='pending' AND expires_at < ?`, deviceID, now); err != nil {
+		return nil, err
+	}
+	rows, err := d.Query(`SELECT id, kind, share_id, draft_id, state, result FROM jobs
+		WHERE device_id = ? AND state = 'pending' ORDER BY created_at`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []JobRow{}
+	for rows.Next() {
+		var r JobRow
+		var shareID, draftID sql.NullString
+		if err := rows.Scan(&r.ID, &r.Kind, &shareID, &draftID, &r.State, &r.Result); err != nil {
+			return nil, err
+		}
+		r.ShareID, r.DraftID = shareID.String, draftID.String
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetJobResult 记录指令结果：ok/needs_secret/conflict/unsupported → done，failed → failed。
+// 重复回报无副作用（只接受 pending 状态的更新）。
+func (d *DB) SetJobResult(id, status, detail string) error {
+	state := "done"
+	if status == "failed" {
+		state = "failed"
+	}
+	res, err := json.Marshal(share.JobResult{Status: status, Detail: detail})
+	if err != nil {
+		return err
+	}
+	_, err = d.Exec(`UPDATE jobs SET state=?, result=?, done_at=? WHERE id=? AND state='pending'`,
+		state, string(res), time.Now().UnixMilli(), id)
+	return err
+}
+
+// ExpireStale 过期清扫：pending 超过 7 天的指令标 expired，过期的草稿删除。
+func (d *DB) ExpireStale(now int64) error {
+	if _, err := d.Exec(`UPDATE jobs SET state='expired' WHERE state='pending' AND expires_at < ?`, now); err != nil {
+		return err
+	}
+	_, err := d.Exec(`DELETE FROM drafts WHERE state IN ('pending','failed') AND expires_at < ?`, now)
+	return err
+}
+
+// ShareRow 是分享列表行：含发布者用户名（资源库共享列表的 @username，本次新增）。
+type ShareRow struct {
+	ID             string `json:"id"`
+	Kind           string `json:"kind"`
+	Name           string `json:"name"`
+	OwnerID        string `json:"-"`
+	OwnerUsername  string `json:"ownerUsername"`
+	Visibility     string `json:"visibility"`
+	Shared         bool   `json:"shared"`
+	CurrentVersion int    `json:"currentVersion"`
+	CreatedAt      int64  `json:"createdAt"`
+	UpdatedAt      int64  `json:"updatedAt"`
+}
+
+// ListSharesForUser 按 ShareCanSeeSQL 返回我可见的分享（主设计 §6 唯一谓词）。
+func (d *DB) ListSharesForUser(userID string) ([]ShareRow, error) {
+	return d.listShares(userID, "")
+}
+
+// GetShareRow 按 id 读一行（经谓词校验可见性）。
+func (d *DB) GetShareRow(userID, id string) (*ShareRow, error) {
+	rows, err := d.listShares(userID, id)
+	if err != nil {
+		return nil, err
+	}
+	if len(rows) == 0 {
+		return nil, ErrNotFound
+	}
+	return &rows[0], nil
+}
+
+func (d *DB) listShares(userID, id string) ([]ShareRow, error) {
+	q := `SELECT s.id, s.kind, s.name, s.owner_id, u.username, s.visibility, s.shared,
+		s.current_version, s.created_at, s.updated_at
+		FROM shares s JOIN users u ON u.id = s.owner_id
+		WHERE (` + ShareCanSeeSQL + `)`
+	args := []any{userID}
+	if id != "" {
+		q += ` AND s.id = ?`
+		args = append(args, id)
+	}
+	q += ` ORDER BY s.updated_at DESC`
+	rows, err := d.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []ShareRow{}
+	for rows.Next() {
+		var r ShareRow
+		if err := rows.Scan(&r.ID, &r.Kind, &r.Name, &r.OwnerID, &r.OwnerUsername,
+			&r.Visibility, &r.Shared, &r.CurrentVersion, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+// SetShareFlag 更新共享开关与可见性。权限：发布者；或 admin 对 team 分享
+// （主设计 §8）。可见性改动只有发布者能做——admin 的偏离只覆盖"对 team
+// 分享开关"，不覆盖改写别人的可见性（§6）。两个更新同事务：只改了一半的
+// 状态（开关改了、可见性被拒）不是合法终态。
+func (d *DB) SetShareFlag(shareID, callerID string, isAdmin bool, shared *bool, visibility *string) error {
+	var ownerID, visibilityNow string
+	err := d.QueryRow(`SELECT owner_id, visibility FROM shares WHERE id = ?`, shareID).
+		Scan(&ownerID, &visibilityNow)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if ownerID != callerID && !(isAdmin && visibilityNow == "team") {
+		return ErrNotAllowed
+	}
+	if visibility != nil && ownerID != callerID {
+		return ErrNotAllowed
+	}
+	if shared == nil && visibility == nil {
+		return nil
+	}
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	now := time.Now().UnixMilli()
+	if shared != nil {
+		if _, err := tx.Exec(`UPDATE shares SET shared = ?, updated_at = ? WHERE id = ?`,
+			boolToInt(*shared), now, shareID); err != nil {
+			return err
+		}
+	}
+	if visibility != nil {
+		if _, err := tx.Exec(`UPDATE shares SET visibility = ?, updated_at = ? WHERE id = ?`,
+			*visibility, now, shareID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+// PublishDraft 把 ready 草稿发布为分享的新版本（事务）。
+// 校验：草稿 ready；设备清单条目与草稿同名（§7.4，设备把条目改名或删除后
+// 旧草稿拒绝发布）；已有分享且 content_sha 相同 → ErrContentUnchanged。
+// 草稿归属（owner）由 API 层在发布前经 GetDraft 校验，本层以 draftID 为准。
+// 两条出路都消费草稿：发布成功删除；内容没变（无可发布之物）也删除，否则
+// 一份永远发不出去的 ready 草稿会卡住发布动作直到过期。
+func (d *DB) PublishDraft(draftID, visibility string, now int64) error {
+	tx, err := d.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	var ownerID, deviceID, itemKey, kind, name, state string
+	var contentSHA, archiveSHA, definition, secrets sql.NullString
+	err = tx.QueryRow(`SELECT owner_id, device_id, item_key, kind, name, state,
+		content_sha, archive_sha, definition, secrets
+		FROM drafts WHERE id = ?`, draftID).
+		Scan(&ownerID, &deviceID, &itemKey, &kind, &name, &state,
+			&contentSHA, &archiveSHA, &definition, &secrets)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if state != "ready" || !contentSHA.Valid || !definition.Valid {
+		return fmt.Errorf("share: draft %s is not ready", draftID)
+	}
+	if visibility != "team" && visibility != "private" {
+		return fmt.Errorf("share: bad visibility %q", visibility)
+	}
+	// 名字一致性：设备清单条目必须与草稿同名（§7.4）
+	var catName string
+	err = tx.QueryRow(`SELECT name FROM device_catalog
+		WHERE device_id = ? AND kind = ? AND item_key = ?`, deviceID, kind, itemKey).Scan(&catName)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fmt.Errorf("share: device item %s no longer in catalog", itemKey)
+	}
+	if err != nil {
+		return err
+	}
+	if catName != name {
+		return fmt.Errorf("share: device item renamed to %q, expected %q", catName, name)
+	}
+
+	// 找现有分享（同 owner+kind+name）与当前版本的内容指纹
+	var shareID string
+	var currentVersion int
+	err = tx.QueryRow(`SELECT id, current_version FROM shares WHERE owner_id = ? AND kind = ? AND name = ?`,
+		ownerID, kind, name).Scan(&shareID, &currentVersion)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		shareID = NewID()
+		if _, err := tx.Exec(`INSERT INTO shares (id, kind, owner_id, name, visibility, shared,
+			current_version, created_at, updated_at) VALUES (?,?,?,?,?,1,0,?,?)`,
+			shareID, kind, ownerID, name, visibility, now, now); err != nil {
+			return err
+		}
+		currentVersion = 0
+	case err != nil:
+		return err
+	default:
+		var lastSHA string
+		err := tx.QueryRow(`SELECT content_sha FROM share_versions WHERE share_id = ? AND version = ?`,
+			shareID, currentVersion).Scan(&lastSHA)
+		if err != nil {
+			return err
+		}
+		if lastSHA == contentSHA.String {
+			// 内容没变：没有新版本可发布，草稿一并消费
+			if _, err := tx.Exec(`DELETE FROM drafts WHERE id = ?`, draftID); err != nil {
+				return err
+			}
+			if err := tx.Commit(); err != nil {
+				return err
+			}
+			return ErrContentUnchanged
+		}
+	}
+
+	// share_versions 的 archive_sha：skill 从草稿带过来（blobs 主键），MCP 为 NULL
+	var archive any
+	if kind == share.KindSkill && archiveSHA.Valid {
+		archive = archiveSHA.String
+	}
+	// size：skill 从 manifest 的文件尺寸求和（drafts 没有 size 列，schema 冻结）；
+	// MCP 没有包体，记 0。
+	var size int64
+	if kind == share.KindSkill {
+		var m share.SkillManifest
+		if err := json.Unmarshal([]byte(definition.String), &m); err != nil {
+			return fmt.Errorf("share: draft %s definition is not a skill manifest: %w", draftID, err)
+		}
+		size = m.TotalSize()
+	}
+	if _, err := tx.Exec(`INSERT INTO share_versions (share_id, version, content_sha, archive_sha,
+		definition, secrets, size, source_device_id, created_at)
+		SELECT ?, ?, ?, ?, ?, ?, ?, device_id, ? FROM drafts WHERE id = ?`,
+		shareID, currentVersion+1, contentSHA.String, archive, definition.String, secrets.String,
+		size, now, draftID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE shares SET current_version = ?, updated_at = ? WHERE id = ?`,
+		currentVersion+1, now, shareID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM drafts WHERE id = ?`, draftID); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+// ListCatalogMerged 跨设备归并我的清单（资源库「我的」tab 的数据源）。
+// F9：catalog_enabled = 0 的设备不出现。G6：排序含 item_key 决胜（确定性）。
+func (d *DB) ListCatalogMerged(userID string) ([]CatalogEntry, error) {
+	rows, err := d.Query(`SELECT c.device_id, c.kind, c.item_key, c.name, c.content_sha, c.meta, c.updated_at
+		FROM device_catalog c JOIN devices d ON d.id = c.device_id
+		WHERE d.user_id = ? AND d.catalog_enabled = 1
+		ORDER BY c.kind, c.name, c.content_sha, c.device_id, c.item_key`, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []CatalogEntry{}
+	for rows.Next() {
+		var e CatalogEntry
+		if err := rows.Scan(&e.DeviceID, &e.Kind, &e.ItemKey, &e.Name, &e.ContentSHA, &e.Meta, &e.UpdatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func nilIfEmpty(s string) any {
+	if s == "" {
+		return nil
+	}
+	return s
+}
+
+func ptrFromNull(n sql.NullString) *string {
+	if !n.Valid {
+		return nil
+	}
+	return &n.String
+}
+
+func boolToInt(b bool) int {
+	if b {
+		return 1
+	}
+	return 0
 }
