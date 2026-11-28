@@ -431,6 +431,11 @@ export default function Shares() {
               草稿状态加载失败，请刷新重试。
             </p>
           )}
+          {sharesFailed && (
+            <p className="rounded-lg border border-red-900 bg-red-950/50 px-4 py-3 text-sm text-red-300">
+              分享列表加载失败，请刷新重试。
+            </p>
+          )}
 
           {[...catalogByDevice.entries()].map(([deviceId, rows]) => (
             <div key={deviceId} className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
