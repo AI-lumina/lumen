@@ -804,12 +804,13 @@ func (d *DB) ListCatalogMerged(userID string) ([]CatalogEntry, error) {
 // 是打包时的原文（JSON 串）；确认卡本里程碑展示名字、来源设备、状态、密钥槽
 // 名与放弃/发布入口，definition 的完整预览渲染在 S3。
 type DraftListRow struct {
-	ID         string `json:"id"`
-	ShareID    string `json:"shareId"`
-	Kind       string `json:"kind"`
-	Name       string `json:"name"`
-	DeviceID   string `json:"deviceId"`
-	State      string `json:"state"`
+	ID       string `json:"id"`
+	ShareID  string `json:"shareId"`
+	Kind     string `json:"kind"`
+	Name     string `json:"name"`
+	DeviceID string `json:"deviceId"`
+	State    string `json:"state"`
+	// ContentSHA 扫描以保持列序一致；值由 share_versions 承载，草稿卡不展示。
 	ContentSHA string `json:"-"`
 	Definition string `json:"definition,omitempty"`
 	Secrets    string `json:"secrets,omitempty"`

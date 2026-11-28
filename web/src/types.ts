@@ -189,3 +189,31 @@ export interface CatalogView {
   skills: CatalogEntry[];
   mcps: CatalogEntry[];
 }
+
+// GET /api/shares 的行（db.ShareRow 的 JSON 投影；ListSharesForUser 按
+// ShareCanSeeSQL 过滤——含自己的 private 分享）。资源库「共享」tab 与
+// 「我的」tab 的已发布判断共用。
+export interface ShareRow {
+  id: string;
+  kind: "skill" | "mcp";
+  name: string;
+  ownerUsername: string;
+  visibility: string;
+  shared: boolean;
+  currentVersion: number;
+  updatedAt: number;
+}
+
+// GET /api/shares/drafts 的行（db.DraftListRow 的 JSON 投影）。资源库
+// 「我的」tab 的草稿确认卡用；S3 的导入预览可复用 definition/secrets。
+export interface DraftRow {
+  id: string;
+  shareId: string; // 空串 = 新分享的草稿
+  kind: "skill" | "mcp";
+  name: string;
+  deviceId: string;
+  state: "pending" | "ready" | "failed";
+  definition?: string; // 打包时的定义原文（JSON 串），完整预览渲染在 S3
+  secrets?: string; // JSON 数组串：MCP 是槽名清单
+  error?: string;
+}

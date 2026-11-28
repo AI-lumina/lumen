@@ -11,36 +11,18 @@
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { api, fetchMe, type SessionUser } from "../api";
+import { api, ApiError, fetchMe, type SessionUser } from "../api";
 import { formatRelativeTime } from "../lib/format";
-import type { CatalogDeviceRef, CatalogEntry, CatalogView, Device } from "../types";
+import type {
+  CatalogDeviceRef,
+  CatalogEntry,
+  CatalogView,
+  Device,
+  DraftRow,
+  ShareRow,
+} from "../types";
 
 type Tab = "mine" | "shared" | "devices";
-
-// GET /api/shares 的行（db.ShareRow 的 JSON 投影）。
-interface ShareRow {
-  id: string;
-  kind: "skill" | "mcp";
-  name: string;
-  ownerUsername: string;
-  visibility: string;
-  shared: boolean;
-  currentVersion: number;
-  updatedAt: number;
-}
-
-// GET /api/shares/drafts 的行（db.DraftListRow 的 JSON 投影）。
-interface DraftRow {
-  id: string;
-  shareId: string; // 空串 = 新分享的草稿
-  kind: "skill" | "mcp";
-  name: string;
-  deviceId: string;
-  state: "pending" | "ready" | "failed";
-  definition?: string;
-  secrets?: string; // JSON 数组串：MCP 是槽名清单
-  error?: string;
-}
 
 // 归并清单里的一行：kind 来自它在 skills / mcps 哪个数组。
 interface CatalogRow {
@@ -92,6 +74,30 @@ function TabButton({
       {children}
     </button>
   );
+}
+
+// 把操作失败的错误码翻成可读文案（未知码原样透出，便于排查）。映射对齐
+// internal/api/share_handlers.go 的 writeDBErr。
+function describeActionError(err: unknown): string {
+  if (!(err instanceof ApiError)) {
+    return err instanceof Error ? err.message : "操作失败";
+  }
+  switch (err.code) {
+    case "catalog_mismatch":
+      return "设备上的条目已改名或移除，请刷新后重试";
+    case "draft_not_ready":
+      return "草稿还没打包完成（设备尚未上传内容），稍等片刻再试";
+    case "content_unchanged":
+      return "内容与当前版本相同，没有可发布的变化";
+    case "bad_visibility":
+      return "可见性取值非法";
+    case "not_found":
+      return "对象不存在（可能已被删除、发布或移除）";
+    case "not_allowed":
+      return "没有权限执行这个操作";
+    default:
+      return `操作失败（${err.code}）`;
+  }
 }
 
 // secrets 落库是 JSON 数组串；解析失败原样兜底成单元素，不让确认卡崩掉。
@@ -182,9 +188,13 @@ export default function Shares() {
   const [view, setView] = useState<CatalogView | null>(null);
   const [catalogFailed, setCatalogFailed] = useState(false);
   const [devices, setDevices] = useState<Device[]>([]);
+  const [devicesFailed, setDevicesFailed] = useState(false);
   const [shares, setShares] = useState<ShareRow[]>([]);
+  const [sharesFailed, setSharesFailed] = useState(false);
   const [drafts, setDrafts] = useState<DraftRow[]>([]);
+  const [draftsFailed, setDraftsFailed] = useState(false);
   const [busyItem, setBusyItem] = useState<string | null>(null);
+  const [actionError, setActionError] = useState<string | null>(null);
 
   useEffect(() => {
     fetchMe()
@@ -200,16 +210,35 @@ export default function Shares() {
       })
       .catch(() => setCatalogFailed(true));
     api<{ devices: Device[] }>("/api/devices")
-      .then((r) => setDevices(r.devices ?? []))
-      .catch(() => {});
+      .then((r) => {
+        setDevices(r.devices ?? []);
+        setDevicesFailed(false);
+      })
+      .catch(() => setDevicesFailed(true));
     api<{ shares: ShareRow[] }>("/api/shares")
-      .then((r) => setShares(r.shares ?? []))
-      .catch(() => {});
+      .then((r) => {
+        setShares(r.shares ?? []);
+        setSharesFailed(false);
+      })
+      .catch(() => setSharesFailed(true));
     api<{ drafts: DraftRow[] }>("/api/shares/drafts")
-      .then((r) => setDrafts(r.drafts ?? []))
-      .catch(() => {});
+      .then((r) => {
+        setDrafts(r.drafts ?? []);
+        setDraftsFailed(false);
+      })
+      .catch(() => setDraftsFailed(true));
   }
   useEffect(reload, []);
+
+  // 打包中的草稿要等设备的 60s 取指令循环，单次 reload 很少赶上：存在
+  // pending 草稿时每 8s 轮询，reload 里的 setDrafts 换新数组会清理重建
+  // 本 effect，全部非 pending 时清掉。
+  useEffect(() => {
+    if (!drafts.some((d) => d.state === "pending")) return;
+    const t = setInterval(reload, 8000);
+    return () => clearInterval(t);
+    // reload 故意不进依赖：它只调 setState，重建 interval 靠 drafts 新数组触发。
+  }, [drafts]);
 
   const now = Date.now();
   const myShares = shares.filter((s) => s.ownerUsername === me?.username);
@@ -274,7 +303,10 @@ export default function Shares() {
         method: "POST",
         body: JSON.stringify({ kind: row.kind, deviceId: ref.deviceId, itemKey: ref.itemKey }),
       });
+      setActionError(null);
       setTimeout(reload, 1500); // 给设备留一轮取指令 + 上传草稿的时间
+    } catch (err) {
+      setActionError(describeActionError(err));
     } finally {
       setBusyItem(null);
     }
@@ -287,7 +319,10 @@ export default function Shares() {
         method: "PUT",
         body: JSON.stringify({ shared }),
       });
+      setActionError(null);
       setTimeout(reload, 300);
+    } catch (err) {
+      setActionError(describeActionError(err));
     } finally {
       setBusyItem(null);
     }
@@ -300,7 +335,10 @@ export default function Shares() {
         method: "POST",
         body: JSON.stringify({ visibility }),
       });
+      setActionError(null);
       setTimeout(reload, 500);
+    } catch (err) {
+      setActionError(describeActionError(err));
     } finally {
       setBusyItem(null);
     }
@@ -311,7 +349,10 @@ export default function Shares() {
     setBusyItem(d.id);
     try {
       await api(`/api/shares/drafts/${d.id}`, { method: "DELETE" });
+      setActionError(null);
       setTimeout(reload, 500);
+    } catch (err) {
+      setActionError(describeActionError(err));
     } finally {
       setBusyItem(null);
     }
@@ -348,6 +389,12 @@ export default function Shares() {
         </div>
       </div>
 
+      {actionError && (
+        <p className="mb-4 rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
+          {actionError}
+        </p>
+      )}
+
       {tab === "mine" && (
         <div className="space-y-4">
           {drafts.length > 0 && (
@@ -376,7 +423,12 @@ export default function Shares() {
 
           {catalogFailed && (
             <p className="rounded-lg border border-red-900 bg-red-950/50 px-4 py-3 text-sm text-red-300">
-              清单加载失败，请稍后重试。
+              清单加载失败，请刷新重试。
+            </p>
+          )}
+          {draftsFailed && (
+            <p className="rounded-lg border border-red-900 bg-red-950/50 px-4 py-3 text-sm text-red-300">
+              草稿状态加载失败，请刷新重试。
             </p>
           )}
 
@@ -404,10 +456,19 @@ export default function Shares() {
                         <div className="truncate text-xs text-zinc-500">
                           {rowDetail(row, published)}
                         </div>
-                        {(!e.validName || e.nameClash) && (
+                        {!e.validName && (
                           <div className="text-xs text-amber-400">
-                            {!e.validName && "名字含有不能用于分享的字符或形式（会用作目录名）"}
-                            {e.nameClash && "本机另有同名而内容不同的条目，先在本机改名"}
+                            名字含有不能用于分享的字符或形式（会用作目录名）
+                          </div>
+                        )}
+                        {e.nameClash && (
+                          <div className="text-xs text-amber-400">
+                            本机另有同名而内容不同的条目，先在本机改名
+                          </div>
+                        )}
+                        {row.kind === "mcp" && e.hasLeftover && (
+                          <div className="text-xs text-amber-400">
+                            有像密钥、却无法自动处理的值
                           </div>
                         )}
                       </div>
@@ -448,7 +509,12 @@ export default function Shares() {
 
       {tab === "shared" && (
         <div className="space-y-2">
-          {shares.length === 0 && (
+          {sharesFailed && (
+            <p className="rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
+              共享列表加载失败，请刷新重试。
+            </p>
+          )}
+          {!sharesFailed && shares.length === 0 && (
             <p className="text-sm text-zinc-500">团队还没有共享任何 skill 或 MCP。</p>
           )}
           {shares.map((s) => (
@@ -479,6 +545,11 @@ export default function Shares() {
 
       {tab === "devices" && (
         <div className="space-y-2">
+          {devicesFailed && (
+            <p className="rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
+              设备列表加载失败，请刷新重试。
+            </p>
+          )}
           {devices.map((d) => (
             <div
               key={d.id}
@@ -501,7 +572,9 @@ export default function Shares() {
               </div>
             </div>
           ))}
-          {devices.length === 0 && <p className="text-sm text-zinc-500">还没有登记过设备。</p>}
+          {!devicesFailed && devices.length === 0 && (
+            <p className="text-sm text-zinc-500">还没有登记过设备。</p>
+          )}
         </div>
       )}
     </div>
