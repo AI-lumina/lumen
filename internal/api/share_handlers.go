@@ -87,11 +87,12 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	out := make([]share.Job, 0, len(jobs))
 	for _, j := range jobs {
 		out = append(out, share.Job{
-			ID:      j.ID,
-			Kind:    j.Kind,
-			ShareID: j.ShareID,
-			DraftID: j.DraftID,
-			ItemKey: j.ItemKey, // prepare：客户端按它定位本机文件（主设计 §10）
+			ID:         j.ID,
+			Kind:       j.Kind,
+			ShareID:    j.ShareID,
+			DraftID:    j.DraftID,
+			ItemKey:    j.ItemKey,   // prepare：客户端按它定位本机文件（主设计 §10）
+			TargetKind: j.DraftKind, // prepare：打包目标 skill|mcp，客户端按它分流
 		})
 	}
 	writeJSON(w, 200, share.JobsResponse{

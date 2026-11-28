@@ -284,17 +284,19 @@ type DraftRow struct {
 	Error      string
 }
 
-// JobRow 是指令的库行投影。ItemKey 只有 ListPendingJobs 填充（JOIN 草稿取出，
-// prepare 客户端要靠它定位文件）；草稿已被丢弃/消费的指令该列为空串。
+// JobRow 是指令的库行投影。ItemKey 与 DraftKind 只有 ListPendingJobs 填充
+// （JOIN 草稿取出，prepare 客户端要靠它们定位文件并分流打包路径）；草稿已被
+// 丢弃/消费的指令该两列为空串。
 type JobRow struct {
-	ID       string
-	DeviceID string
-	Kind     string
-	ShareID  string
-	DraftID  string
-	State    string
-	Result   string
-	ItemKey  string
+	ID        string
+	DeviceID  string
+	Kind      string
+	ShareID   string
+	DraftID   string
+	State     string
+	Result    string
+	ItemKey   string
+	DraftKind string
 }
 
 // CreatePrepareJob 为（设备, 条目）建 prepare 指令与 pending 草稿。
@@ -473,7 +475,7 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 		return nil, err
 	}
 	rows, err := d.Query(`SELECT j.id, j.device_id, j.kind, j.share_id, j.draft_id, j.state, j.result,
-		COALESCE(d.item_key, '') AS item_key
+		COALESCE(d.item_key, '') AS item_key, COALESCE(d.kind, '') AS draft_kind
 		FROM jobs j LEFT JOIN drafts d ON d.id = j.draft_id
 		WHERE j.device_id = ? AND j.state = 'pending' ORDER BY j.created_at`, deviceID)
 	if err != nil {
@@ -484,7 +486,7 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	for rows.Next() {
 		var r JobRow
 		var shareID, draftID sql.NullString
-		if err := rows.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &draftID, &r.State, &r.Result, &r.ItemKey); err != nil {
+		if err := rows.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &draftID, &r.State, &r.Result, &r.ItemKey, &r.DraftKind); err != nil {
 			return nil, err
 		}
 		r.ShareID, r.DraftID = shareID.String, draftID.String

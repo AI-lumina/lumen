@@ -57,7 +57,7 @@ func TestPrepareDraftFromSkillDir(t *testing.T) {
 	}
 
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j1", Kind: "prepare", DraftID: "d1", ItemKey: dir}
+	job := share.Job{ID: "j1", Kind: "prepare", DraftID: "d1", ItemKey: dir, TargetKind: share.KindSkill}
 	status, detail, err := s.runPrepare(context.Background(), job, agents)
 	if err != nil {
 		t.Fatal(err)
@@ -99,7 +99,7 @@ func TestPrepareDraftBlocksOnSecret(t *testing.T) {
 		t.Fatal(err)
 	}
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j2", Kind: "prepare", DraftID: "d2", ItemKey: dir}
+	job := share.Job{ID: "j2", Kind: "prepare", DraftID: "d2", ItemKey: dir, TargetKind: share.KindSkill}
 	status, detail, err := s.runPrepare(context.Background(), job, agents)
 	if err != nil {
 		t.Fatal(err)
@@ -202,7 +202,7 @@ func TestPrepareMCPFromCodexConfig(t *testing.T) {
 	agents := codexMCPFixture(t, githubTOML)
 	srv, captured := captureDraftServer(t)
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j3", Kind: "prepare", DraftID: "d3", ItemKey: "mcp/codex/github"}
+	job := share.Job{ID: "j3", Kind: "prepare", DraftID: "d3", ItemKey: "codex/github", TargetKind: share.KindMCP}
 	status, detail, err := s.runPrepare(context.Background(), job, agents)
 	if err != nil {
 		t.Fatal(err)
@@ -235,7 +235,7 @@ args = ["--note", "sk-ant-abcdefghijklmnopqrst"]
 `)
 	srv, captured := captureDraftServer(t)
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j4", Kind: "prepare", DraftID: "d4", ItemKey: "mcp/codex/leaky"}
+	job := share.Job{ID: "j4", Kind: "prepare", DraftID: "d4", ItemKey: "codex/leaky", TargetKind: share.KindMCP}
 	status, detail, err := s.runPrepare(context.Background(), job, agents)
 	if err != nil {
 		t.Fatal(err)
@@ -255,7 +255,7 @@ command = "x"
 `)
 	srv, captured := captureDraftServer(t)
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j7", Kind: "prepare", DraftID: "d7", ItemKey: "mcp/codex/sk-ant-abcdefghijklmnopqrst"}
+	job := share.Job{ID: "j7", Kind: "prepare", DraftID: "d7", ItemKey: "codex/sk-ant-abcdefghijklmnopqrst", TargetKind: share.KindMCP}
 	status, detail, err := s.runPrepare(context.Background(), job, agents)
 	if err != nil {
 		t.Fatal(err)
@@ -305,11 +305,11 @@ func TestPrepareDraftMultipartFields(t *testing.T) {
 	srv, captured := captureDraftServer(t)
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
 
-	job := share.Job{ID: "j5", Kind: "prepare", DraftID: "d5", ItemKey: dir}
+	job := share.Job{ID: "j5", Kind: "prepare", DraftID: "d5", ItemKey: dir, TargetKind: share.KindSkill}
 	if status, detail, err := s.runPrepare(context.Background(), job, agents); err != nil || status != "ok" {
 		t.Fatalf("skill prepare = %s/%v（detail %s）", status, err, detail)
 	}
-	jobMCP := share.Job{ID: "j6", Kind: "prepare", DraftID: "d6", ItemKey: "mcp/codex/github"}
+	jobMCP := share.Job{ID: "j6", Kind: "prepare", DraftID: "d6", ItemKey: "codex/github", TargetKind: share.KindMCP}
 	if status, detail, err := s.runPrepare(context.Background(), jobMCP, mcpAgents); err != nil || status != "ok" {
 		t.Fatalf("mcp prepare = %s/%v（detail %s）", status, err, detail)
 	}
@@ -354,6 +354,25 @@ func TestPrepareAbandonedDraft(t *testing.T) {
 	}
 }
 
+// 缺 TargetKind 的指令（旧服务端或坏指令）：终态失败而不是按 itemKey 形状
+// 猜测去重试——冒烟抓到的 bug 就是两端形状约定不一致。
+func TestPrepareMissingTargetKind(t *testing.T) {
+	_, agents := skillFixture(t)
+	srv, captured := captureDraftServer(t)
+	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
+	job := share.Job{ID: "j10", Kind: "prepare", DraftID: "d10", ItemKey: "codex/github"}
+	status, detail, err := s.runPrepare(context.Background(), job, agents)
+	if err != nil {
+		t.Fatalf("缺 TargetKind 应是 failed 终态，不是环境错误：%v", err)
+	}
+	if status != "failed" || detail == "" {
+		t.Fatalf("status = %s detail = %s; want failed with detail", status, detail)
+	}
+	if reqs := captured(); len(reqs) != 0 {
+		t.Fatalf("不应有任何上传：%d", len(reqs))
+	}
+}
+
 // 服务端 4xx（这里模拟草稿已消费的 409）是终态：failed + 服务端拒绝明细，
 // 而不是环境错误去重试。5xx 才留在环境级（runPrepare 返回 err）。
 func TestPrepareUploadRejected(t *testing.T) {
@@ -364,7 +383,7 @@ func TestPrepareUploadRejected(t *testing.T) {
 	}))
 	defer srv.Close()
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j9", Kind: "prepare", DraftID: "d9", ItemKey: dir}
+	job := share.Job{ID: "j9", Kind: "prepare", DraftID: "d9", ItemKey: dir, TargetKind: share.KindSkill}
 	status, detail, err := s.runPrepare(context.Background(), job, agents)
 	if err != nil {
 		t.Fatalf("4xx 应是 failed 终态，不是环境错误：%v", err)

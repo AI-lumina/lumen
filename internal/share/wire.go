@@ -75,7 +75,11 @@ type Job struct {
 	Version int    `json:"version,omitempty"`
 	DraftID string `json:"draftId,omitempty"`
 	ItemKey string `json:"itemKey,omitempty"` // prepare：设备上的真实路径或 <agent>/<name>
-	Reason  string `json:"reason,omitempty"`  // uninstall：user 或 revoked
+	// TargetKind 是 prepare 的打包目标（skill|mcp，取自草稿行）：客户端按它
+	// 分流打包路径，不从 itemKey 形状猜——冒烟发现两边的隐式约定不一致
+	// （扫描端 <agent>/<name>，打包端 mcp/<agent>/<name>），MCP prepare 全挂。
+	TargetKind string `json:"targetKind,omitempty"`
+	Reason     string `json:"reason,omitempty"` // uninstall：user 或 revoked
 }
 
 // ShareRef 指向一个分享。

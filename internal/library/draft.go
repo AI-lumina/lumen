@@ -46,11 +46,15 @@ func (s *Syncer) runPrepare(ctx context.Context, job share.Job, agents agentcfg.
 		return "failed", "草稿已被放弃，无法打包", nil
 	case strings.ContainsRune(job.ItemKey, 0):
 		return "", "", fmt.Errorf("bad item_key")
-	}
-	if strings.HasPrefix(job.ItemKey, "mcp/") {
+	case job.TargetKind == share.KindMCP:
 		return s.prepareMCP(ctx, job, agents)
+	case job.TargetKind == share.KindSkill:
+		return s.prepareSkill(ctx, job, agents)
+	default:
+		// 服务端总会带 TargetKind（草稿行必有 kind）；空值只可能是旧服务端
+		// 或坏指令——重试不会变好，终态失败而不是无限重试。
+		return "failed", fmt.Sprintf("指令缺少打包目标（targetKind=%q）", job.TargetKind), nil
 	}
-	return s.prepareSkill(ctx, job, agents)
 }
 
 // prepareSkill 打包一个 skill 目录：读文件（排除规则与扫描同源）→ 逐文件
@@ -172,11 +176,11 @@ type blockedErr struct{ detail string }
 func (e blockedErr) Error() string { return "blocked: " + e.detail }
 
 // prepareMCP 打包一个 MCP 条目：读原始定义 → 提取密钥槽 → leftover 阻断 → 上传。
-// item_key = <agent>/<name>；从该 agent 的配置读出的是原始值版本。
+// item_key = <agent>/<name>（与扫描端一致）；从该 agent 的配置读出的是原始值版本。
 func (s *Syncer) prepareMCP(ctx context.Context, job share.Job, agents agentcfg.Config) (string, string, error) {
-	agent, name, found := strings.Cut(strings.TrimPrefix(job.ItemKey, "mcp/"), "/")
-	if !found {
-		return "", "", fmt.Errorf("bad mcp item_key %q", job.ItemKey)
+	agent, name, found := strings.Cut(job.ItemKey, "/")
+	if !found || name == "" {
+		return "failed", fmt.Sprintf("坏掉的 MCP item_key：%q", job.ItemKey), nil
 	}
 	if !slices.Contains(share.SupportedAgents, agent) {
 		return "failed", "不支持的 agent：" + agent, nil

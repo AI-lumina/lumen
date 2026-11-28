@@ -392,9 +392,10 @@ func TestDeviceInstallsStateCheck(t *testing.T) {
 	}
 }
 
-// ListPendingJobs 的 item_key 经 LEFT JOIN 从草稿带出（Task 6，prepare 客户端
-// 靠它定位文件）；草稿被丢弃后 draft_id 置空，item_key 必须归一成空串而不是
-// 让 NULL 卡死扫描——否则用户丢弃草稿后设备的取指令端点会 500 到指令过期。
+// ListPendingJobs 的 item_key 与草稿 kind 经 LEFT JOIN 从草稿带出（Task 6，
+// prepare 客户端靠 item_key 定位文件、靠 kind 分流打包路径）；草稿被丢弃后
+// draft_id 置空，两列必须归一成空串而不是让 NULL 卡死扫描——否则用户丢弃草稿
+// 后设备的取指令端点会 500 到指令过期。
 func TestListPendingJobsItemKey(t *testing.T) {
 	d := openShareTestDB(t)
 	alice := createShareUser(t, d, "alice")
@@ -419,6 +420,9 @@ func TestListPendingJobsItemKey(t *testing.T) {
 	if len(jobs) != 1 || jobs[0].ID != jobID || jobs[0].DraftID != draftID || jobs[0].ItemKey != "k1" {
 		t.Fatalf("jobs = %+v; want one job with item_key k1", jobs)
 	}
+	if jobs[0].DraftKind != share.KindSkill {
+		t.Fatalf("jobs[0].DraftKind = %q; want %q", jobs[0].DraftKind, share.KindSkill)
+	}
 	// 丢弃草稿：指令仍 pending，item_key 空串
 	if err := d.DeleteDraft(draftID); err != nil {
 		t.Fatal(err)
@@ -429,5 +433,8 @@ func TestListPendingJobsItemKey(t *testing.T) {
 	}
 	if len(after) != 1 || after[0].ItemKey != "" {
 		t.Fatalf("丢弃草稿后 jobs = %+v; want item_key 归一为空串", after)
+	}
+	if after[0].DraftKind != "" {
+		t.Fatalf("丢弃草稿后 DraftKind = %q; want 空串", after[0].DraftKind)
 	}
 }
