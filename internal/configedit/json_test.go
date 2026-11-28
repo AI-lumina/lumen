@@ -150,3 +150,96 @@ func TestJSONRefusesInvalidInput(t *testing.T) {
 		t.Fatal("want error on invalid input")
 	}
 }
+
+func TestSetJSONMemberRejectsInvalidValue(t *testing.T) {
+	// jsonGate：value 字节非法必须拒绝，不产出坏文件
+	if _, err := SetJSONMember([]byte(sampleClaude), "mcpServers", "x", []byte("{")); err == nil {
+		t.Fatal("want error on invalid value bytes")
+	}
+}
+
+func TestSetJSONMemberBytePreservation(t *testing.T) {
+	// 字节级保格式：插入只加目标成员的字节，其余（缩进、顺序、换行）原样
+	raw := "{\n  \"a\": 1,\n  \"mcpServers\": {\n    \"old\": true\n  },\n  \"z\": 2\n}\n"
+	out, err := SetJSONMember([]byte(raw), "mcpServers", "new", []byte(`1`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "{\n  \"a\": 1,\n  \"mcpServers\": {\"new\":1,\n    \"old\": true\n  },\n  \"z\": 2\n}\n"
+	if string(out) != want {
+		t.Fatalf("got:\n%q\nwant:\n%q", out, want)
+	}
+}
+
+func TestJSONScannerStringAdversarial(t *testing.T) {
+	// 字符串里含结构字符、转义引号、\u 代理对、多字节 UTF-8：结构定位不受干扰，
+	// 替换/删除只动目标成员的字节。
+	raw := `{
+  "a{}\":\"b": "v}alue",
+  "key\ud83d\ude00": "值}",
+  "mcpServers": {
+    "x": {"deep\":}": ["\"}]"]}
+  },
+  "tail": 1
+}
+`
+	out, err := SetJSONMember([]byte(raw), "mcpServers", "x", []byte(`{"command":"c"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	wantSet := `{
+  "a{}\":\"b": "v}alue",
+  "key\ud83d\ude00": "值}",
+  "mcpServers": {
+    "x":{"command":"c"}
+  },
+  "tail": 1
+}
+`
+	if string(out) != wantSet {
+		t.Fatalf("set got:\n%q\nwant:\n%q", out, wantSet)
+	}
+	out2, changed, err := DelJSONMember([]byte(raw), "mcpServers", "x")
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	// 删的是成员字节本身；KeyStart 之前的缩进（4 空格）与换行留在原地
+	wantDel := "{\n" +
+		"  \"a{}\\\":\\\"b\": \"v}alue\",\n" +
+		"  \"key\\ud83d\\ude00\": \"值}\",\n" +
+		"  \"mcpServers\": {\n" +
+		"    \n" +
+		"  },\n" +
+		"  \"tail\": 1\n" +
+		"}\n"
+	if string(out2) != wantDel {
+		t.Fatalf("del got:\n%q\nwant:\n%q", out2, wantDel)
+	}
+}
+
+func TestDelJSONMemberCommaCleanup(t *testing.T) {
+	// 中间成员：连同它后面的逗号一起删
+	out, changed, err := DelJSONMember([]byte(`{"mcpServers":{"a":1,"b":2},"keep":true}`), "mcpServers", "a")
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if want := `{"mcpServers":{"b":2},"keep":true}`; string(out) != want {
+		t.Fatalf("got %s, want %s", out, want)
+	}
+	// 最后成员：连同它前面的逗号一起删
+	out, changed, err = DelJSONMember([]byte(`{"a":1,"mcpServers":{"b":1,"only":2},"keep":true}`), "mcpServers", "only")
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if want := `{"a":1,"mcpServers":{"b":1},"keep":true}`; string(out) != want {
+		t.Fatalf("got %s, want %s", out, want)
+	}
+	// 目标表是顶层最后一个成员、其唯一成员被删：表外的逗号不受影响
+	out, changed, err = DelJSONMember([]byte(`{"a":1,"mcpServers":{"only":1}}`), "mcpServers", "only")
+	if err != nil || !changed {
+		t.Fatalf("changed=%v err=%v", changed, err)
+	}
+	if want := `{"a":1,"mcpServers":{}}`; string(out) != want {
+		t.Fatalf("got %s, want %s", out, want)
+	}
+}

@@ -131,3 +131,76 @@ func TestTOMLQuoteString(t *testing.T) {
 		t.Fatalf("got %s", got)
 	}
 }
+
+func TestSetTOMLTableEOFAndTightLines(t *testing.T) {
+	// 目标表是文件最后一个表（块到 EOF，无尾换行）
+	raw := "[first]\nz = 1\n\n[mcp_servers.a]\nx = 1"
+	out, err := SetTOMLTable([]byte(raw), []string{"mcp_servers", "a"}, []string{`[mcp_servers.a]`, `x = 9`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "[first]\nz = 1\n\n[mcp_servers.a]\nx = 9"; string(out) != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+	// 目标表前面无空行、下一个表头紧贴其后
+	raw2 := "[mcp_servers.a]\nx = 1\n[next]\ny = 2\n"
+	out2, err := SetTOMLTable([]byte(raw2), []string{"mcp_servers", "a"}, []string{`[mcp_servers.a]`, `x = 9`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := "[mcp_servers.a]\nx = 9\n[next]\ny = 2\n"; string(out2) != want {
+		t.Fatalf("got %q, want %q", out2, want)
+	}
+}
+
+func TestSetTOMLTableBytePreservation(t *testing.T) {
+	// 字节级保格式：块外（前导注释、空行、后续表）原样。表块按"表头到下一个
+	// 表头之前"取界——块尾的空行与注释属于块、随替换一起消失（计划语义）。
+	raw := "# top\nmodel = \"gpt-5\"\n\n[mcp_servers.a]\nx = 1\n\n# tail comment\n[other]\ny = 2\n"
+	out, err := SetTOMLTable([]byte(raw), []string{"mcp_servers", "a"}, []string{`[mcp_servers.a]`, `x = 9`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "# top\nmodel = \"gpt-5\"\n\n[mcp_servers.a]\nx = 9\n[other]\ny = 2\n"
+	if string(out) != want {
+		t.Fatalf("got %q, want %q", out, want)
+	}
+}
+
+func TestTOMLValueWithBracket(t *testing.T) {
+	// 字符串值里的 ']' 不是表头，不影响定位
+	raw := "[mcp_servers.a]\ncmd = \"a]b\"\n\n[next]\nz = 1\n"
+	out, err := SetTOMLTable([]byte(raw), []string{"mcp_servers", "a"}, []string{`[mcp_servers.a]`, `cmd = "c"`})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var cfg map[string]any
+	if err := toml.Unmarshal(out, &cfg); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(out), "[next]") || !strings.Contains(string(out), "z = 1") {
+		t.Fatalf("other content disturbed:\n%s", out)
+	}
+}
+
+func TestSetTOMLTableRejectsInvalidLines(t *testing.T) {
+	// 出口门禁：替换进来的行非法（缺 =）必须报错，不能写出去
+	raw := "[mcp_servers.a]\nx = 1\n"
+	if _, err := SetTOMLTable([]byte(raw), []string{"mcp_servers", "a"},
+		[]string{`[mcp_servers.a]`, `no_equals_here`}); err == nil {
+		t.Fatal("want error on invalid lines")
+	}
+}
+
+func TestTOMLRefusesWhenScanAmbiguous(t *testing.T) {
+	// 多行字符串里混入表头样式的行：行级扫描会误定界，编辑产出不合法 →
+	// 出口门禁必须拒绝（扫描器局限的最后防线，不产出坏文件）
+	raw := "[mcp_servers.a]\ndesc = \"\"\"\nline\n[mcp_servers.b]\nend\"\"\"\nx = 1\n"
+	if _, err := SetTOMLTable([]byte(raw), []string{"mcp_servers", "a"},
+		[]string{`[mcp_servers.a]`, `command = "c"`}); err == nil {
+		t.Fatal("want refusal on ambiguous block")
+	}
+	if _, _, err := DelTOMLTable([]byte(raw), []string{"mcp_servers", "a"}); err == nil {
+		t.Fatal("want refusal on ambiguous delete")
+	}
+}
