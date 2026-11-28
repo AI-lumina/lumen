@@ -18,6 +18,7 @@ import (
 )
 
 // MaxArchiveBytes 是 skill 包的上传上限（主设计 §8：下载上限 20MB，同值）。
+// 发布侧解压上限同样 20MB；§7.6 的 100MB 是安装侧闸门，两者是不同阶段的防线。
 const MaxArchiveBytes = 20 << 20
 
 // MaxArchiveFiles 是包内文件数上限。
@@ -35,9 +36,10 @@ func BuildArchive(files map[string][]byte, executable map[string]bool) ([]byte, 
 	paths := make([]string, 0, len(files))
 	for p := range files {
 		p = strings.TrimSuffix(p, "/")
-		if !strings.HasPrefix(p, "/") && !strings.Contains(p, "..") {
-			paths = append(paths, p)
+		if strings.HasPrefix(p, "/") || strings.Contains(p, "..") {
+			return nil, fmt.Errorf("路径不安全：%s", p)
 		}
+		paths = append(paths, p)
 	}
 	// 排序是规范化的一部分：顺序不依赖 map 遍历。
 	sort.Strings(paths)
@@ -117,14 +119,16 @@ func InspectArchive(data []byte) ([]ArchiveEntry, error) {
 		if len(out) >= MaxArchiveFiles {
 			return nil, fmt.Errorf("文件数超过上限 %d", MaxArchiveFiles)
 		}
-		body, err := io.ReadAll(tr)
+		// 每条目限流读取：单条目永远不可能超过剩余配额，否则立即拒绝。
+		// 不能先全量缓冲再查总量——恶意包可以声明 200MB 的条目把内存放大百倍。
+		body, err := io.ReadAll(io.LimitReader(tr, MaxArchiveBytes-total+1))
 		if err != nil {
 			return nil, fmt.Errorf("读 %s：%w", name, err)
 		}
-		total += int64(len(body))
-		if total > MaxArchiveBytes {
+		if int64(len(body)) > MaxArchiveBytes-total {
 			return nil, fmt.Errorf("解包后总量超过上限 %d 字节", MaxArchiveBytes)
 		}
+		total += int64(len(body))
 		sum := sha256.Sum256(body)
 		out = append(out, ArchiveEntry{
 			Path:       name,

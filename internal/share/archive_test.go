@@ -1,6 +1,9 @@
 package share
 
 import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
 	"strings"
 	"testing"
 )
@@ -67,5 +70,25 @@ func TestInspectArchiveRejectsOversize(t *testing.T) {
 	_, err := InspectArchive(data)
 	if err == nil || !strings.Contains(err.Error(), "上限") {
 		t.Fatalf("want oversize rejected, got %v", err)
+	}
+}
+
+func TestInspectArchiveRejectionBranches(t *testing.T) {
+	// 非 gzip
+	if _, err := InspectArchive([]byte("not a gzip")); err == nil || !strings.Contains(err.Error(), "gzip") {
+		t.Fatalf("non-gzip: %v", err)
+	}
+	// 空 tar（只有结束块）
+	var empty bytes.Buffer
+	gz := gzip.NewWriter(&empty)
+	tw := tar.NewWriter(gz)
+	tw.Close()
+	gz.Close()
+	if _, err := InspectArchive(empty.Bytes()); err == nil || !strings.Contains(err.Error(), "空包") {
+		t.Fatalf("empty tar: %v", err)
+	}
+	// 压缩后的外部上限：>20MB 的非 gzip 字节
+	if _, err := InspectArchive(make([]byte, MaxArchiveBytes+1)); err == nil || !strings.Contains(err.Error(), "包大小") {
+		t.Fatalf("compressed cap: %v", err)
 	}
 }
