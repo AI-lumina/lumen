@@ -486,11 +486,13 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	return out, rows.Err()
 }
 
-// SetJobResult 记录指令结果：ok/needs_secret/conflict/unsupported → done，failed → failed。
-// 重复回报无副作用（只接受 pending 状态的更新）。
+// SetJobResult 记录指令结果：share.JobStatuses（§7.5，状态白名单唯一来源）里
+// 只有 failed 落 failed 终态，其余合法状态都落 done；白名单外的值不该到达
+// 这里（API 层已拦），万一到达防御性也落 failed——未知结果不能记成成功。
+// S3 若再加状态，本函数无需改动。重复回报无副作用（只接受 pending 的更新）。
 func (d *DB) SetJobResult(id, status, detail string) error {
 	state := "done"
-	if status == "failed" {
+	if status == "failed" || !share.ValidJobStatus(status) {
 		state = "failed"
 	}
 	res, err := json.Marshal(share.JobResult{Status: status, Detail: detail})

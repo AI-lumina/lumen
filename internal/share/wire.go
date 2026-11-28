@@ -1,5 +1,7 @@
 package share
 
+import "slices"
+
 // 设备与清单的 wire 类型（设计文档 §5、§7.2、§7.5、§8）。
 
 // DeviceInfo 是登记设备时报上来的信息（POST /api/device/register）。
@@ -61,8 +63,8 @@ func (r CatalogReport) SHA() string {
 	return sha256Hex(b)
 }
 
-// 指令（GET /api/device/jobs 的响应）。设备与清单这个里程碑里服务端只返回
-// 空列表，类型一次定义好，后面的里程碑不再改。
+// 指令（GET /api/device/jobs 的响应）。S2 起返回 pending 的 prepare 指令；
+// Revoked/Updates 在 S3 之前保持为空。类型一次定义好，后面的里程碑不再改。
 
 // Job 是服务端下发给设备的一条指令。只带分享的 ID 与版本号，不带内容。
 type Job struct {
@@ -95,8 +97,14 @@ type JobsResponse struct {
 }
 
 // JobResult 是设备回报的指令结果（POST /api/device/jobs/{id}/result）。
-// Status 取值见主设计 §7.5：ok / needs_secret / conflict / unsupported / failed。
+// Status 取值见主设计 §7.5，合法性以 JobStatuses 为准。
 type JobResult struct {
 	Status string `json:"status"`
 	Detail string `json:"detail,omitempty"`
 }
+
+// JobStatuses 是设备可回报的合法结果状态（主设计 §7.5）。
+var JobStatuses = []string{"ok", "needs_secret", "conflict", "unsupported", "failed"}
+
+// ValidJobStatus 报告 status 是否合法。
+func ValidJobStatus(s string) bool { return slices.Contains(JobStatuses, s) }

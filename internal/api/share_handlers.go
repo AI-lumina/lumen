@@ -102,8 +102,8 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 
 // handleJobResult 设备回报指令结果（POST /api/device/jobs/{id}/result，只认
 // Bearer）。重复回报无副作用（DB 层只接受 pending 状态的更新）。
-// 只有设备所有者可回报：SessionHashFrom 定位设备 → 校验指令属于它——别人的
-// 指令 ID 不给 404（存在性不泄露），直接 403。
+// 只有指令所属的设备可回报：SessionHashFrom 定位设备 → 校验指令属于它；
+// 别人的指令与不存在的指令都 404，不泄露存在性（与 ownedDevice 同一语义）。
 func (s *Server) handleJobResult(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
 	if !ok {
@@ -116,14 +116,12 @@ func (s *Server) handleJobResult(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if job.DeviceID != dev.ID {
-		writeErr(w, 403, "not_allowed")
+		writeErr(w, 404, "not_found")
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var in share.JobResult
-	if err := json.NewDecoder(r.Body).Decode(&in); err != nil ||
-		(in.Status != "ok" && in.Status != "needs_secret" &&
-			in.Status != "conflict" && in.Status != "unsupported" && in.Status != "failed") {
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || !share.ValidJobStatus(in.Status) {
 		writeErr(w, 400, "bad_request")
 		return
 	}

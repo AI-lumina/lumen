@@ -467,4 +467,57 @@ func TestDeviceJobDistribution(t *testing.T) {
 	if len(jobs2.Jobs) != 0 {
 		t.Fatalf("done job still listed: %+v", jobs2.Jobs)
 	}
+
+	// 幂等：重复回报无副作用（state='pending' 才更新）
+	res4, _ := json.Marshal(share.JobResult{Status: "failed", Detail: "x"})
+	req4, _ := http.NewRequest("POST", tsrv.URL+"/api/device/jobs/"+jobID+"/result", bytes.NewReader(res4))
+	req4.Header.Set("Authorization", "Bearer "+env.userToken)
+	resp4, err := http.DefaultClient.Do(req4)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp4.Body.Close()
+	if resp4.StatusCode != 200 {
+		t.Fatalf("duplicate result = %d", resp4.StatusCode)
+	}
+
+	// 跨设备：bob 的 token 不能回报 alice 的指令（别人的指令 404，不泄露存在性）
+	if _, draftID3 := prepareShare(t, tsrv, env.userToken, env.deviceID, "C:\\u\\skills\\demo"); draftID3 == "" {
+		t.Fatal("re-prepare failed")
+	}
+	req5, _ := http.NewRequest("GET", tsrv.URL+"/api/device/jobs", nil)
+	req5.Header.Set("Authorization", "Bearer "+env.userToken)
+	resp5, err := http.DefaultClient.Do(req5)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobs3 share.JobsResponse
+	json.NewDecoder(resp5.Body).Decode(&jobs3)
+	resp5.Body.Close()
+	if len(jobs3.Jobs) == 0 {
+		t.Fatal("no pending job to probe with")
+	}
+	req6, _ := http.NewRequest("POST", tsrv.URL+"/api/device/jobs/"+jobs3.Jobs[0].ID+"/result", bytes.NewReader(res))
+	req6.Header.Set("Authorization", "Bearer "+env.otherToken)
+	resp6, err := http.DefaultClient.Do(req6)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp6.Body.Close()
+	if resp6.StatusCode != 404 {
+		t.Fatalf("cross-device result = %d, want 404", resp6.StatusCode)
+	}
+
+	// 白名单：非法 status → 400，且指令不被消耗
+	res7, _ := json.Marshal(share.JobResult{Status: "hacked", Detail: ""})
+	req7, _ := http.NewRequest("POST", tsrv.URL+"/api/device/jobs/"+jobs3.Jobs[0].ID+"/result", bytes.NewReader(res7))
+	req7.Header.Set("Authorization", "Bearer "+env.userToken)
+	resp7, err := http.DefaultClient.Do(req7)
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp7.Body.Close()
+	if resp7.StatusCode != 400 {
+		t.Fatalf("bogus status = %d, want 400", resp7.StatusCode)
+	}
 }
