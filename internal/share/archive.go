@@ -1,0 +1,142 @@
+// skill 包的构建与检验（设计文档 §7.3）：tar.gz，规范化（路径排序、固定
+// mtime/uid/gid、mode 按清单），相同内容必得相同的包。构建在客户端，检验在
+// 服务端，两者共用本文件。
+package share
+
+import (
+	"archive/tar"
+	"bytes"
+	"compress/gzip"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"sort"
+	"strings"
+	"time"
+)
+
+// MaxArchiveBytes 是 skill 包的上传上限（主设计 §8：下载上限 20MB，同值）。
+const MaxArchiveBytes = 20 << 20
+
+// MaxArchiveFiles 是包内文件数上限。
+const MaxArchiveFiles = 5000
+
+// archiveTime 是规范化的固定时间戳：包字节只由内容决定。
+var archiveTime = time.Unix(0, 0)
+
+// BuildArchive 把内存中的文件集打成规范化的 tar.gz。executable 记录哪些路径
+// 在清单里带可执行位（Windows 上由扩展名推断，见 ExecutableByExt）。
+func BuildArchive(files map[string][]byte, executable map[string]bool) ([]byte, error) {
+	if len(files) == 0 {
+		return nil, errors.New("空文件集")
+	}
+	paths := make([]string, 0, len(files))
+	for p := range files {
+		p = strings.TrimSuffix(p, "/")
+		if !strings.HasPrefix(p, "/") && !strings.Contains(p, "..") {
+			paths = append(paths, p)
+		}
+	}
+	// 排序是规范化的一部分：顺序不依赖 map 遍历。
+	sort.Strings(paths)
+
+	var buf bytes.Buffer
+	gz := gzip.NewWriter(&buf)
+	tw := tar.NewWriter(gz)
+	for _, p := range paths {
+		body := files[p]
+		mode := int64(0o644)
+		if executable[p] {
+			mode = 0o755
+		}
+		hdr := &tar.Header{
+			Name:     p,
+			Mode:     mode,
+			Size:     int64(len(body)),
+			ModTime:  archiveTime,
+			Uid:      0,
+			Gid:      0,
+			Uname:    "",
+			Gname:    "",
+			Typeflag: tar.TypeReg,
+		}
+		if err := tw.WriteHeader(hdr); err != nil {
+			return nil, err
+		}
+		if _, err := tw.Write(body); err != nil {
+			return nil, err
+		}
+	}
+	if err := tw.Close(); err != nil {
+		return nil, err
+	}
+	if err := gz.Close(); err != nil {
+		return nil, err
+	}
+	return buf.Bytes(), nil
+}
+
+// ArchiveEntry 是检验后的包内条目。
+type ArchiveEntry struct {
+	Path       string
+	SHA256     string
+	Size       int64
+	Executable bool
+}
+
+// InspectArchive 解析并检验一个 skill 包：只允许普通文件、相对安全路径，
+// 总量与文件数不超上限。返回按路径排序的条目（含每个文件的 sha256）。
+func InspectArchive(data []byte) ([]ArchiveEntry, error) {
+	if len(data) > MaxArchiveBytes {
+		return nil, fmt.Errorf("包大小 %d 超过上限 %d 字节", len(data), MaxArchiveBytes)
+	}
+	gz, err := gzip.NewReader(bytes.NewReader(data))
+	if err != nil {
+		return nil, fmt.Errorf("不是 gzip 包：%w", err)
+	}
+	tr := tar.NewReader(gz)
+	var out []ArchiveEntry
+	var total int64
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			break
+		}
+		if err != nil {
+			return nil, fmt.Errorf("包损坏：%w", err)
+		}
+		name := hdr.Name
+		if strings.HasPrefix(name, "/") || strings.Contains(name, "..") {
+			return nil, fmt.Errorf("路径不安全：%s", name)
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			return nil, fmt.Errorf("只允许普通文件，%s 是链接或其他类型", name)
+		}
+		if len(out) >= MaxArchiveFiles {
+			return nil, fmt.Errorf("文件数超过上限 %d", MaxArchiveFiles)
+		}
+		body, err := io.ReadAll(tr)
+		if err != nil {
+			return nil, fmt.Errorf("读 %s：%w", name, err)
+		}
+		total += int64(len(body))
+		if total > MaxArchiveBytes {
+			return nil, fmt.Errorf("解包后总量超过上限 %d 字节", MaxArchiveBytes)
+		}
+		sum := sha256.Sum256(body)
+		out = append(out, ArchiveEntry{
+			Path:       name,
+			SHA256:     hex.EncodeToString(sum[:]),
+			Size:       int64(len(body)),
+			Executable: hdr.Mode&0o111 != 0,
+		})
+	}
+	if len(out) == 0 {
+		return nil, errors.New("空包")
+	}
+	// 排序：调用方逐条与清单比对时顺序确定。
+	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
+	return out, nil
+}

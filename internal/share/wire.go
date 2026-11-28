@@ -93,3 +93,10 @@ type JobsResponse struct {
 	Revoked []ShareRef  `json:"revoked"`
 	Updates []UpdateRef `json:"updates"`
 }
+
+// JobResult 是设备回报的指令结果（POST /api/device/jobs/{id}/result）。
+// Status 取值见主设计 §7.5：ok / needs_secret / conflict / unsupported / failed。
+type JobResult struct {
+	Status string `json:"status"`
+	Detail string `json:"detail,omitempty"`
+}
