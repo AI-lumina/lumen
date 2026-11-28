@@ -28,6 +28,18 @@ func TestMatchFileBytes(t *testing.T) {
 		t.Fatalf("reason leaks the secret value: %q", hits[0].Reason)
 	}
 
+	// 多行命中：逐行报告
+	src2 := "pwd = \"aaaaaaaaaaaaaaaa\"\npassword = \"bbbbbbbbbbbb\"\n"
+	hits = MatchFileBytes("config.yaml", []byte(src2))
+	if len(hits) != 2 || hits[0].Line != 1 || hits[1].Line != 2 {
+		t.Fatalf("multi: %+v", hits)
+	}
+	// CRLF 行尾不影响检测与行号
+	hits = MatchFileBytes("config.yaml", []byte("ok\r\napi_key = \"sk-ant-abcdefghijklmnopqrst\"\r\n"))
+	if len(hits) != 1 || hits[0].Line != 2 {
+		t.Fatalf("crlf: %+v", hits)
+	}
+
 	// 干净文件无命中
 	if hits := MatchFileBytes("main.go", []byte("package main\n")); len(hits) != 0 {
 		t.Fatalf("clean file: %+v", hits)
