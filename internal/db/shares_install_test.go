@@ -119,7 +119,7 @@ func TestCreateUninstallJobIgnoresVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	// uninstall 不要求可见 → 仍能建
-	id, err := d.CreateUninstallJob(bob.ID, dev, shareID, "mcp")
+	id, err := d.CreateUninstallJob(bob.ID, dev, shareID, "skill")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -256,7 +256,7 @@ func TestInstallAndUninstallJobsIndependent(t *testing.T) {
 	if err != nil || inst2 != instID {
 		t.Fatalf("install reuse: %s vs %s err=%v", inst2, instID, err)
 	}
-	un2, err := d.CreateUninstallJob(bob.ID, dev, shareID, "mcp")
+	un2, err := d.CreateUninstallJob(bob.ID, dev, shareID, "skill")
 	if err != nil || un2 != unID {
 		t.Fatalf("uninstall reuse: %s vs %s err=%v", un2, unID, err)
 	}
@@ -297,7 +297,7 @@ func TestInstallJobKindMismatch(t *testing.T) {
 	if _, _, err := d.CreateInstallJob(bob.ID, dev, shareID, "mcp"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("mismatched kind install err = %v", err)
 	}
-	if _, err := d.CreateUninstallJob(bob.ID, dev, shareID, "mcp"); !errors.Is(err, ErrNotFound) {
+	if _, err := d.CreateUninstallJob(bob.ID, dev, shareID, "skill"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("mismatched kind uninstall err = %v", err)
 	}
 	// 一致的 kind 正常
