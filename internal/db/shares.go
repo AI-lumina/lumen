@@ -284,12 +284,14 @@ type DraftRow struct {
 	Error      string
 }
 
-// JobRow 是指令的库行投影。ItemKey 与 DraftKind 只有 ListPendingJobs 填充
-// （JOIN 草稿取出，prepare 客户端要靠它们定位文件并分流打包路径）；草稿已被
-// 丢弃/消费的指令该两列为空串。
+// JobRow 是指令的库行投影。UserID（设备所有者，网页轮询指令状态的归属判定）
+// 只有 GetJob 填充；ItemKey 与 DraftKind 只有 ListPendingJobs 填充（JOIN 草稿
+// 取出，prepare 客户端要靠它们定位文件并分流打包路径）；草稿已被丢弃/消费的
+// 指令该两列为空串。
 type JobRow struct {
 	ID        string
 	DeviceID  string
+	UserID    string
 	Kind      string
 	ShareID   string
 	DraftID   string
@@ -449,12 +451,12 @@ func (d *DB) DeleteDraft(id string) error {
 	return err
 }
 
-// GetJob 读一条指令。
+// GetJob 读一条指令（含 user_id：网页轮询指令状态时判归属用）。
 func (d *DB) GetJob(id string) (*JobRow, error) {
-	row := d.QueryRow(`SELECT id, device_id, kind, share_id, draft_id, state, result FROM jobs WHERE id = ?`, id)
+	row := d.QueryRow(`SELECT id, device_id, user_id, kind, share_id, draft_id, state, result FROM jobs WHERE id = ?`, id)
 	var r JobRow
 	var shareID, draftID sql.NullString
-	err := row.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &draftID, &r.State, &r.Result)
+	err := row.Scan(&r.ID, &r.DeviceID, &r.UserID, &r.Kind, &shareID, &draftID, &r.State, &r.Result)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}

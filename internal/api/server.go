@@ -53,6 +53,16 @@ func New(d *db.DB, secret string) *Server {
 			prot.Put("/shares/{kind}/{id}", s.handleShareToggle)
 			prot.Post("/shares/drafts/{id}/publish", s.handleDraftPublish)
 			prot.Delete("/shares/drafts/{id}", s.handleDraftDiscard)
+
+			// S3 安装面：建 install/uninstall 指令、前端轮询指令状态、版本定义
+			// 与 SKILL.md 预览。都在 handleShareDetail 之后（versions 段比
+			// {kind}/{id} 深一级，与既有带参路由不冲突）。
+			prot.Post("/shares/{kind}/{id}/install", s.handleShareInstall)
+			prot.Post("/shares/{kind}/{id}/uninstall", s.handleShareUninstall)
+			prot.Get("/jobs/{id}", s.handleJobStatus)
+			prot.Get("/shares/{kind}/{id}/versions/{v}", s.handleShareVersion)
+			prot.Get("/shares/{kind}/{id}/versions/{v}/preview", s.handleShareVersionPreview)
+
 			prot.Get("/devices", s.handleListMyDevices)
 			prot.Put("/devices/{id}", s.handleUpdateDevice)
 			prot.Delete("/devices/{id}", s.handleDeleteDevice)
@@ -63,6 +73,10 @@ func New(d *db.DB, secret string) *Server {
 				dev.Post("/device/jobs/{id}/result", s.handleJobResult)
 				dev.Put("/device/catalog", s.handleDeviceCatalog)
 				dev.Post("/shares/drafts/{id}", s.handleDraftUpload)
+
+				// S3 安装面（设备侧）：归档下载与安装状态全量上报。
+				dev.Get("/shares/{kind}/{id}/versions/{v}/archive", s.handleDeviceArchive)
+				dev.Put("/device/installs", s.handleDeviceInstalls)
 			})
 			prot.Group(func(admin chi.Router) {
 				admin.Use(s.requireAdmin)

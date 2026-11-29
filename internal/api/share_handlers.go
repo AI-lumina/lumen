@@ -436,6 +436,8 @@ func writeDBErr(w http.ResponseWriter, err error) {
 		writeErr(w, 404, "not_found")
 	case errors.Is(err, db.ErrNotAllowed):
 		writeErr(w, 403, "not_allowed")
+	case errors.Is(err, db.ErrBadRequest):
+		writeErr(w, 400, "bad_request")
 	case errors.Is(err, db.ErrContentUnchanged):
 		writeErr(w, 409, "content_unchanged")
 	case errors.Is(err, db.ErrCatalogMismatch):
@@ -729,7 +731,10 @@ func (s *Server) handleDraftsList(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"drafts": drafts})
 }
 
-// handleSharesList 我可见的分享（共享 tab 数据源；行带 @发布者用户名）。
+// handleSharesList 我可见的分享（共享 tab 数据源；行带 @发布者用户名），并附加
+// 当前用户设备上这些分享的安装状态（网页徽标，§9）。installs 键按分享行过滤：
+// 不可见分享（含撤回后仍留在设备上的安装状态）不出现，不给它的名字空间泄漏
+// 任何信息。
 func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
 	shares, err := s.DB.ListSharesForUser(user.ID)
@@ -747,7 +752,18 @@ func (s *Server) handleSharesList(w http.ResponseWriter, r *http.Request) {
 		}
 		shares = filtered
 	}
-	writeJSON(w, 200, map[string]any{"shares": shares})
+	installs, err := s.DB.ListInstallStatuses(user.ID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	marked := make(map[string][]db.InstallStatusRow, len(shares))
+	for _, row := range shares {
+		if st := installs[row.ID]; len(st) > 0 {
+			marked[row.ID] = st
+		}
+	}
+	writeJSON(w, 200, map[string]any{"shares": shares, "installs": marked})
 }
 
 // handleShareDetail 分享详情：版本历史 + 当前版本定义预览。可见性先经
