@@ -536,6 +536,36 @@ func TestDeviceJobsCarryInstallVersion(t *testing.T) {
 			if j.TargetKind != "skill" {
 				t.Fatalf("install job targetKind = %q, want skill", j.TargetKind)
 			}
+			// revoked 接线（冒烟抓到的缺失通道）：bob 上报已装 → alice 关开关
+			// → bob 的 jobs 响应应带 revoked=[shareID]
+			if code, b := jsonRequest(t, tsrv, http.MethodPut, "Bearer "+env.otherToken,
+				"/api/device/installs", []map[string]any{
+					{"shareId": shareID, "version": 1, "state": "ok", "agents": []string{"claude"}},
+				}); code != 200 {
+				t.Fatalf("put installs = %d %s", code, b)
+			}
+			if code, b := jsonRequest(t, tsrv, http.MethodPut, "Bearer "+env.userToken,
+				"/api/shares/skill/"+shareID, map[string]any{"shared": false}); code != 200 {
+				t.Fatalf("toggle off = %d %s", code, b)
+			}
+			req2, _ := http.NewRequest("GET", tsrv.URL+"/api/device/jobs", nil)
+			req2.Header.Set("Authorization", "Bearer "+env.otherToken)
+			resp2, err := http.DefaultClient.Do(req2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var jobs2 share.JobsResponse
+			json.NewDecoder(resp2.Body).Decode(&jobs2)
+			resp2.Body.Close()
+			found := false
+			for _, r := range jobs2.Revoked {
+				if r.ShareID == shareID {
+					found = true
+				}
+			}
+			if !found {
+				t.Fatalf("revoked missing %s: %+v", shareID, jobs2.Revoked)
+			}
 			return
 		}
 	}

@@ -104,9 +104,20 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 			TargetKind: targetKind,
 		})
 	}
+	// revoked：本机已装、但已对该用户不可见的分享（S3，§7.5）。派生查询复用
+	// 唯一谓词取反（db.ListRevokedForDevice）；updates 仍回空（自动更新是 S4）。
+	revoked, err := s.DB.ListRevokedForDevice(dev.ID, dev.UserID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	refs := make([]share.ShareRef, 0, len(revoked))
+	for _, id := range revoked {
+		refs = append(refs, share.ShareRef{ShareID: id})
+	}
 	writeJSON(w, 200, share.JobsResponse{
 		Jobs:    out,
-		Revoked: []share.ShareRef{},
+		Revoked: refs,
 		Updates: []share.UpdateRef{},
 	})
 }
