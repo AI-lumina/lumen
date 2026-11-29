@@ -3,7 +3,7 @@
 // 「我的」= 各台设备上报的 skill 与 MCP 清单（跨设备归并视图）+ 分享开关：
 // 开启分享只是给设备下发 prepare 指令，设备打包完成后生成草稿，用户在草稿
 // 确认卡里选可见性发布或放弃；全程默认不分享。「共享」= 我可见的
-// 全部分享（只读列表 + @发布者；导入按钮置灰，S3 落地后启用）。「设备」=
+// 全部分享（@发布者 + 导入：设备下拉、完整定义确认、3s 轮询、状态徽标）。「设备」=
 // 只读展示；S1 的改名 / 移除操作按钮暂缺，S3 随安装功能一起恢复。
 //
 // 数据源（internal/api/share_handlers.go）：GET /api/shares/catalog（归并清单）、
@@ -11,15 +11,18 @@
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
 import { Link } from "react-router-dom";
-import { api, ApiError, fetchMe, type SessionUser } from "../api";
+import { api, apiPost, ApiError, fetchMe, type SessionUser } from "../api";
 import { formatRelativeTime } from "../lib/format";
 import type {
   CatalogDeviceRef,
   CatalogEntry,
   CatalogView,
   Device,
+  DeviceJobStatus,
   DraftRow,
+  InstallStatus,
   ShareRow,
+  ShareVersion,
 } from "../types";
 
 type Tab = "mine" | "shared" | "devices";
@@ -31,6 +34,27 @@ interface CatalogRow {
 }
 
 const OFFLINE_MS = 3 * 60 * 1000; // 分享循环每 60s 取一次指令，3 分钟没动静算离线
+
+// 安装状态徽标（§9 七态）。多台设备时按"最需要处理"的排前：缺密钥/冲突/
+// 已修改/被移除优先于已装；ok 比对当前版本给"有新版本/已是最新"。
+function installBadges(row: ShareRow, cur: InstallStatus[] | undefined): string[] {
+  const out: string[] = [];
+  const list = cur ?? [];
+  const states = new Set(list.map((x) => x.state));
+  if (states.has("needs_secret")) out.push("缺密钥");
+  if (states.has("conflict")) out.push("冲突");
+  if (states.has("modified")) out.push("本机已修改");
+  if (states.has("missing")) out.push("已被移除");
+  const ok = list.find((x) => x.state === "ok");
+  if (ok) out.push(ok.version < row.currentVersion ? "有新版本" : "已是最新");
+  return out;
+}
+
+const BADGE_CLASS: Record<string, string> = {
+  缺密钥: "border-amber-800 bg-amber-950/60 text-amber-300",
+  冲突: "border-red-900 bg-red-950/60 text-red-300",
+  已被移除: "border-red-900 bg-red-950/60 text-red-300",
+};
 
 const AGENT_LABEL: Record<string, string> = { claude: "Claude Code", codex: "Codex" };
 const TRANSPORT_LABEL: Record<string, string> = {
@@ -195,6 +219,8 @@ export default function Shares() {
   const [draftsFailed, setDraftsFailed] = useState(false);
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
+  const [installs, setInstalls] = useState<Record<string, InstallStatus[]>>({});
+  const [importTarget, setImportTarget] = useState<ShareRow | null>(null);
 
   useEffect(() => {
     fetchMe()
@@ -215,9 +241,10 @@ export default function Shares() {
         setDevicesFailed(false);
       })
       .catch(() => setDevicesFailed(true));
-    api<{ shares: ShareRow[] }>("/api/shares")
+    api<{ shares: ShareRow[]; installs?: Record<string, InstallStatus[]> }>("/api/shares")
       .then((r) => {
         setShares(r.shares ?? []);
+        setInstalls(r.installs ?? {});
         setSharesFailed(false);
       })
       .catch(() => setSharesFailed(true));
@@ -529,7 +556,17 @@ export default function Shares() {
             >
               <KindBadge kind={s.kind} />
               <div className="min-w-0 flex-1">
-                <div className="truncate text-sm text-zinc-200">{s.name}</div>
+                <div className="flex items-center gap-2">
+                  <span className="truncate text-sm text-zinc-200">{s.name}</span>
+                  {installBadges(s, installs[s.id]).map((b) => (
+                    <span
+                      key={b}
+                      className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] ${BADGE_CLASS[b] ?? "border-zinc-700 bg-zinc-800/60 text-zinc-400"}`}
+                    >
+                      {b}
+                    </span>
+                  ))}
+                </div>
                 <div className="truncate text-xs text-zinc-500">
                   @{s.ownerUsername} · v{s.currentVersion} ·{" "}
                   {new Date(s.updatedAt).toLocaleString()}
@@ -537,9 +574,11 @@ export default function Shares() {
                 </div>
               </div>
               <button
-                disabled
-                title="导入功能在 v0.2.0 后半部分上线"
-                className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-500"
+                onClick={() => {
+                  setActionError(null);
+                  setImportTarget(s);
+                }}
+                className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
               >
                 导入
               </button>
@@ -582,6 +621,255 @@ export default function Shares() {
           )}
         </div>
       )}
+
+      {importTarget && (
+        <ImportDialog
+          row={importTarget}
+          devices={devices}
+          onClose={() => {
+            setImportTarget(null);
+            reload(); // 拉最新安装状态（徽标）
+          }}
+        />
+      )}
+    </div>
+  );
+}
+
+// 导入确认框（主设计 §9）：设备下拉（无受支持 agent 的置灰）→ 展示完整定义
+// （MCP：command/args/url + 密钥槽名；skill：SKILL.md 正文）→ 确认后建 install
+// 指令并每 3s 轮询指令状态，2 分钟没回报提示设备可能离线。needs_secret 给出
+// lumen secret set 的行内提示；装完/失败关闭时 reload 拉最新安装状态。
+function ImportDialog({
+  row,
+  devices,
+  onClose,
+}: {
+  row: ShareRow;
+  devices: Device[];
+  onClose: () => void;
+}) {
+  const [deviceId, setDeviceId] = useState("");
+  const [ver, setVer] = useState<ShareVersion | null>(null);
+  const [skillMd, setSkillMd] = useState("");
+  const [error, setError] = useState<string | null>(null);
+  const [busy, setBusy] = useState(false);
+  const [result, setResult] = useState<DeviceJobStatus | null>(null);
+  const [timedOut, setTimedOut] = useState(false);
+  const [verFailed, setVerFailed] = useState(false);
+
+  useEffect(() => {
+    let alive = true;
+    api<ShareVersion>(`/api/shares/${row.kind}/${row.id}/versions/${row.currentVersion}`)
+      .then((v) => {
+        if (alive) setVer(v);
+      })
+      .catch(() => alive && setVerFailed(true));
+    if (row.kind === "skill") {
+      api<{ skillMd: string }>(
+        `/api/shares/${row.kind}/${row.id}/versions/${row.currentVersion}/preview`,
+      )
+        .then((r) => {
+          if (alive) setSkillMd(r.skillMd);
+        })
+        .catch(() => {
+          /* 预览缺失不阻塞：确认框仍显示名称与版本 */
+        });
+    }
+    return () => {
+      alive = false;
+    };
+  }, [row]);
+
+  // 无受支持 agent 的设备置灰（§9）
+  const usable = devices.filter((d) => (d.agents ?? []).length > 0);
+
+  const start = async () => {
+    if (!deviceId) return;
+    setBusy(true);
+    setError(null);
+    try {
+      const { jobId } = await apiPost<{ jobId: string }>(
+        `/api/shares/${row.kind}/${row.id}/install`,
+        { deviceId },
+      );
+      // 每 3s 轮询一次指令状态，2 分钟没回报提示设备可能离线（§9）
+      const deadline = Date.now() + 120_000;
+      for (;;) {
+        await new Promise((r) => setTimeout(r, 3000));
+        const st = await api<DeviceJobStatus>(`/api/jobs/${jobId}`);
+        if (st.state === "done" || st.state === "failed" || st.state === "expired") {
+          setResult(st);
+          break;
+        }
+        if (Date.now() > deadline) {
+          setTimedOut(true);
+          break;
+        }
+      }
+    } catch (e) {
+      setError(describeActionError(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  // MCP 的定义字段（command/args/url）从 definition JSON 解出来展示
+  const mcpView = useMemo(() => {
+    if (row.kind !== "mcp" || !ver) return null;
+    try {
+      return JSON.parse(ver.definition) as {
+        command?: string;
+        args?: string[];
+        url?: string;
+        transport?: string;
+      };
+    } catch {
+      return null;
+    }
+  }, [row.kind, ver]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
+      onClick={(e) => {
+        if (e.target === e.currentTarget && !busy) onClose();
+      }}
+    >
+      <div className="max-h-[85vh] w-full max-w-xl overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-5">
+        <div className="mb-3 flex items-center justify-between">
+          <h3 className="text-base font-medium text-zinc-100">
+            导入「{row.name}」到设备
+          </h3>
+          <button
+            onClick={onClose}
+            disabled={busy}
+            className="text-zinc-500 hover:text-zinc-300 disabled:opacity-40"
+          >
+            ✕
+          </button>
+        </div>
+        {error && (
+          <p className="mb-3 rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
+            {error}
+          </p>
+        )}
+        {verFailed && (
+          <p className="mb-3 rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
+            版本定义加载失败，请关闭后重试。
+          </p>
+        )}
+
+        {result ? (
+          <div className="space-y-3">
+            <p
+              className={`rounded-md border px-3 py-2 text-sm ${
+                result.state === "done" && result.status === "ok"
+                  ? "border-emerald-900 bg-emerald-950/50 text-emerald-300"
+                  : "border-amber-900 bg-amber-950/50 text-amber-300"
+              }`}
+            >
+              {result.state === "done" && result.status === "ok"
+                ? `安装完成${result.detail ? `：${result.detail}` : ""}`
+                : result.state === "done" && result.status === "needs_secret"
+                  ? `设备缺少密钥${result.detail ? `：${result.detail}` : ""}。在本机运行 lumen secret set ${row.name} <槽名>，设备一分钟内自动重试。`
+                  : `安装未完成（${result.status || result.state}）${result.detail ? `：${result.detail}` : ""}`}
+            </p>
+            <button
+              onClick={onClose}
+              className="rounded-md border border-zinc-700 px-3 py-1.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
+            >
+              关闭
+            </button>
+          </div>
+        ) : timedOut ? (
+          <div className="space-y-3">
+            <p className="rounded-md border border-amber-900 bg-amber-950/50 px-3 py-2 text-sm text-amber-300">
+              指令已下发但设备两分钟内没有回报，设备可能离线。设备上线后会自动执行，稍后在共享列表查看安装状态。
+            </p>
+            <button
+              onClick={onClose}
+              className="rounded-md border border-zinc-700 px-3 py-1.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
+            >
+              关闭
+            </button>
+          </div>
+        ) : (
+          <div className="space-y-4">
+            <div>
+              <label className="mb-1 block text-xs text-zinc-500">安装到设备</label>
+              <select
+                value={deviceId}
+                onChange={(e) => setDeviceId(e.target.value)}
+                className="w-full rounded-md border border-zinc-800 bg-zinc-900 px-3 py-2 text-sm text-zinc-200"
+              >
+                <option value="">选择设备…</option>
+                {devices.map((d) => (
+                  <option key={d.id} value={d.id} disabled={(d.agents ?? []).length === 0}>
+                    {d.name}
+                    {(d.agents ?? []).length === 0 ? "（无受支持的 agent）" : ""}
+                  </option>
+                ))}
+              </select>
+              {devices.length > 0 && usable.length === 0 && (
+                <p className="mt-1 text-xs text-amber-400">
+                  名下的设备都没有受支持的 agent（Claude Code / Codex），无法导入。
+                </p>
+              )}
+            </div>
+
+            {row.kind === "mcp" && (
+              <div className="rounded-md border border-zinc-800 bg-zinc-900/50 p-3 text-sm">
+                <div className="mb-1 text-xs text-zinc-500">将写入的 MCP 定义</div>
+                {mcpView?.command && (
+                  <div className="text-zinc-300">
+                    命令：<code className="text-zinc-100">{mcpView.command}</code>
+                    {mcpView.args && mcpView.args.length > 0 && (
+                      <span className="text-zinc-400"> {mcpView.args.join(" ")}</span>
+                    )}
+                  </div>
+                )}
+                {mcpView?.url && (
+                  <div className="text-zinc-300">
+                    地址：<code className="text-zinc-100">{mcpView.url}</code>
+                  </div>
+                )}
+                {ver && ver.secrets.length > 0 && (
+                  <div className="mt-1 text-xs text-amber-400">
+                    密钥：{ver.secrets.join("、")}
+                    （安装时需要本机录入，网页上永远看不到值）
+                  </div>
+                )}
+              </div>
+            )}
+            {row.kind === "skill" && (
+              <div className="rounded-md border border-zinc-800 bg-zinc-900/50 p-3">
+                <div className="mb-1 text-xs text-zinc-500">SKILL.md 正文</div>
+                <pre className="max-h-56 overflow-auto whitespace-pre-wrap text-xs text-zinc-300">
+                  {skillMd || "（加载中…）"}
+                </pre>
+              </div>
+            )}
+
+            <div className="flex justify-end gap-2">
+              <button
+                onClick={onClose}
+                disabled={busy}
+                className="rounded-md border border-zinc-700 px-3 py-1.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-zinc-100 disabled:opacity-40"
+              >
+                取消
+              </button>
+              <button
+                onClick={start}
+                disabled={busy || !deviceId || verFailed}
+                className="rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+              >
+                {busy ? "等待设备执行…" : "确认导入"}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
     </div>
   );
 }

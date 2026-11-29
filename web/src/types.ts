@@ -217,3 +217,35 @@ export interface DraftRow {
   secrets?: string; // JSON 数组串：MCP 是槽名清单
   error?: string;
 }
+
+// 一台设备上一条分享的安装状态（GET /api/shares 的 installs 段；S3）。
+export interface InstallStatus {
+  shareId: string;
+  deviceId: string;
+  deviceName: string;
+  version: number;
+  state: "ok" | "modified" | "missing" | "needs_secret" | "conflict" | "source_revoked";
+}
+
+// 指令状态（GET /api/jobs/{id}，导入后的行内轮询）。
+export interface DeviceJobStatus {
+  id: string;
+  kind: string;
+  shareId: string;
+  state: "pending" | "done" | "failed" | "expired";
+  status?: string;
+  detail?: string;
+}
+
+// 一个分享版本的完整定义（GET /api/shares/{kind}/{id}/versions/{v}），
+// 导入确认框的数据源：MCP 展示 command/args/url 与密钥槽；skill 另取 preview。
+export interface ShareVersion {
+  kind: "skill" | "mcp";
+  name: string;
+  version: number;
+  contentSha: string;
+  archiveSha?: string;
+  definition: string;
+  secrets: string[];
+  size: number;
+}
