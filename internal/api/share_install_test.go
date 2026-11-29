@@ -506,7 +506,6 @@ func TestWriteDBErrBadRequest(t *testing.T) {
 	}
 }
 
-
 // install 指令经 GET /api/device/jobs 下发时必须带 Version（冒烟抓到的缺失
 // 通道：S2 的 wire 映射只填 prepare 需要的字段，install 拿到 0 版本必然
 // failed 终态"指令缺少版本号"）。设备侧 Bearer 取自己名下的 pending 指令。
