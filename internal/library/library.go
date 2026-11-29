@@ -147,11 +147,31 @@ func (s *Syncer) Tick(ctx context.Context) {
 				continue
 			}
 			s.infof("install %s → %s", job.ShareID, status)
+		case job.Kind == "uninstall" && s.cfg.Ledger != nil:
+			status, detail, err := s.runUninstall(ctx, job)
+			if err != nil {
+				s.errorf("uninstall %s（%s）: %v", job.ID, job.ShareID, err)
+				continue
+			}
+			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
+				share.JobResult{Status: status, Detail: detail}); err != nil {
+				s.errorf("job result %s: %v", job.ID, err)
+				continue
+			}
+			s.infof("uninstall %s → %s", job.ShareID, status)
 		default:
 			// uninstall 也走"需要更新的客户端"日志（Task 10 接管）；Ledger 为
 			// nil 时的 install 同样从这里跳过。
 			s.infof("job %s kind=%s 需要更新的客户端，跳过", job.ID, job.Kind)
 		}
+	}
+	// 安装面三步收尾（§7.1 第 2 步）：撤回标记 → 槽已录齐的重试 → 安装状态
+	// 全量上报。必须在 catalogOn 早退之前——安装/重试/上报不依赖清单上报，
+	// 关掉清单的设备也要装与卸。
+	if s.cfg.Ledger != nil {
+		s.handleRevoked(pulled.Revoked)
+		s.retryNeedsSecret(ctx)
+		s.reportInstalls(ctx)
 	}
 	if !catalogOn {
 		return
