@@ -237,10 +237,10 @@ func TestInstallAndUninstallJobsIndependent(t *testing.T) {
 	d := openShareTestDB(t)
 	bob := createShareUser(t, d, "bob")
 	alice := createShareUser(t, d, "alice")
-	dev := seedInstallDevice(t, d, bob)
+	dev := seedInstallDevice(t, d, bob.ID)
 	shareID := seedPublishedShare(t, d, alice.ID, "skill", "xk", 1, true)
 
-	instID, _, err := d.CreateInstallJob(bob, dev, shareID)
+	instID, _, err := d.CreateInstallJob(bob.ID, dev, shareID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,7 +252,7 @@ func TestInstallAndUninstallJobsIndependent(t *testing.T) {
 		t.Fatal("uninstall reused the pending install job")
 	}
 	// 各自再建：分别复用自己 kind 的 pending
-	inst2, _, err := d.CreateInstallJob(bob, dev, shareID)
+	inst2, _, err := d.CreateInstallJob(bob.ID, dev, shareID)
 	if err != nil || inst2 != instID {
 		t.Fatalf("install reuse: %s vs %s err=%v", inst2, instID, err)
 	}
