@@ -261,3 +261,24 @@ func TestInstallAndUninstallJobsIndependent(t *testing.T) {
 		t.Fatalf("uninstall reuse: %s vs %s err=%v", un2, unID, err)
 	}
 }
+
+// install 指令经 ListPendingJobs 带出 ShareKind（S3 的 TargetKind 返工点）：
+// 客户端按它分流安装路径；prepare 指令的 ShareKind 语义由 DraftKind 承担，
+// 新分享（share_id 空串）JOIN 不中应为空。
+func TestListPendingJobsShareKind(t *testing.T) {
+	d := openShareTestDB(t)
+	bob := createShareUser(t, d, "bob")
+	alice := createShareUser(t, d, "alice")
+	dev := seedInstallDevice(t, d, bob.ID)
+	skill := seedPublishedShare(t, d, alice.ID, "skill", "sk-share", 1, true)
+	if _, _, err := d.CreateInstallJob(bob.ID, dev, skill); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := d.ListPendingJobs(dev)
+	if err != nil || len(rows) != 1 {
+		t.Fatalf("rows=%d err=%v", len(rows), err)
+	}
+	if rows[0].Kind != "install" || rows[0].ShareKind != "skill" {
+		t.Fatalf("row = %+v", rows[0])
+	}
+}

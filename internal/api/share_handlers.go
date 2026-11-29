@@ -86,13 +86,21 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	}
 	out := make([]share.Job, 0, len(jobs))
 	for _, j := range jobs {
+		// prepare：TargetKind 是打包目标（草稿行的 kind），客户端按它分流打包
+		// 路径；install/uninstall：TargetKind 是分享行的 kind（S3 计划修订的
+		// ShareKind 返工点）——指令本身不带内容也不带 kind，客户端按它分流
+		// 安装路径；分享行已删时为空串，客户端按坏指令终态失败。
+		targetKind := j.DraftKind
+		if j.Kind != "prepare" {
+			targetKind = j.ShareKind
+		}
 		out = append(out, share.Job{
 			ID:         j.ID,
 			Kind:       j.Kind,
 			ShareID:    j.ShareID,
 			DraftID:    j.DraftID,
-			ItemKey:    j.ItemKey,   // prepare：客户端按它定位本机文件（主设计 §10）
-			TargetKind: j.DraftKind, // prepare：打包目标 skill|mcp，客户端按它分流
+			ItemKey:    j.ItemKey, // prepare：客户端按它定位本机文件（主设计 §10）
+			TargetKind: targetKind,
 		})
 	}
 	writeJSON(w, 200, share.JobsResponse{

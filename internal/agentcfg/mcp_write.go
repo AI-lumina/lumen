@@ -36,7 +36,8 @@ func WriteMCP(c Config, agent, name string, spec share.MCPSpec, backupDir string
 }
 
 // claudeEntry 是写入 ~/.claude.json 的条目形状。stdio 不写 type（Claude Code
-// 的缺省就是 stdio）；http 写 type。空字段省略。
+// 的缺省就是 stdio）；http/sse 写 type——sse 不写的话读端会按"有 url 即
+// http"推断，传输语义就丢了。空字段省略。
 type claudeEntry struct {
 	Type    string            `json:"type,omitempty"`
 	Command string            `json:"command,omitempty"`
@@ -49,8 +50,11 @@ type claudeEntry struct {
 func claudeEntryOf(spec share.MCPSpec) claudeEntry {
 	e := claudeEntry{Command: spec.Command, Args: spec.Args, Env: spec.Env,
 		URL: spec.URL, Headers: spec.Headers}
-	if spec.Transport == share.TransportHTTP {
+	switch spec.Transport {
+	case share.TransportHTTP:
 		e.Type = share.TransportHTTP
+	case share.TransportSSE:
+		e.Type = share.TransportSSE
 	}
 	return e
 }

@@ -22,11 +22,16 @@ import (
 )
 
 // Config 是分享循环的运行配置。Agents 留空的目录由家目录推导。
+// LibraryDir 是 <stateDir>/library：skill 实体、tmp、backup 的根（§15#8）。
+// Ledger 为 nil 时 install/uninstall 指令跳过并记日志（CLI 未接线或记账
+// 打不开时采集不受影响）。
 type Config struct {
-	ServerURL string
-	Token     string
-	Agents    agentcfg.Config
-	Quiet     bool // 静默进度输出；错误仍然输出
+	ServerURL  string
+	Token      string
+	Agents     agentcfg.Config
+	Quiet      bool // 静默进度输出；错误仍然输出
+	LibraryDir string
+	Ledger     *Ledger
 }
 
 const (
@@ -112,27 +117,41 @@ func (s *Syncer) Tick(ctx context.Context) {
 		return
 	}
 	for _, job := range pulled.Jobs {
-		if job.Kind != "prepare" {
-			// S3 才有 install/uninstall；出现即记录并跳过
+		switch {
+		case job.Kind == "prepare":
+			status, detail, err := s.runPrepare(ctx, job, s.cfg.Agents)
+			if err != nil {
+				// 本轮环境级失败（网络、5xx、本机 IO）：不回报，下轮重试。
+				// 计划偏差：这里 continue 而不是 return——单个坏作业不该饿死
+				// 后续作业与清单上报；真正的终态在 runPrepare 里已是 failed。
+				s.errorf("prepare %s（%s）: %v", job.ID, job.ItemKey, err)
+				continue
+			}
+			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
+				share.JobResult{Status: status, Detail: detail}); err != nil {
+				// 回报失败同样是环境级：作业在服务端仍 pending，下轮重做。
+				s.errorf("job result %s（%s）: %v", job.ID, job.ItemKey, err)
+				continue
+			}
+			s.infof("prepare %s → %s", job.ItemKey, status)
+		case job.Kind == "install" && s.cfg.Ledger != nil:
+			status, detail, err := s.runInstall(ctx, job)
+			if err != nil {
+				// 环境级（网络、IO、ErrHeld）：不回报，下轮重试。
+				s.errorf("install %s（%s）: %v", job.ID, job.ShareID, err)
+				continue
+			}
+			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
+				share.JobResult{Status: status, Detail: detail}); err != nil {
+				s.errorf("job result %s: %v", job.ID, err)
+				continue
+			}
+			s.infof("install %s → %s", job.ShareID, status)
+		default:
+			// uninstall 也走"需要更新的客户端"日志（Task 10 接管）；Ledger 为
+			// nil 时的 install 同样从这里跳过。
 			s.infof("job %s kind=%s 需要更新的客户端，跳过", job.ID, job.Kind)
-			continue
 		}
-		status, detail, err := s.runPrepare(ctx, job, s.cfg.Agents)
-		if err != nil {
-			// 本轮环境级失败（网络、5xx、本机 IO）：不回报，下轮重试。
-			// 计划偏差：这里 continue 而不是 return——单个坏作业不该饿死
-			// 后续作业与清单上报；真正的终态在 runPrepare 里已是 failed。
-			s.errorf("prepare %s（%s）: %v", job.ID, job.ItemKey, err)
-			continue
-		}
-		if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
-			share.JobResult{Status: status, Detail: detail}); err != nil {
-			// 回报失败同样是环境级：作业在服务端仍 pending，下轮重做。
-			// 计划偏差：同上，continue 不中止本轮。
-			s.errorf("job result %s（%s）: %v", job.ID, job.ItemKey, err)
-			continue
-		}
-		s.infof("prepare %s → %s", job.ItemKey, status)
 	}
 	if !catalogOn {
 		return

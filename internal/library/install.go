@@ -1,0 +1,340 @@
+// install 指令的执行（主设计 §7.6）。skill 五步：下载校验 → 解包到 tmp →
+// 冲突检查（全有或全无）→ 实体入库 + 各 agent 建链接 → 记账。MCP 四步：
+// 槽解析 → 冲突检查 → 写入（三件保障在 agentcfg.WriteMCP）→ 记账。
+// 需要重试的失败分两类回报：判定性的终态（conflict/unsupported/needs_secret/
+// failed）直接回报；环境级（网络、IO、ErrHeld）返回 error 不回报，下一轮重来。
+package library
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"os"
+	"path/filepath"
+	"slices"
+	"sort"
+	"strings"
+
+	"lumen/internal/agentcfg"
+	"lumen/internal/client"
+	"lumen/internal/configedit"
+	"lumen/internal/share"
+)
+
+// runInstall 执行一条 install 指令。返回（结果状态, 给用户看的明细, 环境级错误）。
+func (s *Syncer) runInstall(ctx context.Context, job share.Job) (string, string, error) {
+	if job.Kind != "install" {
+		return "", "", fmt.Errorf("runInstall got job kind %q", job.Kind)
+	}
+	if job.Version < 1 {
+		return "failed", "指令缺少版本号", nil
+	}
+	// 指令按 TargetKind 分流（服务端从分享行的 kind 带出；见 handleDeviceJobs）。
+	// 空值只可能来自旧服务端或分享行已删——重试不会变好，终态失败。
+	switch job.TargetKind {
+	case share.KindSkill:
+		return s.installSkill(ctx, job)
+	case share.KindMCP:
+		return s.installMCP(ctx, job)
+	default:
+		return "failed", fmt.Sprintf("指令缺少安装目标（targetKind=%q）", job.TargetKind), nil
+	}
+}
+
+// installVersion 取一个分享版本的完整定义。分享对该设备所有者已不可见 → 404
+// → 这条指令已不可能完成，终态 failed（重放也不会变好，§7.6 前置）。
+func (s *Syncer) installVersion(ctx context.Context, job share.Job) (*share.ShareVersion, *InstallRecord, string, string, error) {
+	ver, err := client.GetShareVersion(ctx, s.cfg.ServerURL, s.cfg.Token,
+		job.TargetKind, job.ShareID, job.Version)
+	if err != nil {
+		if st, rejected := client.IsRejected(err); rejected && st == http.StatusNotFound {
+			return nil, nil, "failed", "分享已不可见，无法安装", nil
+		}
+		return nil, nil, "", "", err
+	}
+	old, err := s.cfg.Ledger.Get(job.ShareID)
+	if err != nil {
+		return nil, nil, "", "", err
+	}
+	return ver, old, "", "", nil
+}
+
+// installSkill 实现 §7.6 的 skill 五步。
+func (s *Syncer) installSkill(ctx context.Context, job share.Job) (string, string, error) {
+	detected := s.cfg.Agents.Detected()
+	if len(detected) == 0 {
+		return "unsupported", "设备上没有受支持的 agent", nil
+	}
+	ver, old, status, detail, err := s.installVersion(ctx, job)
+	if err != nil || status != "" {
+		return status, detail, err
+	}
+	// 步骤 1：下载并校验 sha256（DownloadArchive 内置校验与 20MB 上限）。
+	if ver.ArchiveSHA == "" {
+		return "failed", "skill 版本缺少归档", nil
+	}
+	data, err := client.DownloadArchive(ctx, s.cfg.ServerURL, s.cfg.Token,
+		job.ShareID, job.Version, ver.ArchiveSHA)
+	if err != nil {
+		if _, rejected := client.IsRejected(err); rejected {
+			return "failed", fmt.Sprintf("服务端拒绝（下载）：%v", err), nil
+		}
+		return "", "", err
+	}
+	// 步骤 2：解包到 tmp（InspectArchive 已拒绝绝对路径/../链接条目/超限/
+	// 重复条目），与实体同卷（library 在 stateDir 内，tmp 也在其中）。
+	_, contents, err := share.InspectArchive(data)
+	if err != nil {
+		return "failed", fmt.Sprintf("归档不合规：%v", err), nil
+	}
+	tmpDir := filepath.Join(s.cfg.LibraryDir, "tmp", "install-"+job.ID)
+	if err := os.RemoveAll(tmpDir); err != nil {
+		return "", "", err
+	}
+	if err := os.MkdirAll(tmpDir, 0o755); err != nil {
+		return "", "", err
+	}
+	defer os.RemoveAll(tmpDir)
+	for rel, body := range contents {
+		p := filepath.Join(tmpDir, filepath.FromSlash(rel))
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			return "", "", err
+		}
+		if err := os.WriteFile(p, body, 0o644); err != nil {
+			return "", "", err
+		}
+	}
+	// 步骤 3：冲突检查——先全量检查再落盘（§10.2）。
+	conflicts, err := s.cfg.Agents.SkillConflicts(detected, ver.Name, s.cfg.LibraryDir)
+	if err != nil {
+		return "", "", err
+	}
+	if len(conflicts) > 0 {
+		return "conflict", "同名条目不是 lumen 装的：" + strings.Join(conflicts, "; "), nil
+	}
+	// 幂等：同版本同内容已装且链接完好 → 直接成功（§7.5 指令可重放）。
+	if old != nil && old.Version == ver.Version && old.ContentSHA == ver.ContentSHA &&
+		old.State == "ok" && s.skillIntact(old) {
+		return "ok", "", nil
+	}
+	// 步骤 4：实体入库 + 各 agent 建链接。实体目录在 library/ 之内（§10.1
+	// 允许递归删除），同版本重装时直接重建。
+	entity := filepath.Join(s.cfg.LibraryDir, "skills", job.ShareID, fmt.Sprint(ver.Version))
+	if err := os.RemoveAll(entity); err != nil {
+		return "", "", err
+	}
+	// os.Rename 不建父目录：实体层级先落好
+	if err := os.MkdirAll(filepath.Dir(entity), 0o755); err != nil {
+		return "", "", err
+	}
+	if err := os.Rename(tmpDir, entity); err != nil {
+		return "", "", err
+	}
+	var created []string // 本轮建出的链接；中途失败时回滚（§10.2 全有或全无）
+	for _, a := range detected {
+		if err := agentcfg.LinkSkill(s.cfg.Agents.SkillsDir(a), ver.Name, entity, s.cfg.LibraryDir); err != nil {
+			if errors.Is(err, agentcfg.ErrConflict) {
+				// 检查与落盘之间出现了新的同名内容：回滚已建部分
+				for _, p := range created {
+					os.Remove(p)
+				}
+				os.RemoveAll(entity)
+				return "conflict", "落盘时发现同名条目：" + err.Error(), nil
+			}
+			for _, p := range created {
+				os.Remove(p)
+			}
+			os.RemoveAll(entity)
+			return "", "", err // IO 类：环境级
+		}
+		created = append(created, filepath.Join(s.cfg.Agents.SkillsDir(a), ver.Name))
+	}
+	// 旧版本实体清理（library 内的递归删除）。
+	shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", job.ShareID)
+	if entries, err := os.ReadDir(shareRoot); err == nil {
+		for _, e := range entries {
+			if e.Name() != fmt.Sprint(ver.Version) {
+				os.RemoveAll(filepath.Join(shareRoot, e.Name()))
+			}
+		}
+	}
+	// 步骤 5：记账。
+	linkPaths := append([]string{}, created...)
+	sort.Strings(linkPaths)
+	if err := s.cfg.Ledger.Upsert(InstallRecord{
+		Kind: share.KindSkill, ShareID: job.ShareID, Name: ver.Name,
+		Version: ver.Version, ContentSHA: ver.ContentSHA,
+		Agents: detected, LinkPaths: linkPaths, EntityDir: entity, State: "ok",
+	}); err != nil {
+		return "", "", err
+	}
+	return "ok", "", nil
+}
+
+// skillIntact 校验记账里的实体与链接都还在、链接仍指向 library（幂等判定）。
+// 检测到的 agent 集可能比记账时少（用户卸了 agent），语义按"各自仍是我们
+// 的链接且存在"判，不要求与本轮 detected 完全一致。
+func (s *Syncer) skillIntact(rec *InstallRecord) bool {
+	if fi, err := os.Stat(rec.EntityDir); err != nil || !fi.IsDir() {
+		return false
+	}
+	for _, p := range rec.LinkPaths {
+		if _, err := os.Lstat(p); err != nil {
+			return false
+		}
+		if !agentcfg.IsOurSkillLink(p, s.cfg.LibraryDir) {
+			return false
+		}
+	}
+	return true
+}
+
+// installMCP 实现 §7.6 的 MCP 四步。
+func (s *Syncer) installMCP(ctx context.Context, job share.Job) (string, string, error) {
+	detected := s.cfg.Agents.Detected()
+	if len(detected) == 0 {
+		return "unsupported", "设备上没有受支持的 agent", nil
+	}
+	ver, old, status, detail, err := s.installVersion(ctx, job)
+	if err != nil || status != "" {
+		return status, detail, err
+	}
+	var spec share.MCPSpec
+	if err := json.Unmarshal([]byte(ver.Definition), &spec); err != nil {
+		return "failed", "定义不是合法的 MCP JSON", nil
+	}
+	spec.Name = ver.Name
+	// 按 transport 分流目标：sse 只有 Claude 支持（§7.6 能力差异）。
+	var targets, skipped []string
+	for _, a := range detected {
+		if spec.Transport == share.TransportSSE && !agentcfg.SupportsSSE(a) {
+			skipped = append(skipped, a)
+			continue
+		}
+		targets = append(targets, a)
+	}
+	if len(targets) == 0 {
+		return "unsupported", "本机的 agent 都不支持 " + spec.Transport + " 传输", nil
+	}
+	// 步骤 1：解析槽。任一缺失 → needs_secret，不写任何配置（§7.6/§7.8）。
+	var missing []string
+	values := map[string]string{}
+	for _, slot := range ver.Secrets {
+		v, err := client.LoadSecret(job.ShareID, slot)
+		if err != nil {
+			return "", "", err
+		}
+		if v == "" {
+			missing = append(missing, slot)
+			continue
+		}
+		values[slot] = v
+	}
+	if len(missing) > 0 {
+		sort.Strings(missing)
+		// 记账只含 ID/版本/缺失槽名（retryNeedsSecret 按 Detail 的逗号分隔
+		// 槽名重试），槽引用版定义随之存档；EntrySHA 沿用旧版（配置未动）。
+		rec := InstallRecord{Kind: share.KindMCP, ShareID: job.ShareID, Name: ver.Name,
+			Version: ver.Version, ContentSHA: ver.ContentSHA,
+			EntrySlots: ver.Definition, State: "needs_secret",
+			Detail: strings.Join(missing, ",")}
+		if old != nil && old.EntrySHA != "" {
+			rec.EntrySHA = old.EntrySHA
+		}
+		if err := s.cfg.Ledger.Upsert(rec); err != nil {
+			return "", "", err
+		}
+		return "needs_secret", "缺少密钥槽：" + strings.Join(missing, ", ") +
+			"（lumen secret set " + ver.Name + " <槽名>）", nil
+	}
+	// 槽引用替换成真实值（值只进 agent 配置，§7.8：与手工配置 MCP 同果）。
+	resolved := spec
+	for slot, v := range values {
+		ref := share.SecretRef(slot)
+		for i, a := range resolved.Args {
+			resolved.Args[i] = strings.ReplaceAll(a, ref, v)
+		}
+		for k, ev := range resolved.Env {
+			resolved.Env[k] = strings.ReplaceAll(ev, ref, v)
+		}
+		for k, hv := range resolved.Headers {
+			resolved.Headers[k] = strings.ReplaceAll(hv, ref, v)
+		}
+		resolved.URL = strings.ReplaceAll(resolved.URL, ref, v)
+	}
+	entrySHA := specSHA(resolved)
+	// 步骤 2：冲突检查，全有或全无。同名条目不是 lumen 装的 → conflict；
+	// 已是目标内容（幂等）或上一版 lumen 装的（升级）→ 允许覆盖。
+	var conflicts []string
+	for _, a := range targets {
+		current, err := s.cfg.Agents.ReadMCP(a)
+		if err != nil {
+			return "", "", fmt.Errorf("读 %s 配置失败: %w", a, err)
+		}
+		for _, e := range current {
+			if e.Name != ver.Name {
+				continue
+			}
+			if specSHA(e) == entrySHA || specSHA(e) == specSHA(spec) {
+				continue // 已是目标内容；无槽 MCP 且内容一致也走这里
+			}
+			if old != nil && old.EntrySHA != "" && specSHA(e) == old.EntrySHA {
+				continue // lumen 上一版装的：升级覆盖
+			}
+			conflicts = append(conflicts, a+"/"+ver.Name)
+		}
+	}
+	if len(conflicts) > 0 {
+		return "conflict", "同名条目不是 lumen 装的：" + strings.Join(conflicts, "; "), nil
+	}
+	// 步骤 3：写入——每个 agent 一步，锁/备份/原子最小改动在 WriteMCP 内；
+	// 多个配置文件经 Atomically 同写同败（§10.2/§10.6）。
+	var paths []string
+	if slices.Contains(targets, share.AgentClaude) && s.cfg.Agents.ClaudeJSON != "" {
+		paths = append(paths, s.cfg.Agents.ClaudeJSON)
+	}
+	if slices.Contains(targets, share.AgentCodex) {
+		paths = append(paths, filepath.Join(s.cfg.Agents.CodexDir, "config.toml"))
+	}
+	var written []string
+	if err := configedit.Atomically(func() error {
+		for _, a := range targets {
+			if err := agentcfg.WriteMCP(s.cfg.Agents, a, ver.Name, resolved,
+				filepath.Join(s.cfg.LibraryDir, "backup")); err != nil {
+				return err
+			}
+			written = append(written, a)
+		}
+		return nil
+	}, paths...); err != nil {
+		// ErrHeld（Claude 正在保存自己的配置）与其他 IO 一样是环境级：下一轮重试
+		return "", "", err
+	}
+	// 步骤 4：记账（记 lumen 写进去的那份：sha + 槽引用版条目，不存明文值）。
+	if err := s.cfg.Ledger.Upsert(InstallRecord{
+		Kind: share.KindMCP, ShareID: job.ShareID, Name: ver.Name,
+		Version: ver.Version, ContentSHA: ver.ContentSHA, Agents: written,
+		EntrySHA: entrySHA, EntrySlots: ver.Definition, State: "ok",
+	}); err != nil {
+		return "", "", err
+	}
+	detail = "装到 " + strings.Join(written, ", ")
+	if len(skipped) > 0 {
+		detail += "；跳过 " + strings.Join(skipped, ",") + "（不支持该传输）"
+	}
+	return "ok", detail, nil
+}
+
+// specSHA 是条目的 canonical sha（记账比对基准）。
+func specSHA(s share.MCPSpec) string {
+	b, err := s.Canonical()
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
+}
