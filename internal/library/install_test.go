@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"testing"
 
@@ -57,11 +58,30 @@ func newInstallFixture(t *testing.T, mux *http.ServeMux) *installFixture {
 
 func testSHA(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 
-// serveSkillVersion 注册 skill 版本与归档端点。
-func serveSkillVersion(mux *http.ServeMux, id string, ver int, archive []byte) {
+// serveSkillVersion 注册 skill 版本与归档端点。contentSha 按发布端的同源
+// 算法从文件集真算（S2 prepareSkill 的 manifest），不是假值——安装上报的
+// 状态核对依赖两端一致。
+func serveSkillVersion(mux *http.ServeMux, id string, ver int, files map[string][]byte) {
+	archive, err := share.BuildArchive(files, map[string]bool{"scripts/x.sh": true})
+	if err != nil {
+		panic(err)
+	}
+	var m share.SkillManifest
+	exec := map[string]bool{"scripts/x.sh": true}
+	for rel, body := range files {
+		sum := sha256.Sum256(body)
+		m.Files = append(m.Files, share.SkillFile{Path: rel, SHA256: hex.EncodeToString(sum[:]),
+			Size: int64(len(body)), Executable: exec[rel]})
+	}
+	slices.SortFunc(m.Files, func(a, b share.SkillFile) int { return strings.Compare(a.Path, b.Path) })
+	m.Name = "s3demo"
+	if body, ok := files["SKILL.md"]; ok {
+		_, desc := share.ParseFrontmatter(body)
+		m.Description = share.ClipDescription(desc)
+	}
 	def, _ := json.Marshal(map[string]any{"name": "s3demo"})
 	body, _ := json.Marshal(share.ShareVersion{Kind: "skill", Name: "s3demo",
-		Version: ver, ContentSHA: "c" + fmt.Sprint(ver), ArchiveSHA: testSHA(archive),
+		Version: ver, ContentSHA: m.ContentSHA(), ArchiveSHA: testSHA(archive),
 		Definition: string(def), Secrets: []string{}, Size: int64(len(archive))})
 	mux.HandleFunc("/api/shares/skill/"+id+"/versions/"+fmt.Sprint(ver), func(w http.ResponseWriter, r *http.Request) {
 		w.Write(body)
@@ -101,12 +121,8 @@ func TestInstallSkillHappyPathAndReplay(t *testing.T) {
 		"SKILL.md":     []byte("---\nname: s3demo\ndescription: demo\n---\n# hi\n"),
 		"scripts/x.sh": []byte("echo hi\n"),
 	}
-	archive, err := share.BuildArchive(files, map[string]bool{"scripts/x.sh": true})
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux := http.NewServeMux()
-	serveSkillVersion(mux, "sk1", 1, archive)
+	serveSkillVersion(mux, "sk1", 1, files)
 	f := newInstallFixture(t, mux)
 
 	status, detail, err := f.s.runInstall(context.Background(), installJob("sk1", 1, "skill"))
@@ -147,9 +163,8 @@ func TestInstallSkillHappyPathAndReplay(t *testing.T) {
 
 func TestInstallSkillConflictPreservesForeign(t *testing.T) {
 	files := map[string][]byte{"SKILL.md": []byte("---\nname: s3demo\ndescription: d\n---\n")}
-	archive, _ := share.BuildArchive(files, nil)
 	mux := http.NewServeMux()
-	serveSkillVersion(mux, "sk2", 1, archive)
+	serveSkillVersion(mux, "sk2", 1, files)
 	f := newInstallFixture(t, mux)
 
 	// claude 的 skills 目录预置同名普通目录（用户自己的内容）
@@ -181,9 +196,8 @@ func TestInstallSkillConflictPreservesForeign(t *testing.T) {
 
 func TestInstallSkillRollsBackOnLinkFailure(t *testing.T) {
 	files := map[string][]byte{"SKILL.md": []byte("---\nname: s3demo\ndescription: d\n---\n")}
-	archive, _ := share.BuildArchive(files, nil)
 	mux := http.NewServeMux()
-	serveSkillVersion(mux, "sk3", 1, archive)
+	serveSkillVersion(mux, "sk3", 1, files)
 	f := newInstallFixture(t, mux)
 
 	// codex 的 skills 目录被同名普通文件占位 → MkdirAll 失败（跨平台稳定的环境级失败）
@@ -343,9 +357,8 @@ func TestInstallMCPSSESkipsCodex(t *testing.T) {
 
 func TestInstallUnsupportedNoAgents(t *testing.T) {
 	files := map[string][]byte{"SKILL.md": []byte("---\nname: s3demo\ndescription: d\n---\n")}
-	archive, _ := share.BuildArchive(files, nil)
 	mux := http.NewServeMux()
-	serveSkillVersion(mux, "sk4", 1, archive)
+	serveSkillVersion(mux, "sk4", 1, files)
 	f := newInstallFixture(t, mux)
 	// 删掉两个 agent 目录 → detected 为空
 	os.RemoveAll(f.agents.ClaudeDir)

@@ -103,11 +103,7 @@ func TestReportInstallsStates(t *testing.T) {
 	// 再装一个 skill（同夹具同记账）并手动塞一条 conflict 记账（指令链路
 	// 写入的状态保持原值）
 	files := map[string][]byte{"SKILL.md": []byte("---\nname: s3demo\ndescription: d\n---\n")}
-	skArc, err := share.BuildArchive(files, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	serveSkillVersion(mux, "rp2", 1, skArc)
+	serveSkillVersion(mux, "rp2", 1, files)
 	if status, _, ierr := f.s.runInstall(context.Background(), installJob("rp2", 1, "skill")); ierr != nil || status != "ok" {
 		t.Fatalf("skill install status=%s err=%v", status, ierr)
 	}

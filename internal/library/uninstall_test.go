@@ -16,12 +16,8 @@ import (
 func installSkillForUninstall(t *testing.T, id string) (*installFixture, *InstallRecord) {
 	t.Helper()
 	files := map[string][]byte{"SKILL.md": []byte("---\nname: s3demo\ndescription: d\n---\n")}
-	archive, err := share.BuildArchive(files, nil)
-	if err != nil {
-		t.Fatal(err)
-	}
 	mux := http.NewServeMux()
-	serveSkillVersion(mux, id, 1, archive)
+	serveSkillVersion(mux, id, 1, files)
 	f := newInstallFixture(t, mux)
 	status, detail, err := f.s.runInstall(context.Background(), installJob(id, 1, "skill"))
 	if err != nil || status != "ok" {
