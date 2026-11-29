@@ -80,12 +80,12 @@ func TestCreateInstallJobVisibility(t *testing.T) {
 	shareID := seedPublishedShare(t, d, alice.ID, "skill", "demo-skill", 1, true)
 
 	// bob 可见 → 建指令成功，版本=1
-	id, ver, err := d.CreateInstallJob(bob.ID, dev, shareID)
+	id, ver, err := d.CreateInstallJob(bob.ID, dev, shareID, "skill")
 	if err != nil || ver != 1 {
 		t.Fatalf("id=%s ver=%d err=%v", id, ver, err)
 	}
 	// 幂等：再来一次拿到同一条 pending
-	id2, _, err := d.CreateInstallJob(bob.ID, dev, shareID)
+	id2, _, err := d.CreateInstallJob(bob.ID, dev, shareID, "skill")
 	if err != nil || id2 != id {
 		t.Fatalf("idempotent: %s vs %s err=%v", id2, id, err)
 	}
@@ -93,11 +93,11 @@ func TestCreateInstallJobVisibility(t *testing.T) {
 	if err := d.SetShareFlag(shareID, alice.ID, false, ptrBool(false), nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := d.CreateInstallJob(bob.ID, dev, shareID); !errors.Is(err, ErrNotFound) {
+	if _, _, err := d.CreateInstallJob(bob.ID, dev, shareID, "skill"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v", err)
 	}
 	// 给别人的设备建指令 → 404
-	if _, _, err := d.CreateInstallJob(alice.ID, dev, shareID); !errors.Is(err, ErrNotFound) {
+	if _, _, err := d.CreateInstallJob(alice.ID, dev, shareID, "skill"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -119,7 +119,7 @@ func TestCreateUninstallJobIgnoresVisibility(t *testing.T) {
 		t.Fatal(err)
 	}
 	// uninstall 不要求可见 → 仍能建
-	id, err := d.CreateUninstallJob(bob.ID, dev, shareID)
+	id, err := d.CreateUninstallJob(bob.ID, dev, shareID, "mcp")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -133,7 +133,7 @@ func TestCreateUninstallJobIgnoresVisibility(t *testing.T) {
 		t.Fatalf("job = %+v reason=%q err=%v", job, reason, err)
 	}
 	// 分享行不存在 → 404
-	if _, err := d.CreateUninstallJob(bob.ID, dev, "no-such-share"); !errors.Is(err, ErrNotFound) {
+	if _, err := d.CreateUninstallJob(bob.ID, dev, "no-such-share", "mcp"); !errors.Is(err, ErrNotFound) {
 		t.Fatalf("err = %v", err)
 	}
 }
@@ -240,11 +240,11 @@ func TestInstallAndUninstallJobsIndependent(t *testing.T) {
 	dev := seedInstallDevice(t, d, bob.ID)
 	shareID := seedPublishedShare(t, d, alice.ID, "skill", "xk", 1, true)
 
-	instID, _, err := d.CreateInstallJob(bob.ID, dev, shareID)
+	instID, _, err := d.CreateInstallJob(bob.ID, dev, shareID, "skill")
 	if err != nil {
 		t.Fatal(err)
 	}
-	unID, err := d.CreateUninstallJob(bob.ID, dev, shareID)
+	unID, err := d.CreateUninstallJob(bob.ID, dev, shareID, "skill")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -252,11 +252,11 @@ func TestInstallAndUninstallJobsIndependent(t *testing.T) {
 		t.Fatal("uninstall reused the pending install job")
 	}
 	// 各自再建：分别复用自己 kind 的 pending
-	inst2, _, err := d.CreateInstallJob(bob.ID, dev, shareID)
+	inst2, _, err := d.CreateInstallJob(bob.ID, dev, shareID, "skill")
 	if err != nil || inst2 != instID {
 		t.Fatalf("install reuse: %s vs %s err=%v", inst2, instID, err)
 	}
-	un2, err := d.CreateUninstallJob(bob.ID, dev, shareID)
+	un2, err := d.CreateUninstallJob(bob.ID, dev, shareID, "mcp")
 	if err != nil || un2 != unID {
 		t.Fatalf("uninstall reuse: %s vs %s err=%v", un2, unID, err)
 	}
@@ -271,7 +271,7 @@ func TestListPendingJobsShareKind(t *testing.T) {
 	alice := createShareUser(t, d, "alice")
 	dev := seedInstallDevice(t, d, bob.ID)
 	skill := seedPublishedShare(t, d, alice.ID, "skill", "sk-share", 1, true)
-	if _, _, err := d.CreateInstallJob(bob.ID, dev, skill); err != nil {
+	if _, _, err := d.CreateInstallJob(bob.ID, dev, skill, "skill"); err != nil {
 		t.Fatal(err)
 	}
 	rows, err := d.ListPendingJobs(dev)
@@ -280,5 +280,28 @@ func TestListPendingJobsShareKind(t *testing.T) {
 	}
 	if rows[0].Kind != "install" || rows[0].ShareKind != "skill" {
 		t.Fatalf("row = %+v", rows[0])
+	}
+	// 冒烟抓到的缺失通道：install 指令必须带目标版本（wire Version）
+	if rows[0].Version != 1 {
+		t.Fatalf("version = %d, want 1（row=%+v）", rows[0].Version, rows[0])
+	}
+}
+
+// URL 的 kind 段与分享实际 kind 不一致 → ErrNotFound（404，不泄露存在性）。
+func TestInstallJobKindMismatch(t *testing.T) {
+	d := openShareTestDB(t)
+	bob := createShareUser(t, d, "bob")
+	alice := createShareUser(t, d, "alice")
+	dev := seedInstallDevice(t, d, bob.ID)
+	shareID := seedPublishedShare(t, d, alice.ID, "skill", "kmm", 1, true)
+	if _, _, err := d.CreateInstallJob(bob.ID, dev, shareID, "mcp"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("mismatched kind install err = %v", err)
+	}
+	if _, err := d.CreateUninstallJob(bob.ID, dev, shareID, "mcp"); !errors.Is(err, ErrNotFound) {
+		t.Fatalf("mismatched kind uninstall err = %v", err)
+	}
+	// 一致的 kind 正常
+	if _, _, err := d.CreateInstallJob(bob.ID, dev, shareID, "skill"); err != nil {
+		t.Fatal(err)
 	}
 }

@@ -98,6 +98,7 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 			ID:         j.ID,
 			Kind:       j.Kind,
 			ShareID:    j.ShareID,
+			Version:    j.Version, // install/uninstall：目标版本（冒烟抓到的缺失通道）
 			DraftID:    j.DraftID,
 			ItemKey:    j.ItemKey, // prepare：客户端按它定位本机文件（主设计 §10）
 			TargetKind: targetKind,

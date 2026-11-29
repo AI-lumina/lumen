@@ -505,3 +505,40 @@ func TestWriteDBErrBadRequest(t *testing.T) {
 		t.Fatalf("writeDBErr(ErrBadRequest) = %d %s, want 400 bad_request", rec.Code, rec.Body.String())
 	}
 }
+
+
+// install 指令经 GET /api/device/jobs 下发时必须带 Version（冒烟抓到的缺失
+// 通道：S2 的 wire 映射只填 prepare 需要的字段，install 拿到 0 版本必然
+// failed 终态"指令缺少版本号"）。设备侧 Bearer 取自己名下的 pending 指令。
+func TestDeviceJobsCarryInstallVersion(t *testing.T) {
+	_, tsrv, env := newShareEnv(t)
+	shareID, _ := setupInstalledShare(t, tsrv, env)
+	bobDev := registerDevice(t, tsrv, env.otherToken, "bob-dev2")
+
+	code, body := jsonRequest(t, tsrv, http.MethodPost, "Bearer "+env.otherToken,
+		"/api/shares/skill/"+shareID+"/install", map[string]string{"deviceId": bobDev})
+	if code != 200 {
+		t.Fatalf("install = %d %s", code, body)
+	}
+	req, _ := http.NewRequest("GET", tsrv.URL+"/api/device/jobs", nil)
+	req.Header.Set("Authorization", "Bearer "+env.otherToken)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var jobs share.JobsResponse
+	json.NewDecoder(resp.Body).Decode(&jobs)
+	resp.Body.Close()
+	for _, j := range jobs.Jobs {
+		if j.Kind == "install" && j.ShareID == shareID {
+			if j.Version != 1 {
+				t.Fatalf("install job version = %d, want 1（job=%+v）", j.Version, j)
+			}
+			if j.TargetKind != "skill" {
+				t.Fatalf("install job targetKind = %q, want skill", j.TargetKind)
+			}
+			return
+		}
+	}
+	t.Fatalf("no install job for %s: %+v", shareID, jobs.Jobs)
+}

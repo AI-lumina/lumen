@@ -55,9 +55,9 @@ func (s *Server) handleInstallJob(w http.ResponseWriter, r *http.Request, kind s
 		err     error
 	)
 	if kind == "install" {
-		jobID, version, err = s.DB.CreateInstallJob(user.ID, in.DeviceID, id)
+		jobID, version, err = s.DB.CreateInstallJob(user.ID, in.DeviceID, id, shareKind)
 	} else {
-		jobID, err = s.DB.CreateUninstallJob(user.ID, in.DeviceID, id)
+		jobID, err = s.DB.CreateUninstallJob(user.ID, in.DeviceID, id, shareKind)
 	}
 	if err != nil {
 		writeDBErr(w, err)

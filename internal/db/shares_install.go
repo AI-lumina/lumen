@@ -31,7 +31,9 @@ type InstallStatusRow struct {
 // （经 listShares → ShareCanSeeSQL 单谓词，不另写条件）；幂等：已有 pending
 // install 指令时复用。设备不存在、设备不属于 owner、分享不可见一律
 // ErrNotFound（404 语义，不泄露存在性）；分享还没有已发布版本 → ErrBadRequest。
-func (d *DB) CreateInstallJob(ownerID, deviceID, shareID string) (string, int, error) {
+// kind 是 URL 里的分享类型段：与分享行的 kind 不一致按不存在处理（404，
+// 不给猜类型留口子）。
+func (d *DB) CreateInstallJob(ownerID, deviceID, shareID, kind string) (string, int, error) {
 	var devOwner string
 	err := d.QueryRow(`SELECT user_id FROM devices WHERE id = ?`, deviceID).Scan(&devOwner)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -48,7 +50,7 @@ func (d *DB) CreateInstallJob(ownerID, deviceID, shareID string) (string, int, e
 	if err != nil {
 		return "", 0, err
 	}
-	if len(rows) == 0 {
+	if len(rows) == 0 || rows[0].Kind != kind {
 		return "", 0, ErrNotFound
 	}
 	version := rows[0].CurrentVersion
@@ -60,7 +62,9 @@ func (d *DB) CreateInstallJob(ownerID, deviceID, shareID string) (string, int, e
 
 // CreateUninstallJob 为（设备, 分享）建 uninstall 指令。不校验可见性（§6：
 // 撤回之后也要能卸载），但分享行必须存在。reason 是 "user"。
-func (d *DB) CreateUninstallJob(ownerID, deviceID, shareID string) (string, error) {
+// kind 的用途同 CreateInstallJob：不一致按不存在（卸载不受可见性限制，
+// 但类型还是要对得上）。
+func (d *DB) CreateUninstallJob(ownerID, deviceID, shareID, kind string) (string, error) {
 	var devOwner string
 	err := d.QueryRow(`SELECT user_id FROM devices WHERE id = ?`, deviceID).Scan(&devOwner)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -73,8 +77,10 @@ func (d *DB) CreateUninstallJob(ownerID, deviceID, shareID string) (string, erro
 		return "", ErrNotFound
 	}
 	var version int
-	err = d.QueryRow(`SELECT current_version FROM shares WHERE id = ?`, shareID).Scan(&version)
-	if errors.Is(err, sql.ErrNoRows) {
+	var shareKind string
+	err = d.QueryRow(`SELECT current_version, kind FROM shares WHERE id = ?`, shareID).
+		Scan(&version, &shareKind)
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && shareKind != kind) {
 		return "", ErrNotFound
 	}
 	if err != nil {

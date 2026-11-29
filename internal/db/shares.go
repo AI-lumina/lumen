@@ -295,6 +295,7 @@ type JobRow struct {
 	UserID    string
 	Kind      string
 	ShareID   string
+	Version   int // install/uninstall：目标版本；S2 的 prepare 不用（wire omitempty）
 	DraftID   string
 	State     string
 	Result    string
@@ -478,7 +479,7 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	if _, err := d.Exec(`UPDATE jobs SET state='expired' WHERE device_id=? AND state='pending' AND expires_at < ?`, deviceID, now); err != nil {
 		return nil, err
 	}
-	rows, err := d.Query(`SELECT j.id, j.device_id, j.kind, j.share_id, j.draft_id, j.state, j.result,
+	rows, err := d.Query(`SELECT j.id, j.device_id, j.kind, j.share_id, j.version, j.draft_id, j.state, j.result,
 		COALESCE(d.item_key, '') AS item_key, COALESCE(d.kind, '') AS draft_kind,
 		COALESCE(s.kind, '') AS share_kind
 		FROM jobs j
@@ -493,7 +494,7 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	for rows.Next() {
 		var r JobRow
 		var shareID, draftID sql.NullString
-		if err := rows.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &draftID, &r.State, &r.Result, &r.ItemKey, &r.DraftKind, &r.ShareKind); err != nil {
+		if err := rows.Scan(&r.ID, &r.DeviceID, &r.Kind, &shareID, &r.Version, &draftID, &r.State, &r.Result, &r.ItemKey, &r.DraftKind, &r.ShareKind); err != nil {
 			return nil, err
 		}
 		r.ShareID, r.DraftID = shareID.String, draftID.String
