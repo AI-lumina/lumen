@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 
 	"lumen/internal/share"
@@ -68,4 +69,20 @@ func PutInstalls(ctx context.Context, host, token string, reports []share.Instal
 func sha256Hex(b []byte) string {
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// ListShares 拉当前用户的分享列表（kind 过滤；Bearer 或网页 cookie 皆可，
+// 服务端在 prot 组）。CLI 的 secret/library 子命令按名字解析分享 ID 用。
+func ListShares(ctx context.Context, host, token, kind string) ([]share.ShareRow, error) {
+	var out struct {
+		Shares []share.ShareRow `json:"shares"`
+	}
+	path := "/api/shares"
+	if kind != "" {
+		path += "?kind=" + url.QueryEscape(kind)
+	}
+	if err := doJSON(ctx, http.MethodGet, host, path, nil, token, &out); err != nil {
+		return nil, err
+	}
+	return out.Shares, nil
 }

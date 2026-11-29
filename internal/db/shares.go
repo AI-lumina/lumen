@@ -529,19 +529,9 @@ func (d *DB) ExpireStale(now int64) error {
 	return err
 }
 
-// ShareRow 是分享列表行：含发布者用户名（资源库共享列表的 @username，本次新增）。
-type ShareRow struct {
-	ID             string `json:"id"`
-	Kind           string `json:"kind"`
-	Name           string `json:"name"`
-	OwnerID        string `json:"-"`
-	OwnerUsername  string `json:"ownerUsername"`
-	Visibility     string `json:"visibility"`
-	Shared         bool   `json:"shared"`
-	CurrentVersion int    `json:"currentVersion"`
-	CreatedAt      int64  `json:"createdAt"`
-	UpdatedAt      int64  `json:"updatedAt"`
-}
+// ShareRow 是分享列表行。字段与 JSON 标签的唯一事实源在 internal/share
+// （CLI 与前端共用）；这里以别名引用，既有代码零改动。
+type ShareRow = share.ShareRow
 
 // ListSharesForUser 按 ShareCanSeeSQL 返回我可见的分享（主设计 §6 唯一谓词）。
 func (d *DB) ListSharesForUser(userID string) ([]ShareRow, error) {

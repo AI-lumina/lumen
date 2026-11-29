@@ -372,6 +372,12 @@ func ClearLocalState() error {
 	return firstErr
 }
 
+// StateDir 返回客户端状态目录（state.db 与 library/ 的父目录）。
+// Windows 在 %LOCALAPPDATA%\lumen，其他平台 os.UserConfigDir()/lumen；
+// LUMEN_CONFIG_DIR 可覆盖（测试用）。CLI 的 secret/library 子命令与 watcher
+// 的分享循环共用这一处推导。
+func StateDir() (string, error) { return stateDir() }
+
 func stateDir() (string, error) {
 	if d := strings.TrimSpace(os.Getenv("LUMEN_CONFIG_DIR")); d != "" {
 		return d, nil

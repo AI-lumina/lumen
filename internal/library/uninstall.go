@@ -137,3 +137,16 @@ func (s *Syncer) setAsideEntity(rec InstallRecord) error {
 	}
 	return os.Rename(rec.EntityDir, dst)
 }
+
+// NewLocalUninstaller 构造只做本地卸载的执行器（CLI 用，不触网）。
+func NewLocalUninstaller(cfg Config) *LocalUninstaller {
+	return &LocalUninstaller{syncer: New(cfg)}
+}
+
+// LocalUninstaller 是 CLI 的本地卸载入口。
+type LocalUninstaller struct{ syncer *Syncer }
+
+// UninstallLocal 执行卸载并清记账（不联网；watcher 下轮上报收敛）。
+func (u *LocalUninstaller) UninstallLocal(rec InstallRecord) (string, error) {
+	return u.syncer.uninstallRecord(rec)
+}

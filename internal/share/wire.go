@@ -156,3 +156,19 @@ type DeviceJobStatus struct {
 	Status  string `json:"status,omitempty"` // 设备回报的结果状态（done 时有）
 	Detail  string `json:"detail,omitempty"`
 }
+
+// ShareRow 是分享列表行：含发布者用户名（资源库共享列表的 @username）。
+// wire 是这组 JSON 标签的唯一事实源——服务端 db 层以类型别名引用它，
+// CLI 的分享列表解码与前端 types.ts 都以这里为准。
+type ShareRow struct {
+	ID             string `json:"id"`
+	Kind           string `json:"kind"`
+	Name           string `json:"name"`
+	OwnerID        string `json:"-"`
+	OwnerUsername  string `json:"ownerUsername"`
+	Visibility     string `json:"visibility"`
+	Shared         bool   `json:"shared"`
+	CurrentVersion int    `json:"currentVersion"`
+	CreatedAt      int64  `json:"createdAt"`
+	UpdatedAt      int64  `json:"updatedAt"`
+}

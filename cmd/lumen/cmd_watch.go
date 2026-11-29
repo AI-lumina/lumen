@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"flag"
+	"fmt"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -52,13 +53,22 @@ func cmdWatch(args []string) error {
 		Quiet:     *quiet,
 	}
 
-	// 分享循环（skill / MCP 的清单上报与取指令）跟着 watcher 一起跑；两家的目录
-	// 与采集用的是同几个。
+	// 分享循环（skill / MCP 的清单上报、取指令与安装）跟着 watcher 一起跑；
+	// 两家的目录与采集用的是同几个。安装记账在 state.db；打不开时安装停用
+	// 但采集与清单不受影响（Ledger=nil，Tick 对 install/uninstall 记日志跳过）。
 	agents := agentcfg.Config{ClaudeDir: cfg.ClaudeDir, CodexDir: cfg.CodexDir}
 	if err := agents.Fill(); err != nil {
 		return errors.New("无法定位家目录：" + err.Error())
 	}
 	lib := library.Config{ServerURL: host, Token: token, Agents: agents, Quiet: *quiet}
+	if stateDir, serr := watcher.StateDir(); serr == nil {
+		lib.LibraryDir = filepath.Join(stateDir, "library")
+		if ledger, lerr := library.OpenLedger(filepath.Join(stateDir, "state.db")); lerr == nil {
+			lib.Ledger = ledger
+		} else {
+			fmt.Fprintf(os.Stderr, "lumen: 安装记账不可用（%v），分享安装停用\n", lerr)
+		}
+	}
 	cfg.ShareLoop = func(ctx context.Context) { library.Run(ctx, lib) }
 
 	// Ctrl-C / 终止信号 → 干净退出（释放单例锁与状态库）
