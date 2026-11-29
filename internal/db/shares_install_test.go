@@ -230,3 +230,34 @@ func TestGetShareVersionDetail(t *testing.T) {
 		t.Fatalf("err = %v", err)
 	}
 }
+
+// install 与 uninstall 的 pending 互不复用：同设备同分享各有一条 pending 指令。
+// 复用查询若丢了 kind 条件，uninstall 会错误地复用 install 的指令——钉住它。
+func TestInstallAndUninstallJobsIndependent(t *testing.T) {
+	d := openShareTestDB(t)
+	bob := createShareUser(t, d, "bob")
+	alice := createShareUser(t, d, "alice")
+	dev := seedInstallDevice(t, d, bob)
+	shareID := seedPublishedShare(t, d, alice.ID, "skill", "xk", 1, true)
+
+	instID, _, err := d.CreateInstallJob(bob, dev, shareID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	unID, err := d.CreateUninstallJob(bob.ID, dev, shareID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if instID == unID {
+		t.Fatal("uninstall reused the pending install job")
+	}
+	// 各自再建：分别复用自己 kind 的 pending
+	inst2, _, err := d.CreateInstallJob(bob, dev, shareID)
+	if err != nil || inst2 != instID {
+		t.Fatalf("install reuse: %s vs %s err=%v", inst2, instID, err)
+	}
+	un2, err := d.CreateUninstallJob(bob.ID, dev, shareID)
+	if err != nil || un2 != unID {
+		t.Fatalf("uninstall reuse: %s vs %s err=%v", un2, unID, err)
+	}
+}
