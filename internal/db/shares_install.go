@@ -24,7 +24,7 @@ type InstallStatusRow struct {
 	DeviceName string `json:"deviceName"`
 	Version    int    `json:"version"`
 	State      string `json:"state"`
-	Agents     string `json:"-"` // JSON 数组原文，handler 原样透传
+	Agents     string `json:"-"` // JSON 数组原文；徽标聚合在服务端用，不透传前端
 }
 
 // CreateInstallJob 为（设备, 分享）建 install 指令。分享必须对 owner 可见

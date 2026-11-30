@@ -219,8 +219,8 @@ func SetJSONMember(raw []byte, table, key string, value []byte) ([]byte, error) 
 	return jsonGate(jsonSplice(raw, start+1, start+1, ins))
 }
 
-// jsonGate 是 SetJSONMember 的出口门禁：splice 后整体必须仍是合法 JSON，
-// 不合法就拒绝（不产出坏文件）。
+// jsonGate 是 Set/DelJSONMember 的出口门禁：splice 后整体必须仍是合法
+// JSON，不合法就拒绝（不产出坏文件）。
 func jsonGate(out []byte) ([]byte, error) {
 	if !json.Valid(out) {
 		return nil, fmt.Errorf("json: 编辑后不是合法 JSON，拒绝写入")
@@ -263,7 +263,11 @@ func DelJSONMember(raw []byte, table, key string) (out []byte, changed bool, err
 			} else if i > 0 {
 				a = prevComma(raw, tMembers[i-1].ValEnd, tm.KeyStart)
 			}
-			return jsonSplice(raw, a, b, nil), true, nil
+			out, gerr := jsonGate(jsonSplice(raw, a, b, nil))
+			if gerr != nil {
+				return nil, false, gerr
+			}
+			return out, true, nil
 		}
 		return raw, false, nil
 	}

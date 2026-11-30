@@ -3,6 +3,7 @@ package library
 
 import (
 	"context"
+	"net/http"
 	"os"
 	"strings"
 
@@ -48,12 +49,17 @@ func (s *Syncer) retryNeedsSecret(ctx context.Context) {
 		// 自取定义，这里只消费它的 404。
 		if _, err := client.GetShareVersion(ctx, s.cfg.ServerURL, s.cfg.Token,
 			share.KindMCP, rec.ShareID, rec.Version); err != nil {
-			if _, rejected := client.IsRejected(err); rejected {
-				// 不可见：保留记账标撤回（不再重试，§7.8）
-				rec.State = "source_revoked"
-				if uerr := s.cfg.Ledger.Upsert(rec); uerr != nil {
-					s.errorf("标记撤回 %s: %v", rec.ShareID, uerr)
+			if st, rejected := client.IsRejected(err); rejected {
+				// 只有不可见（404）才终态撤回；401/403 等其他 4xx 按本轮
+				// 环境问题跳过（§11：401 本轮放弃），needs_secret 记账保留
+				if st == http.StatusNotFound {
+					rec.State = "source_revoked"
+					if uerr := s.cfg.Ledger.Upsert(rec); uerr != nil {
+						s.errorf("标记撤回 %s: %v", rec.ShareID, uerr)
+					}
+					continue
 				}
+				s.errorf("retry %s: 取定义被拒（%d），本轮跳过", rec.Name, st)
 				continue
 			}
 			s.errorf("retry %s: 取定义失败: %v", rec.Name, err)

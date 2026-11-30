@@ -80,7 +80,9 @@ func (s *Syncer) installSkill(ctx context.Context, job share.Job) (string, strin
 	data, err := client.DownloadArchive(ctx, s.cfg.ServerURL, s.cfg.Token,
 		job.ShareID, job.Version, ver.ArchiveSHA)
 	if err != nil {
-		if _, rejected := client.IsRejected(err); rejected {
+		// 只对判定性的拒绝（不可见/禁止）终态；401 等按环境级下一轮重试（§11）
+		if st, rejected := client.IsRejected(err); rejected &&
+			(st == http.StatusNotFound || st == http.StatusForbidden) {
 			return "failed", fmt.Sprintf("服务端拒绝（下载）：%v", err), nil
 		}
 		return "", "", err
