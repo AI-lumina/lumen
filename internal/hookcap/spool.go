@@ -91,7 +91,9 @@ func (s Spool) acquire() (release func(), busy bool, err error) {
 			f.Close()
 			return func() { os.Remove(s.lockPath()) }, false, nil
 		}
-		if !errors.Is(err, os.ErrExist) {
+		// Windows：os.Remove 后紧接的同名 O_EXCL create 会拿到 ERROR_ACCESS_DENIED
+		// （映射为 ErrPermission 而非 ErrExist）——锁竞争的常态，按「有人持有」重试。
+		if !errors.Is(err, os.ErrExist) && !errors.Is(err, os.ErrPermission) {
 			return nil, false, err
 		}
 		time.Sleep(lockWait)

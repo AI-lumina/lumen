@@ -49,6 +49,14 @@ type Config struct {
 	// ShareLoop 是 skill / MCP 的分享循环，由 CLI 层注入（library.Run）。nil 表示
 	// 不跑。watcher 不认识 library 包，两个包互不依赖。
 	ShareLoop func(ctx context.Context)
+
+	// DrainLoop 是 hook 事件的 drain 循环（hook-capture 设计 §9，hookcap.DrainLoop），
+	// 由 CLI 层注入。nil 表示不跑。与 ShareLoop 同款纪律：独立 goroutine、失败只写
+	// 日志、不碰采集的进程内状态（hookcap 不认识 watcher 的采集状态，watcher 也
+	// 不认识 hookcap——依赖方向经这个函数字段在编译期钉死）。与 ShareLoop 不同，
+	// --once 也启动：冒烟（设计 §12）靠 watch --once 驱动 drain 完成合成上传，
+	// 且 drain 的事件消费只在上传成功后发生，进程中途退出不会丢事件。
+	DrainLoop func(ctx context.Context)
 }
 
 // Run 是 watcher 主循环：单例锁 → 反复「发现 → 去抖决策 → 转换/脱敏/上传 →
@@ -84,6 +92,7 @@ func Run(ctx context.Context, cfg Config) error {
 	cfg.logf("watching codex=%s claude=%s zcode=%s server=%s interval=%s (once=%v backfill=%v)",
 		cfg.CodexDir, cfg.ClaudeDir, cfg.ZcodeDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
 	startShareLoop(ctx, cfg)
+	startDrainLoop(ctx, cfg)
 
 	states := make(map[string]FileState)
 	deniedSeen := make(map[string]bool) // deny 跳过只记一次日志
@@ -146,6 +155,25 @@ func startShareLoop(ctx context.Context, cfg Config) {
 				}
 			}()
 			cfg.ShareLoop(ctx)
+		}(ctx)
+	}
+}
+
+// startDrainLoop 在注入了 DrainLoop 时启动 hook 采集的 drain 循环（hook-capture
+// 设计 §9）。纪律与 startShareLoop 完全一致（含 panic recover 与「停摆到重启」
+// 的取舍，理由见 startShareLoop 注释），唯一差别是 --once 也启动：drain 的首轮
+// 是立即执行的，--once 的几秒窗口足够把已在 spool 里的事件合成上传，这正是
+// 冒烟脚本（设计 §12）驱动全流程的方式。
+func startDrainLoop(ctx context.Context, cfg Config) {
+	if cfg.DrainLoop != nil {
+		go func(ctx context.Context) {
+			defer func() {
+				if r := recover(); r != nil {
+					cfg.logErrf("hook drain loop panicked, it stays down until the watcher restarts: %v\n%s",
+						r, debug.Stack())
+				}
+			}()
+			cfg.DrainLoop(ctx)
 		}(ctx)
 	}
 }

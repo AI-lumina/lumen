@@ -107,7 +107,11 @@ func TestSpoolConcurrentWriters(t *testing.T) {
 		go func(i int) {
 			defer wg.Done()
 			for j := 0; j < 5; j++ {
-				_ = s.Append(mkEvent("cursor", "shared", KindToolUse, int64(i*10+j)))
+				// Append 的失败会丢事件：不许吞错误（Windows 锁竞态回归就靠这里先红）
+				if err := s.Append(mkEvent("cursor", "shared", KindToolUse, int64(i*10+j))); err != nil {
+					t.Errorf("append %d/%d: %v", i, j, err)
+					return
+				}
 			}
 		}(i)
 	}

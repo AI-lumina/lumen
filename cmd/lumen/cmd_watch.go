@@ -13,7 +13,9 @@ import (
 
 	"lumen/internal/agentcfg"
 	"lumen/internal/client"
+	"lumen/internal/hookcap"
 	"lumen/internal/library"
+	"lumen/internal/transcript"
 	"lumen/internal/watcher"
 )
 
@@ -70,6 +72,27 @@ func cmdWatch(args []string) error {
 		}
 	}
 	cfg.ShareLoop = func(ctx context.Context) { library.Run(ctx, lib) }
+
+	// hook 采集的 drain 循环（hook-capture 设计 §9）：把 spool 事件合成会话并走
+	// 既有上传管线。登录态每轮经 LoadAuth 现取——未登录整轮静默跳过；上传复用
+	// watcher.Upload（hook 合成稿没有图片，blob 恒 nil；repo 归属由 Upload 内的
+	// fillGitRepo 按会话 cwd 补齐）。spool 落点与 lumen hook 接收器同一个目录。
+	drain := &hookcap.Drainer{
+		Spool: hookcap.Spool{Dir: hookSpoolDir()},
+		Auth: func() (string, string, bool) {
+			h, t, err := client.LoadAuth()
+			if err != nil {
+				return "", "", false
+			}
+			return h, t, true
+		},
+		Upload: func(ctx context.Context, host, token string, tr *transcript.UnifiedTranscript) error {
+			_, err := watcher.Upload(ctx, host, token, tr, nil)
+			return err
+		},
+		Quiet: *quiet,
+	}
+	cfg.DrainLoop = func(ctx context.Context) { hookcap.DrainLoop(ctx, drain) }
 
 	// Ctrl-C / 终止信号 → 干净退出（释放单例锁与状态库）
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
