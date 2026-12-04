@@ -277,7 +277,7 @@ lumen ui --browser           # wails 构建里强制浏览器模式
 |---|---|
 | `lumen login <host>` | 设备码登录（浏览器授权），token 存 OS keyring |
 | `lumen status` | 登录态 + watcher 运行状态 |
-| `lumen watch` | 前台启动采集循环 `[--once] [--backfill] [--interval 10s] [--quiet]`（`install` 之后通常不用手敲） |
+| `lumen watch` | 前台启动采集循环 `[--once] [--backfill] [--interval 10s] [--quiet] [--detach]`（`install` 之后通常不用手敲；`--detach` 后台分离，登录自启不弹终端） |
 | `lumen install` | 复制到稳定路径 + 注册开机自启 + 立即拉起 |
 | `lumen upload <file>` | 手动上传单个会话文件（按路径识别来源：`.claude/projects/` 或 `.codex/sessions/` 之下） |
 | `lumen allow` / `deny` | 允许/禁止当前目录对应仓库的上传 |
