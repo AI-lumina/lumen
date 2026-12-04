@@ -223,11 +223,7 @@ func fillGitRepo(tr *transcript.UnifiedTranscript) {
 	tr.Git.Repo = repo
 }
 
-var (
-	reRemoteSSH   = regexp.MustCompile(`git@([^:]+):(.+?)(?:\.git)?$`)
-	reRemoteHTTPS = regexp.MustCompile(`https?://([^/]+)/(.+?)(?:\.git)?$`)
-	reGitdirLine  = regexp.MustCompile(`(?m)^gitdir:\s*(.+)$`)
-)
+var reGitdirLine = regexp.MustCompile(`(?m)^gitdir:\s*(.+)$`)
 
 // ResolveRepoID 从 cwd（或其祖先目录）的 .git/config 读取 origin remote，
 // 归一化为小写 host/owner/repo（如 "github.com/owner/repo"）。
@@ -242,7 +238,7 @@ func ResolveRepoID(cwd string) *string {
 	if root == "" {
 		return nil
 	}
-	id := parseRemoteURL(readOriginURL(root))
+	id := transcript.ParseRemoteURL(readOriginURL(root))
 	if id == "" {
 		return nil
 	}
@@ -336,19 +332,4 @@ func originRemoteURL(config string) string {
 		}
 	}
 	return url
-}
-
-// parseRemoteURL 把 SSH / HTTPS remote URL 归一化为小写 host/owner/repo。
-func parseRemoteURL(url string) string {
-	url = strings.TrimSpace(url)
-	if url == "" {
-		return ""
-	}
-	if m := reRemoteSSH.FindStringSubmatch(url); m != nil {
-		return strings.ToLower(m[1] + "/" + m[2])
-	}
-	if m := reRemoteHTTPS.FindStringSubmatch(url); m != nil {
-		return strings.ToLower(m[1] + "/" + m[2])
-	}
-	return ""
 }
