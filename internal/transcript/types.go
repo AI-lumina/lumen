@@ -5,6 +5,7 @@ package transcript
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"time"
 )
 
@@ -16,8 +17,17 @@ const (
 	SourceZcode      Source = "zcode"
 )
 
+// hookSourceRe 是 hook 会话采集（设计 2026-12-04 §5.3）的来源模式：`hook-<工具id>`。
+// transcript 只认模式，不认具体工具名——hook- 前缀下哪些 id 合法由
+// internal/hookcap 的描述表定义（transcript 不反向依赖上层，与任务标记
+// 语法定在 task 的理由相同）。
+var hookSourceRe = regexp.MustCompile(`^hook-[a-z0-9][a-z0-9-]{0,30}$`)
+
 func (s Source) Valid() bool {
-	return s == SourceClaudeCode || s == SourceCodex || s == SourceZcode
+	if s == SourceClaudeCode || s == SourceCodex || s == SourceZcode {
+		return true
+	}
+	return hookSourceRe.MatchString(string(s))
 }
 
 func (s *Source) UnmarshalJSON(b []byte) error {

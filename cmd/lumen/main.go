@@ -40,6 +40,7 @@ var commands = map[string]func([]string) error{
 	"logout":  cmdLogout,
 	"secret":  cmdSecret,
 	"library": cmdLibrary,
+	"hook":    cmdHook,
 }
 
 func main() {
