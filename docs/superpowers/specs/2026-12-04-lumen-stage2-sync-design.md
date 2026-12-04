@@ -18,8 +18,8 @@
 
 ```
 skills/<name>/SKILL.md（+ 同目录支撑文件）
-mcp/<name>.yaml        # {"transport":"stdio","command":"...","args":["..."],"env":{...}}
-                       # 密钥用 {{lumen-secret:槽}} 声明；明文密钥 → 拒装
+mcp/<name>.yaml        # transport/command/args/env/headers；args 与 env 只支持块写法
+                       # （下一行缩进）；密钥用 {{lumen-secret:槽}} 声明；明文密钥 → 拒装
 docs/                  # v1 对账不消费（资产库 v1 的输入）
 lumen.yaml、rules/     # v1 对账忽略（status 里注明）
 ```
