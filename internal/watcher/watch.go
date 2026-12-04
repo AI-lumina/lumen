@@ -76,9 +76,15 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
-	listener, err := net.Listen("tcp", SingletonAddr)
+	// 单例锁：同一台机器只允许一个 watcher。LUMEN_SINGLETON_PORT 可换端口——
+	// 冒烟与多实例测试的隔离手段（与 LUMEN_CONFIG_DIR 同一风格），生产不该设。
+	singletonAddr := SingletonAddr
+	if p := strings.TrimSpace(os.Getenv("LUMEN_SINGLETON_PORT")); p != "" {
+		singletonAddr = "127.0.0.1:" + p
+	}
+	listener, err := net.Listen("tcp", singletonAddr)
 	if err != nil {
-		cfg.logf("lumen watcher already running (port %s busy), exiting", SingletonAddr)
+		cfg.logf("lumen watcher already running (port %s busy), exiting", singletonAddr)
 		return nil
 	}
 	defer listener.Close()
