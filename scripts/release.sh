@@ -43,8 +43,23 @@ echo "==> web build"
 echo "==> build binaries"
 rm -rf "${DIST}"
 mkdir -p "${DIST}"
+# Windows 客户端必带桌面窗口（Wails v3，纯 Go、CGO_ENABLED=0），写死 -tags wails；
+# linux64 服务端不受影响（GUI 代码只在 cmd/lumen 且有 tag 隔离）。
+# 可选：本机装了 go-winres 时给 lumen.exe 嵌入图标资源。.syso 必须落在 cmd/lumen
+# （主包目录）才会被 go build 自动吃掉，且只包住客户端这次构建（别带进服务端）；
+# winres.json 里的图标路径按 go-winres 语义相对 json 所在目录解析，PNG 自动转
+# ico 并缩出多尺寸。没装 go-winres 则跳过，二进制无资源图标，功能无损。
+WINRES_SYSO=""
+if command -v go-winres >/dev/null 2>&1; then
+  echo "==> go-winres (icon resource)"
+  go-winres make --in build/windows/winres.json --out cmd/lumen/rsrc --arch amd64
+  WINRES_SYSO="cmd/lumen/rsrc_windows_amd64.syso"
+else
+  echo "==> go-winres not found, skip icon resource (install: go install github.com/tc-hib/go-winres@latest)"
+fi
 # 注意：web build 产物在 internal/api/webdist，先 build web 再 build server 才会嵌入
-GOOS=windows GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o "${DIST}/lumen.exe" ./cmd/lumen
+GOOS=windows GOARCH=amd64 go build -tags wails -ldflags "${LDFLAGS}" -o "${DIST}/lumen.exe" ./cmd/lumen
+[ -n "$WINRES_SYSO" ] && rm -f "$WINRES_SYSO"
 GOOS=windows GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o "${DIST}/lumen-server.exe" ./cmd/lumen-server
 GOOS=linux  GOARCH=amd64 go build -ldflags "${LDFLAGS}" -o "${DIST}/lumen-server-linux" ./cmd/lumen-server
 cp DEPLOY.md Dockerfile "${DIST}/"

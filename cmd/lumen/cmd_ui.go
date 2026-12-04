@@ -1,12 +1,20 @@
 // cmdUi 实现 `lumen ui`：本机图形控制台（设计
 // docs/superpowers/specs/2026-12-04-lumen-ui-console-design.md）。
 //
-//	lumen ui [--addr 127.0.0.1:0] [--no-open]
+//	lumen ui [--addr 127.0.0.1:0] [--no-open] [--browser]
 //
-// 起一个只绑回环的本地 HTTP 控制台（随机空闲端口），打印并自动打开带令牌的
-// URL，Ctrl+C 退出。LUMEN_UI_ADDR / LUMEN_UI_NO_OPEN 环境变量是同一件事的
-// 覆盖口（冒烟与测试用）。它不新增写入口：hook 动作 = hookcap.Install/Remove、
-// sync 动作 = client.Settings + reconcile.Reconciler——与 CLI 完全同一实现链。
+// 两种形态由构建标签决定（presentUI 按标签二选一）：
+//
+//   - 默认构建：浏览器模式——只绑回环的本地 HTTP 控制台（随机空闲端口），
+//     打印并自动打开带令牌的 URL（Edge/Chrome --app 独立窗口，否则系统默认
+//     浏览器），Ctrl+C 退出；
+//   - -tags wails：桌面窗口 + 系统托盘——控制台 Handler 直接挂进 Wails 的
+//     资产管线（不经 TCP、无令牌），窗口关闭即退出本进程（watcher 不受影响）；
+//     --browser 回到浏览器模式（调试与降级口）。
+//
+// LUMEN_UI_ADDR / LUMEN_UI_NO_OPEN 环境变量是同一件事的覆盖口（冒烟与测试用）。
+// 它不新增写入口：hook 动作 = hookcap.Install/Remove、sync 动作 =
+// client.Settings + reconcile.Reconciler——与 CLI 完全同一实现链。
 package main
 
 import (
@@ -31,8 +39,9 @@ import (
 
 func cmdUi(args []string) error {
 	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
-	addr := fs.String("addr", envDefault("LUMEN_UI_ADDR", "127.0.0.1:0"), "监听地址（只允许回环地址）")
-	noOpen := fs.Bool("no-open", os.Getenv("LUMEN_UI_NO_OPEN") != "", "不自动打开浏览器（URL 仍打印）")
+	addr := fs.String("addr", envDefault("LUMEN_UI_ADDR", "127.0.0.1:0"), "监听地址（只允许回环地址；浏览器模式）")
+	noOpen := fs.Bool("no-open", os.Getenv("LUMEN_UI_NO_OPEN") != "", "不自动打开浏览器（URL 仍打印；浏览器模式）")
+	browser := fs.Bool("browser", false, "强制浏览器模式（-tags wails 构建里绕过桌面窗口）")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -94,7 +103,14 @@ func cmdUi(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	_, err = uiconsole.New(opts).Run(ctx)
+	return presentUI(ctx, opts, *browser)
+}
+
+// runBrowserConsole 是浏览器模式的共同路径（默认构建的唯一形态、wails 构建
+// 的 --browser 降级口）：回环 + 随机令牌 + OpenBrowser 钩子，阻塞到 ctx 取消
+// （Ctrl+C）。
+func runBrowserConsole(ctx context.Context, opts uiconsole.Opts) error {
+	_, err := uiconsole.New(opts).Run(ctx)
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

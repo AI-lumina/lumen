@@ -14,6 +14,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/http/httptest"
 	"net/url"
 	"os"
 	"os/exec"
@@ -288,6 +289,93 @@ func TestTokenMasking(t *testing.T) {
 	// 非根路径的页面请求同样 404（不给目录穿越与静态探测留口）。
 	if code, _, _ = f.do(t, http.MethodGet, "/whatever?token="+f.token, nil, false); code != http.StatusNotFound {
 		t.Fatalf("非根路径应 404，得到 %d", code)
+	}
+}
+
+// ─── Handler（桌面窗口模式）：AllowNoToken 两分支 ──────────────────────────
+
+// TestHandlerAllowNoToken 锁 Handler() 的两种令牌语义（桌面窗口模式的接缝）：
+// true 时无令牌全通（页面、资产、读与写的 API）；false 时空令牌不匹配空令牌
+// ——没有 Run 生成的随机令牌，任何人都是 404。
+func TestHandlerAllowNoToken(t *testing.T) {
+	f := newFixture(t)
+	opts := f.opts(t, nil)
+	opts.AllowNoToken = true
+
+	c := New(opts)
+	h := c.Handler()
+	srv := httptest.NewServer(h)
+	defer srv.Close()
+
+	get := func(path string) int {
+		t.Helper()
+		resp, err := http.Get(srv.URL + path) // 不带任何令牌
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		b, _ := io.ReadAll(resp.Body)
+		if resp.StatusCode == http.StatusOK && len(b) == 0 {
+			t.Fatalf("%s 应有响应体", path)
+		}
+		return resp.StatusCode
+	}
+	for _, tc := range []struct{ path, what string }{
+		{"/", "页面"},
+		{"/assets/app.js", "资产"},
+		{"/api/status", "读 API"},
+	} {
+		if code := get(tc.path); code != http.StatusOK {
+			t.Fatalf("AllowNoToken 下 %s（%s）应 200，得到 %d", tc.path, tc.what, code)
+		}
+	}
+	resp, err := http.Post(srv.URL+"/api/sync/run", "application/json", strings.NewReader(`{}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode == http.StatusNotFound {
+		t.Fatal("AllowNoToken 下写 API 不应被令牌挡成 404（未配置的业务 400 也算通到端点）")
+	}
+	// 页面里的令牌占位符在窗口模式替换为空串（脚本拿空令牌，服务端不校验）。
+	resp, err = http.Get(srv.URL + "/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	page, _ := io.ReadAll(resp.Body)
+	resp.Body.Close()
+	if !strings.Contains(string(page), `src="/assets/app.js?token="`) {
+		t.Fatalf("窗口模式页面应注入空令牌：%s", page)
+	}
+}
+
+// TestHandlerWithTokenLocked 锁反向分支：AllowNoToken=false（零值）的 Handler
+// 直用（没走 Run）时，令牌是空串——空串对空串的比较会相等，所以 authorized
+// 必须把空令牌请求挡在 404 后面；带随机串同样 404。这是 Handler 不生成令牌的
+// 安全网。
+func TestHandlerWithTokenLocked(t *testing.T) {
+	f := newFixture(t)
+	opts := f.opts(t, nil) // AllowNoToken 不设，零值 false
+	srv := httptest.NewServer(New(opts).Handler())
+	defer srv.Close()
+
+	for _, suffix := range []string{"", "?token=", "?token=00000000000000000000000000000000"} {
+		resp, err := http.Get(srv.URL + "/" + suffix)
+		if err != nil {
+			t.Fatal(err)
+		}
+		resp.Body.Close()
+		if resp.StatusCode != http.StatusNotFound {
+			t.Fatalf("无 Run 令牌时页面 %q 应 404，得到 %d", suffix, resp.StatusCode)
+		}
+	}
+	resp, err := http.Get(srv.URL + "/api/status")
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		t.Fatalf("无 Run 令牌时 API 应 404，得到 %d", resp.StatusCode)
 	}
 }
 

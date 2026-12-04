@@ -5,7 +5,9 @@
 //
 // 安全模型：只绑回环；启动生成 128-bit 随机令牌，页面与每个 /api/ 端点都校验
 // 令牌（查询参数 ?token= 或 X-Lumen-Token 头），失败一律 404——不给本机其它
-// 进程与浏览器跨源探测任何 oracle。
+// 进程与浏览器跨源探测任何 oracle。桌面窗口模式（-tags wails，Run 换成
+// Handler）例外：页面经 Wails 的 webview 内部管线直达，不经 TCP，令牌校验按
+// Opts.AllowNoToken 整体跳过。
 //
 // 控制台不新增写入口：hook 动作走 hookcap.Install/Remove（与 `lumen hooks`
 // 同一实现），sync 动作走 client.Settings 与 reconcile.Reconciler（与
@@ -76,6 +78,12 @@ type Opts struct {
 	// URL 并拉起系统浏览器；nil 表示什么都不做（测试）。
 	OpenBrowser func(url string)
 
+	// AllowNoToken 跳过令牌校验，只给桌面窗口模式用（-tags wails）：页面经
+	// Wails 的 webview 内部管线直达 Handler，不经 TCP 监听，窗口外的进程没有
+	// 这条通道，无跨源风险。浏览器模式必须保持 false（false 是零值，缺省即令牌
+	// 校验开着）。
+	AllowNoToken bool
+
 	// Now 当前时间；nil 用 time.Now（预留：结果展示的时间戳经 Result.At 落盘，
 	// 这里留给将来页面要的服务端时间）。
 	Now func() time.Time
@@ -113,10 +121,7 @@ func (c *Console) Run(ctx context.Context) (string, error) {
 	}
 	c.token = hex.EncodeToString(token)
 
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/", c.handleAPI)
-	mux.HandleFunc("/assets/app.js", c.handleAsset)
-	mux.HandleFunc("/", c.handlePage)
+	mux := c.mux()
 
 	srv := &http.Server{Handler: mux, BaseContext: func(net.Listener) context.Context { return ctx }}
 	url := fmt.Sprintf("http://%s/?token=%s", ln.Addr().String(), c.token)
@@ -138,6 +143,23 @@ func (c *Console) Run(ctx context.Context) (string, error) {
 		}
 		return url, err
 	}
+}
+
+// Handler 返回与 Run 同一 mux（页面 + 资产 + /api/）的 http.Handler，给桌面
+// 窗口模式当 Wails 的 AssetOptions.Handler：请求由 webview 内部管线直达，不经
+// TCP。令牌语义由 AllowNoToken 决定（窗口模式 true：校验整体跳过）；false 时
+// Handler 里的令牌是空串、任何人都不匹配——要带令牌的服务请走 Run。
+func (c *Console) Handler() http.Handler {
+	return c.mux()
+}
+
+// mux 注册路由表。Run 与 Handler 共用同一张表，两个入口不该长出两种路由。
+func (c *Console) mux() *http.ServeMux {
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/", c.handleAPI)
+	mux.HandleFunc("/assets/app.js", c.handleAsset)
+	mux.HandleFunc("/", c.handlePage)
+	return mux
 }
 
 // listen 解析并绑定监听地址：空按 127.0.0.1:0；localhost 归一成 127.0.0.1；
@@ -182,8 +204,16 @@ func (c *Console) handleAsset(w http.ResponseWriter, r *http.Request) {
 }
 
 // authorized 校验令牌：查询参数 ?token= 或 X-Lumen-Token 头，常数时间比较。
-// 失败不解释（调用方一律 404）。
+// 失败不解释（调用方一律 404）。AllowNoToken（窗口模式）整体跳过；令牌为空
+// （Handler 直用、没走 Run）时永远不通过——空串对空串的常数时间比较会相等，
+// 那等于对全网无令牌放行。
 func (c *Console) authorized(r *http.Request) bool {
+	if c.opts.AllowNoToken {
+		return true
+	}
+	if c.token == "" {
+		return false
+	}
 	t := r.URL.Query().Get("token")
 	if t == "" {
 		t = r.Header.Get("X-Lumen-Token")

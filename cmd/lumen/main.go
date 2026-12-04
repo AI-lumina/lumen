@@ -92,7 +92,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "                 查看本机已装的分享 / 本地卸载")
 		fmt.Fprintln(os.Stderr, "  sync <仓库地址> [--ref main] | off | status")
 		fmt.Fprintln(os.Stderr, "                 团队仓库对账（skills/MCP 随仓库装/改/卸）：配置并立即拉一轮 / 关闭并卸载 / 查看状态")
-		fmt.Fprintln(os.Stderr, "  ui             本机图形控制台（浏览器打开，[--addr 127.0.0.1:0] [--no-open]）")
+		fmt.Fprintln(os.Stderr, "  ui             本机图形控制台（默认构建=浏览器打开；-tags wails 构建=桌面窗口+托盘）")
+		fmt.Fprintln(os.Stderr, "                 [--addr 127.0.0.1:0] [--no-open] [--browser 强制浏览器模式]")
 		fmt.Fprintln(os.Stderr, "  logout         退出登录（吊销服务端会话，清除本机凭据与采集指纹）")
 		os.Exit(2)
 	}
