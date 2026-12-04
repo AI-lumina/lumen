@@ -42,6 +42,7 @@ var commands = map[string]func([]string) error{
 	"library": cmdLibrary,
 	"hook":    cmdHook,
 	"hooks":   cmdHooks,
+	"mcp":     cmdMcp,
 }
 
 func main() {
@@ -70,7 +71,7 @@ func main() {
 
 	fn, ok := commands[args[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|allow|deny|share|secret|library|hooks|logout>\n", args[0])
+		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|allow|deny|share|secret|library|hooks|mcp|logout>\n", args[0])
 		fmt.Fprintln(os.Stderr, "  login <host>   设备码登录（浏览器授权）")
 		fmt.Fprintln(os.Stderr, "  status         登录态 + watcher 运行状态")
 		fmt.Fprintln(os.Stderr, "  watch          启动会话采集循环 [--once|--backfill|--interval 10s|--quiet]")
@@ -80,6 +81,9 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  share on|off   打开/关闭 skill 与 MCP 清单的上报")
 		fmt.Fprintln(os.Stderr, "  hooks install|remove|status [--tool <id>]")
 		fmt.Fprintln(os.Stderr, "                 安装/卸载/查看各 agent 工具的 hook 采集条目（显式写配置）")
+		fmt.Fprintln(os.Stderr, "  mcp            运行 MCP server（由 agent 作为子进程启动）")
+		fmt.Fprintln(os.Stderr, "  mcp install|uninstall|status [--print]")
+		fmt.Fprintln(os.Stderr, "                 写入/移除/查看两家的 lumen MCP 条目；--print 只打印条目供手工粘贴")
 		fmt.Fprintln(os.Stderr, "  secret set|rm <MCP名> <槽名>")
 		fmt.Fprintln(os.Stderr, "                 录入/删除共享 MCP 的密钥（隐藏输入，存 OS keyring）")
 		fmt.Fprintln(os.Stderr, "  library list | uninstall <name>")
