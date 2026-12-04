@@ -108,9 +108,14 @@ func envDefault(key, def string) string {
 	return def
 }
 
-// openBrowserConsole 尽力打开系统浏览器；失败静默——URL 已经打印在控制台。
-// Windows 走 rundll32 的 FileProtocolHandler（不经 cmd 解释 URL）。
+// openBrowserConsole 尽力把控制台开成**独立应用窗口**：优先用本机的
+// Edge/Chrome `--app` 模式（无地址栏、无标签栏、独立任务栏图标，观感接近
+// 原生窗口）；都没有再退回系统默认浏览器。失败静默——URL 已经打印在控制台。
+// LUMEN_UI_BROWSER 可显式指定浏览器路径（--app 模式）或 "default"（强制默认浏览器）。
 func openBrowserConsole(url string) {
+	if openAppWindow(url) {
+		return
+	}
 	var cmd *exec.Cmd
 	switch runtime.GOOS {
 	case "windows":
@@ -122,4 +127,49 @@ func openBrowserConsole(url string) {
 	}
 	hideWindow(cmd)
 	_ = cmd.Start()
+}
+
+// appBrowserCandidates 返回 --app 模式的浏览器候选路径（按优先级）：
+// LUMEN_UI_BROWSER 显式指定 → 常见安装位置的 Edge → Chrome。全空 = 没有候选。
+func appBrowserCandidates() []string {
+	if p := strings.TrimSpace(os.Getenv("LUMEN_UI_BROWSER")); p != "" && strings.EqualFold(p, "default") {
+		return nil
+	}
+	var out []string
+	if p := strings.TrimSpace(os.Getenv("LUMEN_UI_BROWSER")); p != "" {
+		return []string{p}
+	}
+	locations := []string{
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), `Microsoft\Edge\Application\msedge.exe`),
+		filepath.Join(os.Getenv("ProgramFiles"), `Microsoft\Edge\Application\msedge.exe`),
+		filepath.Join(os.Getenv("LOCALAPPDATA"), `Google\Chrome\Application\chrome.exe`),
+		filepath.Join(os.Getenv("ProgramFiles"), `Google\Chrome\Application\chrome.exe`),
+		filepath.Join(os.Getenv("ProgramFiles(x86)"), `Google\Chrome\Application\chrome.exe`),
+	}
+	for _, p := range locations {
+		if p == "" || p == filepath.Join("", "") {
+			continue // 环境变量未设时 filepath.Join 会产出以分隔符开头的路径
+		}
+		out = append(out, p)
+	}
+	return out
+}
+
+// openAppWindow 用 Edge/Chrome 的 --app 模式把控制台开成独立窗口（无地址栏、
+// 独立任务栏图标）。成功返回 true。启动失败（路径不存在/进程秒退）不计——
+// 还有默认浏览器兜底。
+func openAppWindow(url string) bool {
+	for _, browser := range appBrowserCandidates() {
+		if _, err := os.Stat(browser); err != nil {
+			continue
+		}
+		cmd := exec.Command(browser, "--app="+url)
+		hideWindow(cmd)
+		if err := cmd.Start(); err == nil {
+			// 不 Wait：应用窗口的生命周期交给浏览器进程管理，控制台退出不影响它。
+			go func() { _ = cmd.Wait() }()
+			return true
+		}
+	}
+	return false
 }
