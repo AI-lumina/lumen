@@ -59,8 +59,26 @@ func (s Spool) Append(ev Event) error {
 		_, err = f.Write(line)
 		return err
 	}
-	pending := filepath.Join(s.Dir, fmt.Sprintf("%s%d-%d.jsonl", pendingPrefix, os.Getpid(), time.Now().UnixNano()))
-	return os.WriteFile(pending, line, 0o644)
+	// 锁忙：退化为侧文件。同进程写者 pid 相同、Windows 时间戳精度粗，
+	// 文件名必须带序号并用 O_EXCL 落盘，碰撞重试——否则并发下会互相覆盖丢事件。
+	for attempt := 0; ; attempt++ {
+		pending := filepath.Join(s.Dir, fmt.Sprintf("%s%d-%d-%d.jsonl", pendingPrefix, os.Getpid(), time.Now().UnixNano(), attempt))
+		f, err := os.OpenFile(pending, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if err == nil {
+			_, werr := f.Write(line)
+			cerr := f.Close()
+			if werr != nil {
+				return werr
+			}
+			return cerr
+		}
+		if !errors.Is(err, os.ErrExist) {
+			return err
+		}
+		if attempt > 100 {
+			return fmt.Errorf("spool: cannot create a unique pending file in %s", s.Dir)
+		}
+	}
 }
 
 // acquire 拿排他锁（O_EXCL 建锁文件）。busy=true 表示等待后仍拿不到且锁不像死锁，
