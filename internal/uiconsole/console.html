@@ -1,0 +1,142 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="theme-color" content="#09090b">
+<title>lumen 本机控制台</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; background: #09090b; color: #f4f4f5;
+    font: 14px/1.65 system-ui, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  }
+  header { max-width: 880px; margin: 0 auto; padding: 28px 16px 0; }
+  h1 { font-size: 20px; margin: 0; letter-spacing: .3px; }
+  .sub { color: #71717a; font-size: 12px; margin: 4px 0 0; }
+  main { max-width: 880px; margin: 0 auto; padding: 8px 16px 64px; }
+  .card {
+    border: 1px solid #27272a; background: rgba(24,24,27,.5);
+    border-radius: 12px; padding: 16px; margin-top: 16px;
+  }
+  .card-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 12px; flex-wrap: wrap; }
+  h2 { font-size: 15px; margin: 0; color: #e4e4e7; }
+  h3 { font-size: 13px; color: #a1a1aa; margin: 18px 0 8px; font-weight: 600; }
+  .head-actions { display: flex; gap: 8px; flex-wrap: wrap; }
+  .btn {
+    border: 1px solid #3f3f46; background: transparent; color: #d4d4d8;
+    border-radius: 8px; padding: 5px 12px; font-size: 13px; cursor: pointer;
+    transition: border-color .15s, color .15s, background .15s;
+  }
+  .btn:hover:not(:disabled) { border-color: #52525b; color: #fafafa; }
+  .btn:disabled { opacity: .4; cursor: not-allowed; }
+  .btn.primary { background: #f4f4f5; color: #18181b; border-color: #f4f4f5; font-weight: 600; }
+  .btn.primary:hover:not(:disabled) { background: #e4e4e7; color: #18181b; }
+  .btn.danger { color: #f87171; border-color: #7f1d1d; }
+  .btn.danger:hover:not(:disabled) { border-color: #b91c1c; color: #fca5a5; }
+  .btn.small { padding: 2px 10px; font-size: 12px; border-radius: 6px; }
+
+  .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 10px; }
+  .tile { border: 1px solid #27272a; background: #09090b; border-radius: 10px; padding: 10px 12px; }
+  .tile .label { color: #71717a; font-size: 12px; }
+  .tile .value { margin-top: 2px; font-size: 13px; word-break: break-all; }
+  .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; margin-right: 6px; vertical-align: 1px; }
+  .dot.ok { background: #34d399; } .dot.off { background: #52525b; } .dot.warn { background: #fbbf24; }
+
+  form.sync-form { display: flex; gap: 10px; align-items: end; flex-wrap: wrap; }
+  form.sync-form label { display: flex; flex-direction: column; gap: 4px; font-size: 12px; color: #a1a1aa; }
+  form.sync-form input {
+    border: 1px solid #3f3f46; background: #09090b; color: #e4e4e7; border-radius: 8px;
+    padding: 6px 10px; font-size: 13px; outline: none; min-width: 0;
+  }
+  form.sync-form input:focus { border-color: #71717a; }
+  #sync-repo { width: 340px; } #sync-ref { width: 110px; }
+  .hint { color: #71717a; font-size: 12px; margin: 8px 0 0; }
+
+  .err {
+    border: 1px solid #7f1d1d; background: rgba(69,10,10,.5); color: #fca5a5;
+    border-radius: 8px; padding: 8px 12px; font-size: 13px; margin: 10px 0 0; word-break: break-all;
+  }
+  .empty { color: #71717a; font-size: 13px; padding: 6px 0; }
+  .line { font-size: 13px; margin: 3px 0; word-break: break-all; }
+  .res-head { color: #a1a1aa; font-size: 12px; margin-top: 12px; }
+  .tag-new { color: #34d399; } .tag-upd { color: #7dd3fc; } .tag-del { color: #a1a1aa; }
+  .tag-block { color: #fbbf24; } .tag-fail { color: #f87171; } .tag-skip { color: #fbbf24; }
+
+  table { width: 100%; border-collapse: collapse; font-size: 13px; }
+  th { text-align: left; color: #71717a; font-size: 12px; font-weight: 500; padding: 6px 8px; border-bottom: 1px solid #27272a; }
+  td { padding: 6px 8px; border-bottom: 1px solid #1c1c1f; vertical-align: top; }
+  tr:last-child td { border-bottom: none; }
+
+  .badge { display: inline-block; border: 1px solid; border-radius: 6px; padding: 0 8px; font-size: 12px; white-space: nowrap; }
+  .b-ok { border-color: #064e3b; color: #34d399; background: rgba(6,78,59,.35); }
+  .b-off { border-color: #3f3f46; color: #a1a1aa; background: rgba(24,24,27,.6); }
+  .b-dim { border-color: #27272a; color: #71717a; }
+  .b-bad { border-color: #7f1d1d; color: #f87171; background: rgba(69,10,10,.5); }
+  .b-warn { border-color: #78350f; color: #fbbf24; background: rgba(69,26,3,.4); }
+
+  .hook-row { display: flex; align-items: center; gap: 10px; padding: 7px 4px; border-bottom: 1px solid #1c1c1f; flex-wrap: wrap; }
+  .hook-row:last-child { border-bottom: none; }
+  .hook-row.dim .hook-name { color: #52525b; }
+  .hook-name { min-width: 190px; }
+  .hook-name .id { color: #71717a; font-size: 12px; margin-left: 6px; }
+  .hook-note { color: #71717a; font-size: 12px; flex: 1 1 160px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .hook-actions { margin-left: auto; display: flex; gap: 6px; }
+</style>
+</head>
+<body>
+<header>
+  <h1>lumen 本机控制台</h1>
+  <p class="sub">只监听 127.0.0.1 · 每个请求校验本机令牌 · 与 lumen CLI 同一条实现链</p>
+</header>
+<main>
+  <section class="card" id="card-status">
+    <div class="card-head">
+      <h2>状态总览</h2>
+      <div class="head-actions">
+        <button class="btn small" id="btn-refresh-status">刷新</button>
+        <button class="btn small" id="btn-team-web">打开团队网页</button>
+      </div>
+    </div>
+    <div class="grid" id="status-grid"></div>
+    <div class="err" id="status-err" hidden></div>
+  </section>
+
+  <section class="card" id="card-sync">
+    <div class="card-head">
+      <h2>团队仓库对账</h2>
+      <div class="head-actions">
+        <button class="btn small" id="btn-sync-refresh">刷新</button>
+        <button class="btn small" id="btn-sync-off">关闭并卸载</button>
+        <button class="btn small primary" id="btn-sync-run">立即对账</button>
+      </div>
+    </div>
+    <form class="sync-form" id="sync-form">
+      <label>仓库地址 <input id="sync-repo" placeholder="https://github.com/team/repo.git 或本地路径" autocomplete="off"></label>
+      <label>分支 <input id="sync-ref" placeholder="main" autocomplete="off"></label>
+      <button class="btn" type="submit" id="btn-sync-save">保存配置</button>
+    </form>
+    <p class="hint">保存后由 watcher 每 60 秒自动对账一次；watcher 没跑时可以点「立即对账」。skills 装进各 agent 目录、MCP 写进各家配置，与 <code>lumen sync</code> 同一条链。</p>
+    <div class="err" id="sync-err" hidden></div>
+    <div id="sync-result"></div>
+    <h3>本机已装（git 来源）</h3>
+    <div id="sync-entries"><p class="empty">加载中…</p></div>
+  </section>
+
+  <section class="card" id="card-hooks">
+    <div class="card-head">
+      <h2>hook 采集</h2>
+      <div class="head-actions">
+        <button class="btn small" id="btn-hooks-refresh">刷新</button>
+        <button class="btn small" id="btn-hooks-all">安装全部已检测</button>
+      </div>
+    </div>
+    <p class="hint">安装会把 lumen 的 hook 接收器条目写进对应工具的配置（与 <code>lumen hooks install</code> 同一实现，经 manifest 记账、可卸载回滚）；只动 lumen 自己的条目，他人条目一字不动。</p>
+    <div class="err" id="hooks-err" hidden></div>
+    <div id="hooks-list"><p class="empty">加载中…</p></div>
+  </section>
+</main>
+<script src="/assets/app.js?token=__LUMEN_TOKEN__"></script>
+</body>
+</html>

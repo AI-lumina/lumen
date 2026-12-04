@@ -136,6 +136,12 @@ func (t ToolSpec) Detect(home string) bool {
 	return err == nil
 }
 
+// ResolveHome 解析工具的家目录根（homeRoot 的导出形态，uiconsole 的探测展示
+// 用）。只做路径推导，绝不创建目录、绝不访问文件系统。
+func (t ToolSpec) ResolveHome(userHome string, lookupEnv func(string) string) string {
+	return t.homeRoot(userHome, lookupEnv)
+}
+
 // hooksDir 返回 hook 条目的落点目录（多数格式就是家目录本身；生成族是子目录）。
 func (t ToolSpec) hooksDir(home string) string {
 	switch t.Format {

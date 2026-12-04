@@ -67,6 +67,20 @@ type Reconciler struct {
 	Quiet      bool
 }
 
+// FromDirs 从状态目录构造对账引擎（cmd watch / cmd sync 与 uiconsole 控制台
+// 共用同一份目录推导，不复制逻辑）。ledger 可为 nil——调用方在构造前自行把关。
+func FromDirs(repo, ref, stateDir string, agents agentcfg.Config, ledger *library.Ledger, quiet bool) *Reconciler {
+	return &Reconciler{
+		Repo:       repo,
+		Ref:        ref,
+		LibraryDir: filepath.Join(stateDir, "library"),
+		SyncDir:    filepath.Join(stateDir, "sync"),
+		Ledger:     ledger,
+		Agents:     agents,
+		Quiet:      quiet,
+	}
+}
+
 // Run 是对账循环：立即首轮，之后每 TickEvery 一轮，直到 ctx 取消。panic 的
 // recover 由注入方（watcher）统一包，与 ShareLoop 同一纪律。
 func Run(ctx context.Context, r *Reconciler) {

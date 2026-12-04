@@ -44,6 +44,7 @@ var commands = map[string]func([]string) error{
 	"hooks":   cmdHooks,
 	"mcp":     cmdMcp,
 	"sync":    cmdSync,
+	"ui":      cmdUi,
 }
 
 func main() {
@@ -72,7 +73,7 @@ func main() {
 
 	fn, ok := commands[args[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|allow|deny|share|secret|library|hooks|sync|mcp|logout>\n", args[0])
+		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|allow|deny|share|secret|library|hooks|sync|mcp|ui|logout>\n", args[0])
 		fmt.Fprintln(os.Stderr, "  login <host>   设备码登录（浏览器授权）")
 		fmt.Fprintln(os.Stderr, "  status         登录态 + watcher 运行状态")
 		fmt.Fprintln(os.Stderr, "  watch          启动会话采集循环 [--once|--backfill|--interval 10s|--quiet]")
@@ -91,6 +92,7 @@ func main() {
 		fmt.Fprintln(os.Stderr, "                 查看本机已装的分享 / 本地卸载")
 		fmt.Fprintln(os.Stderr, "  sync <仓库地址> [--ref main] | off | status")
 		fmt.Fprintln(os.Stderr, "                 团队仓库对账（skills/MCP 随仓库装/改/卸）：配置并立即拉一轮 / 关闭并卸载 / 查看状态")
+		fmt.Fprintln(os.Stderr, "  ui             本机图形控制台（浏览器打开，[--addr 127.0.0.1:0] [--no-open]）")
 		fmt.Fprintln(os.Stderr, "  logout         退出登录（吊销服务端会话，清除本机凭据与采集指纹）")
 		os.Exit(2)
 	}

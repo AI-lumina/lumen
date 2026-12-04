@@ -55,6 +55,10 @@ func saveManaged(stateDir string, m Managed) error {
 	return os.WriteFile(managedPath(stateDir), append(data, '\n'), 0o644)
 }
 
+// ReadManaged 读安装 manifest（loadManaged 的导出形态，uiconsole 的展示用）：
+// 文件缺失或损坏都按空账本处理。
+func ReadManaged(stateDir string) Managed { return loadManaged(stateDir) }
+
 // manifestHas 报告 manifest 里是否已有该工具的行。
 func manifestHas(stateDir, tool string) bool {
 	m := loadManaged(stateDir)

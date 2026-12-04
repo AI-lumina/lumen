@@ -60,21 +60,14 @@ func openInstallState() (agentcfg.Config, *library.Ledger, string, error) {
 	return agents, ledger, dir, nil
 }
 
-// newReconciler 从状态目录构造对账引擎（cmd watch 的循环注入与 sync 单轮共用）。
+// newReconciler 从状态目录构造对账引擎（cmd watch 的循环注入与 sync 单轮共用；
+// 目录推导的单一实现在 reconcile.FromDirs，lumen ui 控制台走的也是它）。
 func newReconciler(repo, ref string, agents agentcfg.Config, ledger *library.Ledger, quiet bool) (*reconcile.Reconciler, error) {
 	dir, err := watcher.StateDir()
 	if err != nil {
 		return nil, err
 	}
-	return &reconcile.Reconciler{
-		Repo:       repo,
-		Ref:        ref,
-		LibraryDir: filepath.Join(dir, "library"),
-		SyncDir:    filepath.Join(dir, "sync"),
-		Ledger:     ledger,
-		Agents:     agents,
-		Quiet:      quiet,
-	}, nil
+	return reconcile.FromDirs(repo, ref, dir, agents, ledger, quiet), nil
 }
 
 func syncOn(args []string) error {
