@@ -13,19 +13,19 @@ export const STATUS_LABEL: Record<TaskStatus, string> = {
   done: "已完成",
 };
 
-// 看板列头的小圆点颜色（emerald=主色只给 doing；todo/中性；paused=amber；done=绿）。
+// 看板列头的小圆点颜色（todo=中性灰；doing=蓝；paused=橙；done=绿）。
 export const STATUS_DOT: Record<TaskStatus, string> = {
   todo: "bg-zinc-500",
-  doing: "bg-emerald-500",
+  doing: "bg-sky-500",
   paused: "bg-amber-500",
-  done: "bg-sky-500",
+  done: "bg-emerald-500",
 };
 
 export const STATUS_BADGE: Record<TaskStatus, string> = {
   todo: "border-zinc-700 bg-zinc-800/60 text-zinc-300",
-  doing: "border-emerald-800 bg-emerald-950/60 text-emerald-300",
+  doing: "border-sky-800 bg-sky-950/60 text-sky-300",
   paused: "border-amber-800 bg-amber-950/60 text-amber-300",
-  done: "border-sky-800 bg-sky-950/60 text-sky-300",
+  done: "border-emerald-800 bg-emerald-950/60 text-emerald-300",
 };
 
 // task.Priority 的展示顺序（高在前）与排序权重。
@@ -41,15 +41,15 @@ export const PRIORITY_RANK: Record<TaskPriority, number> = {
 export const PRIORITY_LABEL: Record<TaskPriority, string> = {
   urgent: "紧急",
   high: "高",
-  normal: "普通",
+  normal: "中",
   low: "低",
 };
 
 export const PRIORITY_BADGE: Record<TaskPriority, string> = {
   urgent: "border-red-900 bg-red-950/60 text-red-300",
   high: "border-amber-800 bg-amber-950/60 text-amber-300",
-  normal: "border-zinc-700 bg-zinc-800/60 text-zinc-400",
-  low: "border-zinc-700 bg-zinc-800/40 text-zinc-500",
+  normal: "border-sky-800 bg-sky-950/60 text-sky-300",
+  low: "border-emerald-800 bg-emerald-950/60 text-emerald-300",
 };
 
 // 看板列内排序：优先级高在前，同优先级按创建时间早在前（spec §12.2）。

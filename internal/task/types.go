@@ -55,27 +55,29 @@ type RepoRef struct {
 }
 
 // TaskSummary 是列表与看板用的摘要：不含正文、验收标准与交付物声明。
-// SessionCount / LastActivityAt / Sources 是读取时算出来的派生字段，不落列。
+// SessionCount / LastActivityAt / Sources / AttachmentCount 是读取时算出来的派生字段，不落列。
 type TaskSummary struct {
-	ID             string   `json:"id"`
-	ProjectID      string   `json:"projectId"`
-	ProjectName    string   `json:"projectName"`
-	Title          string   `json:"title"`
-	Status         Status   `json:"status"`
-	Priority       Priority `json:"priority"`
-	Labels         []string `json:"labels"`
-	Assignee       *UserRef `json:"assignee"`
-	Repo           *RepoRef `json:"repo"`
-	Branch         string   `json:"branch"`
-	DueAt          *int64   `json:"dueAt"`
-	CreatedBy      *UserRef `json:"createdBy"`
-	CreatedAt      int64    `json:"createdAt"`
-	UpdatedAt      int64    `json:"updatedAt"`
-	DoneAt         *int64   `json:"doneAt"`
-	DeletedAt      *int64   `json:"deletedAt"`
-	SessionCount   int      `json:"sessionCount"`
-	LastActivityAt int64    `json:"lastActivityAt"`
-	Sources        []string `json:"sources"`
+	ID              string   `json:"id"`
+	ProjectID       string   `json:"projectId"`
+	ProjectName     string   `json:"projectName"`
+	Title           string   `json:"title"`
+	Status          Status   `json:"status"`
+	Priority        Priority `json:"priority"`
+	Labels          []string `json:"labels"`
+	Assignee        *UserRef `json:"assignee"`
+	Repo            *RepoRef `json:"repo"`
+	Branch          string   `json:"branch"`
+	StartAt         *int64   `json:"startAt,omitempty"`
+	DueAt           *int64   `json:"dueAt"`
+	CreatedBy       *UserRef `json:"createdBy"`
+	CreatedAt       int64    `json:"createdAt"`
+	UpdatedAt       int64    `json:"updatedAt"`
+	DoneAt          *int64   `json:"doneAt"`
+	DeletedAt       *int64   `json:"deletedAt"`
+	SessionCount    int      `json:"sessionCount"`
+	AttachmentCount int      `json:"attachmentCount"`
+	LastActivityAt  int64    `json:"lastActivityAt"`
+	Sources         []string `json:"sources"`
 }
 
 // Task 是任务全文：摘要加正文三字段。
@@ -184,7 +186,7 @@ type ProjectUpdate struct {
 }
 
 // TaskUpdate 是创建与修改任务共用的输入：缺省（nil）不改；AssigneeID / RepoID / Branch /
-// DueAt 传空值（空串或 0）表示清空。经 lumen mcp 只允许改 Status / AssigneeID / Priority /
+// DueAt / StartAt 传空值（空串或 0）表示清空。经 lumen mcp 只允许改 Status / AssigneeID / Priority /
 // DueAt / Branch，其余字段走网页——那是 MCP 计划里的限制，这里不设。
 type TaskUpdate struct {
 	Title        *string        `json:"title"`
@@ -197,5 +199,6 @@ type TaskUpdate struct {
 	AssigneeID   *string        `json:"assigneeId"`
 	RepoID       *string        `json:"repoId"`
 	Branch       *string        `json:"branch"`
+	StartAt      *int64         `json:"startAt,omitempty"`
 	DueAt        *int64         `json:"dueAt"`
 }

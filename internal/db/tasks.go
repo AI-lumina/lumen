@@ -96,9 +96,12 @@ func (d *DB) CreateTask(p NewTask) (*task.Task, error) {
 	if status == task.StatusDone {
 		doneAt = now
 	}
-	assignee, repo, due := strOr(f.AssigneeID), strOr(f.RepoID), int64(0)
+	assignee, repo, due, start := strOr(f.AssigneeID), strOr(f.RepoID), int64(0), int64(0)
 	if f.DueAt != nil {
 		due = *f.DueAt
+	}
+	if f.StartAt != nil {
+		start = *f.StartAt
 	}
 
 	tx, err := d.Begin()
@@ -107,10 +110,10 @@ func (d *DB) CreateTask(p NewTask) (*task.Task, error) {
 	}
 	defer tx.Rollback()
 	if _, err := tx.Exec(`INSERT INTO tasks (id, project_id, title, body, acceptance, deliverables, status, priority, labels,
-		assignee_id, repo_id, branch, due_at, created_by, created_at, updated_at, done_at)
-	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+		assignee_id, repo_id, branch, start_at, due_at, created_by, created_at, updated_at, done_at)
+	VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, p.ProjectID, strOr(f.Title), strOr(f.Body), strOr(f.Acceptance), string(delsJSON), status, prio, string(labelsJSON),
-		nullable(assignee), nullable(repo), strOr(f.Branch), nullable(due), p.CreatedBy, now, now, doneAt); err != nil {
+		nullable(assignee), nullable(repo), strOr(f.Branch), nullable(start), nullable(due), p.CreatedBy, now, now, doneAt); err != nil {
 		return nil, err
 	}
 	if err := insertEvent(tx, p.ProjectID, &id, p.CreatedBy, "task_created", map[string]any{"title": strOr(f.Title)}); err != nil {
@@ -133,15 +136,16 @@ func (d *DB) CreateTask(p NewTask) (*task.Task, error) {
 	return d.GetTaskForUser(p.CreatedBy, id)
 }
 
-// taskCols 是任务查询的列序：连接出项目名、处理人、创建者、仓库，再带三个读取时算的派生字段
-// （未解除的关联会话数、最近活动时间、关联会话的 agent 去重）。查询必须是 taskJoins 的形态。
+// taskCols 是任务查询的列序：连接出项目名、处理人、创建者、仓库，再带四个读取时算的派生字段
+// （未解除的关联会话数、附件数、最近活动时间、关联会话的 agent 去重）。查询必须是 taskJoins 的形态。
 const taskCols = `k.id, k.project_id, p.name, k.title, k.status, k.priority, k.labels,
 	k.assignee_id, a.username, a.display_name,
 	k.repo_id, r.repo,
-	k.branch, k.due_at,
+	k.branch, k.start_at, k.due_at,
 	k.created_by, c.username, c.display_name,
 	k.created_at, k.updated_at, k.done_at, k.deleted_at,
 	(SELECT COUNT(*) FROM task_sessions lnk WHERE lnk.task_id = k.id AND lnk.removed_at IS NULL),
+	(SELECT COUNT(*) FROM task_attachments ta WHERE ta.task_id = k.id),
 	MAX(k.updated_at,
 		COALESCE((SELECT MAX(t.updated_at) FROM task_sessions lnk JOIN transcripts t ON t.id = lnk.transcript_id
 			WHERE lnk.task_id = k.id AND lnk.removed_at IS NULL), 0),
@@ -167,10 +171,10 @@ func scanTask(sc func(...any) error, full bool) (*task.Task, error) {
 		&tk.ID, &tk.ProjectID, &tk.ProjectName, &tk.Title, &tk.Status, &tk.Priority, &labels,
 		&assigneeID, &assigneeName, &assigneeDisplay,
 		&repoID, &repoName,
-		&tk.Branch, &tk.DueAt,
+		&tk.Branch, &tk.StartAt, &tk.DueAt,
 		&creatorID, &creatorName, &creatorDisplay,
 		&tk.CreatedAt, &tk.UpdatedAt, &tk.DoneAt, &tk.DeletedAt,
-		&tk.SessionCount, &tk.LastActivityAt, &sources,
+		&tk.SessionCount, &tk.AttachmentCount, &tk.LastActivityAt, &sources,
 	}
 	var dels string
 	if full {
@@ -398,6 +402,21 @@ func (d *DB) UpdateTaskForUser(userID, taskID string, u task.TaskUpdate) (*task.
 				args = append(args, to)
 			}
 			ch.Fields = append(ch.Fields, "repo")
+		}
+	}
+	if u.StartAt != nil {
+		var from int64
+		if old.StartAt != nil {
+			from = *old.StartAt
+		}
+		if to := *u.StartAt; to != from {
+			if to == 0 {
+				set = append(set, "start_at = NULL")
+			} else {
+				set = append(set, "start_at = ?")
+				args = append(args, to)
+			}
+			ch.Fields = append(ch.Fields, "startAt")
 		}
 	}
 	if u.DueAt != nil {

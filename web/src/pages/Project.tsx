@@ -1,6 +1,9 @@
 // /projects/:id 项目工作台（协作设计 §12.2）。
 //   ?tab=plan|activity|settings（缺省 plan）+ ?view=board|table（计划的双视图）。
 //   计划：四列看板（原生 HTML5 拖放换列，不引库）+ 同数据的表格视图 + 回收站入口；
+//         行 / 卡片点击开右侧任务抽屉（components/TaskDrawer.tsx），不跳页；
+//         工具栏（双视图共用）：筛选（状态/优先级/标签/处理人，纯客户端）+ 标题搜索；
+//         表格支持多选批量移入回收站、末行「+」内联快建；看板列头「+」列内快建。
 //   动态：只读时间线（全部 / 与我有关，15s 轮询，cursor 加载更多）；
 //   配置：管理员可改（基本信息 / 关联即同意 / 成员 / 仓库 / ACL 缺口 / 归档与删除），
 //         普通成员看到只读概览。已归档项目禁用全部写控件并显示「已归档，只读」。
@@ -10,15 +13,24 @@ import { useMemo, useState, type DragEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api, apiPost, ApiError, fetchMe } from "../api";
-import type { CollabEvent, Project, TaskStatus, TaskSummary, ValidationError } from "../types";
-import { formatDateTime, formatRelativeTime } from "../lib/format";
+import type {
+  CollabEvent,
+  Project,
+  TaskPriority,
+  TaskStatus,
+  TaskSummary,
+  TaskUpdateInput,
+  ValidationError,
+} from "../types";
+import { formatDateTime, formatRelativeTime, formatDate } from "../lib/format";
 import TopNav from "../components/TopNav";
 import TaskForm from "../components/TaskForm";
+import TaskDrawer from "../components/TaskDrawer";
+import { Avatar, LabelPill, PriorityPill, StatusIcon, StatusPill } from "../components/Pill";
 import { Markdown } from "../components/renderers/markdown";
 import {
-  PRIORITY_BADGE,
+  PRIORITIES,
   PRIORITY_LABEL,
-  STATUS_BADGE,
   STATUS_DOT,
   STATUS_LABEL,
   TASK_STATUSES,
@@ -26,6 +38,7 @@ import {
   describeEvent,
   roleLabel,
 } from "../lib/collab";
+import { STATUS_TEXT } from "../lib/ui";
 
 // 把 ApiError 翻成可读文案（映射对齐 internal/api/collab_helpers.go writeCollabErr）。
 function describeActionError(err: unknown): string {
@@ -90,11 +103,25 @@ const btnCls =
 const btnDangerCls =
   "rounded-md border border-red-900 px-2.5 py-1 text-xs text-red-300 transition-colors hover:bg-red-950/50 disabled:cursor-not-allowed disabled:opacity-40";
 
+// 计划视图的客户端筛选条件（四个维度，空数组 = 不限）。
+interface TaskFilter {
+  statuses: TaskStatus[];
+  priorities: TaskPriority[];
+  labels: string[];
+  assignees: string[]; // 用户 id
+}
+
+const EMPTY_FILTER: TaskFilter = { statuses: [], priorities: [], labels: [], assignees: [] };
+
 export default function ProjectPage() {
   const { id } = useParams<{ id: string }>();
   const [params, setParams] = useSearchParams();
   const tab = params.get("tab") === "activity" || params.get("tab") === "settings" ? params.get("tab")! : "plan";
   const view = params.get("view") === "table" ? "table" : "board";
+  // 计划视图的筛选 / 搜索（纯客户端）与任务抽屉。
+  const [search, setSearch] = useState("");
+  const [filters, setFilters] = useState<TaskFilter>(EMPTY_FILTER);
+  const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
 
   const pq = useQuery({
     queryKey: ["project", id],
@@ -108,6 +135,33 @@ export default function ProjectPage() {
     enabled: !!id,
     refetchInterval: 15000,
   });
+  const tasks = tasksQ.data?.tasks ?? [];
+  const activeTasks = useMemo(() => tasks.filter((t) => !t.deletedAt), [tasksQ.data]);
+  // 计划视图（看板 / 表格 / 抽屉导航）共用的可见集合：客户端筛选 + 标题搜索。
+  const visibleTasks = useMemo(() => {
+    const kw = search.trim().toLowerCase();
+    return activeTasks
+      .filter((t) => {
+        if (filters.statuses.length > 0 && !filters.statuses.includes(t.status)) return false;
+        if (filters.priorities.length > 0 && !filters.priorities.includes(t.priority)) return false;
+        if (filters.labels.length > 0 && !t.labels.some((l) => filters.labels.includes(l))) {
+          return false;
+        }
+        if (filters.assignees.length > 0 && !(t.assignee && filters.assignees.includes(t.assignee.id))) {
+          return false;
+        }
+        if (kw && !t.title.toLowerCase().includes(kw)) return false;
+        return true;
+      })
+      .sort(compareTasks);
+  }, [activeTasks, filters, search]);
+  const orderIds = useMemo(() => visibleTasks.map((t) => t.id), [visibleTasks]);
+  const planFiltered =
+    search.trim() !== "" ||
+    filters.statuses.length > 0 ||
+    filters.priorities.length > 0 ||
+    filters.labels.length > 0 ||
+    filters.assignees.length > 0;
 
   const queryClient = useQueryClient();
   const [actionError, setActionError] = useState<string | null>(null);
@@ -179,8 +233,35 @@ export default function ProjectPage() {
 
   const project = pq.data;
   const readOnly = project.archivedAt !== null;
-  const tasks = tasksQ.data?.tasks ?? [];
-  const activeTasks = tasks.filter((t) => !t.deletedAt);
+
+  // 快速创建（看板列「+」/ 表格末行「+」）：只带标题与可选状态；错误抛给调用方就地显示。
+  async function createTask(title: string, status: TaskStatus | null) {
+    const payload: TaskUpdateInput = { title: title.trim() };
+    if (status) payload.status = status;
+    await apiPost(`/api/projects/${id}/tasks`, payload);
+    invalidate();
+  }
+
+  // 批量移入回收站：逐个 DELETE；部分失败不中断其余，汇总进页面错误条。
+  async function deleteTasks(taskIds: string[]) {
+    setBusy(true);
+    setActionError(null);
+    let failed = 0;
+    let lastError = "";
+    for (const taskId of taskIds) {
+      try {
+        await api(`/api/tasks/${taskId}`, { method: "DELETE" });
+      } catch (err) {
+        failed += 1;
+        lastError = describeActionError(err);
+      }
+    }
+    setBusy(false);
+    if (failed > 0) {
+      setActionError(`已删除 ${taskIds.length - failed} 个任务，${failed} 个失败：${lastError}`);
+    }
+    invalidate();
+  }
 
   return (
     <div className="mx-auto max-w-6xl px-4 py-6">
@@ -217,7 +298,7 @@ export default function ProjectPage() {
         </p>
       )}
 
-      {/* tab 行 + 计划视图切换 + 操作按钮 */}
+      {/* tab 行（计划视图的工具栏在计划区内，见 PlanToolbar） */}
       <div className="mb-4 flex flex-wrap items-center gap-2 border-b border-zinc-800 pb-2">
         <TabButton active={tab === "plan"} onClick={() => setTab("plan")}>
           计划
@@ -228,33 +309,6 @@ export default function ProjectPage() {
         <TabButton active={tab === "settings"} onClick={() => setTab("settings")}>
           配置
         </TabButton>
-        {tab === "plan" && (
-          <span className="ml-4 flex items-center gap-1 text-xs text-zinc-500">
-            <button onClick={() => setView("board")} className={view === "board" ? "font-medium text-zinc-100" : "hover:text-zinc-300"}>
-              看板
-            </button>
-            <span className="text-zinc-600">/</span>
-            <button onClick={() => setView("table")} className={view === "table" ? "font-medium text-zinc-100" : "hover:text-zinc-300"}>
-              表格
-            </button>
-          </span>
-        )}
-        <span className="ml-auto flex items-center gap-2">
-          <button
-            onClick={() => setTrashOpen((v) => !v)}
-            className={btnCls}
-            title="已删除任务的回收站（删除与恢复在归档后不可用）"
-          >
-            回收站
-          </button>
-          <button
-            onClick={() => setCreateOpen(true)}
-            disabled={readOnly || busy}
-            className="rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500 disabled:cursor-not-allowed disabled:opacity-40"
-          >
-            + 新建任务
-          </button>
-        </span>
       </div>
       {readOnly && (
         <p className="mb-3 rounded-md border border-amber-900 bg-amber-950/40 px-3 py-2 text-xs text-amber-300">
@@ -264,12 +318,38 @@ export default function ProjectPage() {
 
       {tab === "plan" && (
         <>
+          <PlanToolbar
+            view={view}
+            setView={setView}
+            search={search}
+            setSearch={setSearch}
+            filters={filters}
+            setFilters={setFilters}
+            tasks={activeTasks}
+            trashOpen={trashOpen}
+            setTrashOpen={setTrashOpen}
+            onCreate={() => setCreateOpen(true)}
+          />
           {tasksQ.isLoading && <p className="py-12 text-center text-sm text-zinc-500">加载中…</p>}
           {!tasksQ.isLoading && view === "board" && (
-            <BoardView tasks={activeTasks} readOnly={readOnly} onMove={changeStatus} />
+            <BoardView
+              tasks={visibleTasks}
+              readOnly={readOnly}
+              onMove={changeStatus}
+              onOpen={setDrawerTaskId}
+              onCreate={createTask}
+            />
           )}
-          {!tasksQ.isLoading && view === "table" && <TableView tasks={activeTasks} />}
-
+          {!tasksQ.isLoading && view === "table" && (
+            <TableView
+              tasks={visibleTasks}
+              filtered={planFiltered}
+              readOnly={readOnly}
+              onOpen={setDrawerTaskId}
+              onCreate={(title) => createTask(title, null)}
+              onDeleteMany={deleteTasks}
+            />
+          )}
           {trashOpen && (
             <TrashSection
               projectId={id}
@@ -300,6 +380,19 @@ export default function ProjectPage() {
       )}
 
       {briefTask && <BriefDialog task={briefTask} onClose={() => setBriefTask(null)} />}
+
+      {/* 任务抽屉：从看板卡 / 表格行点开；key 换任务时整块重挂（编辑态复位） */}
+      {drawerTaskId && (
+        <TaskDrawer
+          key={drawerTaskId}
+          taskId={drawerTaskId}
+          project={project}
+          orderIds={orderIds}
+          onNavigate={setDrawerTaskId}
+          onChanged={() => invalidate()}
+          onClose={() => setDrawerTaskId(null)}
+        />
+      )}
     </div>
   );
 }
@@ -327,27 +420,285 @@ function TabButton({
   );
 }
 
-// ---- 计划：看板 ----
+// ---- 计划：工具栏（表格 / 看板共用）----
 
-const PRIORITY_ORDER_LABEL = "按优先级 + 创建时间排序";
+function PlanToolbar({
+  view,
+  setView,
+  search,
+  setSearch,
+  filters,
+  setFilters,
+  tasks,
+  trashOpen,
+  setTrashOpen,
+  onCreate,
+}: {
+  view: string;
+  setView: (v: string) => void;
+  search: string;
+  setSearch: (s: string) => void;
+  filters: TaskFilter;
+  setFilters: (f: TaskFilter) => void;
+  tasks: TaskSummary[];
+  trashOpen: boolean;
+  setTrashOpen: (v: boolean) => void;
+  onCreate: () => void;
+}) {
+  return (
+    <div className="mb-3 flex flex-wrap items-center gap-2">
+      {/* 视图切换 */}
+      <div className="flex items-center rounded-md border border-zinc-800 bg-zinc-900/60 p-0.5 text-xs">
+        <ViewBtn
+          active={view === "table"}
+          onClick={() => setView("table")}
+          icon={
+            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" aria-hidden>
+              <rect x="1.5" y="2.5" width="13" height="11" rx="1.5" />
+              <path d="M1.5 6h13M6 6v7.5" />
+            </svg>
+          }
+        >
+          表格
+        </ViewBtn>
+        <ViewBtn
+          active={view === "board"}
+          onClick={() => setView("board")}
+          icon={
+            <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="currentColor" aria-hidden>
+              <rect x="1.5" y="2.5" width="4" height="11" rx="1" />
+              <rect x="6.5" y="2.5" width="4" height="7.5" rx="1" />
+              <rect x="11.5" y="2.5" width="3" height="9" rx="1" />
+            </svg>
+          }
+        >
+          看板
+        </ViewBtn>
+      </div>
+      <span className="ml-auto flex flex-wrap items-center gap-2">
+        <FilterPopover filters={filters} setFilters={setFilters} tasks={tasks} />
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索标题…"
+          className="w-36 rounded-md border border-zinc-800 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 outline-none transition-all placeholder:text-zinc-600 focus:w-52 focus:border-zinc-500"
+        />
+        <button
+          onClick={() => setTrashOpen(!trashOpen)}
+          className={trashOpen ? "rounded-md border border-zinc-500 bg-zinc-800 px-2.5 py-1 text-xs text-zinc-100" : btnCls}
+          title="已删除任务的回收站（删除与恢复在归档后不可用）"
+        >
+          回收站
+        </button>
+        <button
+          onClick={onCreate}
+          className="rounded-md bg-emerald-600 px-3 py-1.5 text-sm font-medium text-white hover:bg-emerald-500"
+        >
+          添加
+        </button>
+      </span>
+    </div>
+  );
+}
+
+function ViewBtn({
+  active,
+  onClick,
+  icon,
+  children,
+}: {
+  active: boolean;
+  onClick: () => void;
+  icon: ReactNode;
+  children: ReactNode;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={`flex items-center gap-1 rounded px-2 py-1 transition-colors ${
+        active ? "bg-zinc-100 font-medium text-zinc-900" : "text-zinc-400 hover:text-zinc-100"
+      }`}
+    >
+      {icon}
+      {children}
+    </button>
+  );
+}
+
+// 筛选弹层：状态 / 优先级 / 标签 / 处理人四个维度的多选 chip，纯客户端过滤。
+function FilterPopover({
+  filters,
+  setFilters,
+  tasks,
+}: {
+  filters: TaskFilter;
+  setFilters: (f: TaskFilter) => void;
+  tasks: TaskSummary[];
+}) {
+  const [open, setOpen] = useState(false);
+
+  const labels = useMemo(() => {
+    const set = new Set<string>();
+    tasks.forEach((t) => t.labels.forEach((l) => set.add(l)));
+    return [...set].sort();
+  }, [tasks]);
+  const assignees = useMemo(() => {
+    const map = new Map<string, string>();
+    tasks.forEach((t) => {
+      if (t.assignee) map.set(t.assignee.id, t.assignee.username);
+    });
+    return [...map.entries()].map(([uid, username]) => ({ uid, username }));
+  }, [tasks]);
+  const count =
+    filters.statuses.length +
+    filters.priorities.length +
+    filters.labels.length +
+    filters.assignees.length;
+
+  function toggle<T>(list: T[], v: T): T[] {
+    return list.includes(v) ? list.filter((x) => x !== v) : [...list, v];
+  }
+
+  return (
+    <span className="relative">
+      <button
+        onClick={() => setOpen((v) => !v)}
+        className={count > 0 ? "rounded-md border border-sky-700 bg-sky-950/60 px-2.5 py-1 text-xs text-sky-300" : btnCls}
+      >
+        筛选{count > 0 ? ` · ${count}` : ""}
+      </button>
+      {open && (
+        <>
+          <div className="fixed inset-0 z-40" onClick={() => setOpen(false)} />
+          <div className="absolute right-0 z-50 mt-1 w-64 space-y-3 rounded-lg border border-zinc-700 bg-zinc-950 p-3 text-xs shadow-xl">
+            <div>
+              <p className="mb-1.5 text-zinc-500">状态</p>
+              <div className="flex flex-wrap gap-1.5">
+                {TASK_STATUSES.map((s) => (
+                  <CheckChip
+                    key={s}
+                    checked={filters.statuses.includes(s)}
+                    label={STATUS_LABEL[s]}
+                    onClick={() => setFilters({ ...filters, statuses: toggle(filters.statuses, s) })}
+                  />
+                ))}
+              </div>
+            </div>
+            <div>
+              <p className="mb-1.5 text-zinc-500">优先级</p>
+              <div className="flex flex-wrap gap-1.5">
+                {PRIORITIES.map((p) => (
+                  <CheckChip
+                    key={p}
+                    checked={filters.priorities.includes(p)}
+                    label={PRIORITY_LABEL[p]}
+                    onClick={() => setFilters({ ...filters, priorities: toggle(filters.priorities, p) })}
+                  />
+                ))}
+              </div>
+            </div>
+            <div>
+              <p className="mb-1.5 text-zinc-500">标签</p>
+              {labels.length === 0 ? (
+                <p className="text-zinc-600">还没有标签</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {labels.map((l) => (
+                    <CheckChip
+                      key={l}
+                      checked={filters.labels.includes(l)}
+                      label={l}
+                      onClick={() => setFilters({ ...filters, labels: toggle(filters.labels, l) })}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+            <div>
+              <p className="mb-1.5 text-zinc-500">处理人</p>
+              {assignees.length === 0 ? (
+                <p className="text-zinc-600">还没有指派</p>
+              ) : (
+                <div className="flex flex-wrap gap-1.5">
+                  {assignees.map((a) => (
+                    <CheckChip
+                      key={a.uid}
+                      checked={filters.assignees.includes(a.uid)}
+                      label={`@${a.username}`}
+                      onClick={() => setFilters({ ...filters, assignees: toggle(filters.assignees, a.uid) })}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+            {count > 0 && (
+              <button
+                onClick={() => setFilters(EMPTY_FILTER)}
+                className="text-[11px] text-sky-400 hover:underline"
+              >
+                清除全部筛选
+              </button>
+            )}
+          </div>
+        </>
+      )}
+    </span>
+  );
+}
+
+function CheckChip({
+  checked,
+  label,
+  onClick,
+}: {
+  checked: boolean;
+  label: string;
+  onClick: () => void;
+}) {
+  return (
+    <button
+      onClick={onClick}
+      className={`rounded-full border px-2 py-0.5 text-[11px] transition-colors ${
+        checked
+          ? "border-sky-700 bg-sky-950/60 text-sky-300"
+          : "border-zinc-700 text-zinc-400 hover:border-zinc-500 hover:text-zinc-200"
+      }`}
+    >
+      {checked ? "✓ " : ""}
+      {label}
+    </button>
+  );
+}
+
+// ---- 计划：看板 ----
 
 function BoardView({
   tasks,
   readOnly,
   onMove,
+  onOpen,
+  onCreate,
 }: {
   tasks: TaskSummary[];
   readOnly: boolean;
   onMove: (taskId: string, status: TaskStatus) => Promise<void>;
+  onOpen: (taskId: string) => void;
+  onCreate: (title: string, status: TaskStatus | null) => Promise<void>;
 }) {
   const [dragId, setDragId] = useState<string | null>(null);
   const [overCol, setOverCol] = useState<TaskStatus | null>(null);
+  // 列内快建：quickCol = 正在输入的列。
+  const [quickCol, setQuickCol] = useState<TaskStatus | null>(null);
+  const [quickTitle, setQuickTitle] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [quickError, setQuickError] = useState<string | null>(null);
 
-  function onDragStart(e: DragEvent, t: TaskSummary) {
+  function onDragStart(e: DragEvent<HTMLDivElement>, t: TaskSummary) {
     e.dataTransfer.setData("text/plain", t.id);
     setDragId(t.id);
   }
-  function onDrop(e: DragEvent, status: TaskStatus) {
+  function onDrop(e: DragEvent<HTMLDivElement>, status: TaskStatus) {
     e.preventDefault();
     const tid = e.dataTransfer.getData("text/plain") || dragId;
     setDragId(null);
@@ -357,10 +708,25 @@ function BoardView({
     if (t && t.status !== status) void onMove(tid, status);
   }
 
+  async function submitQuick(status: TaskStatus) {
+    const title = quickTitle.trim();
+    if (!title || creating) return;
+    setCreating(true);
+    setQuickError(null);
+    try {
+      await onCreate(title, status);
+      setQuickTitle(""); // 成功后清空并保留输入框，方便连续建卡
+    } catch (err) {
+      setQuickError(describeActionError(err));
+    } finally {
+      setCreating(false);
+    }
+  }
+
   return (
     <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-4">
       {TASK_STATUSES.map((status) => {
-        const col = tasks.filter((t) => t.status === status).sort(compareTasks);
+        const col = tasks.filter((t) => t.status === status);
         return (
           <div
             key={status}
@@ -377,10 +743,44 @@ function BoardView({
             }`}
           >
             <div className="mb-2 flex items-center gap-1.5 px-1">
-              <span className={`h-2 w-2 rounded-full ${STATUS_DOT[status]}`} />
-              <span className="text-xs font-medium text-zinc-300">{STATUS_LABEL[status]}</span>
+              <StatusIcon status={status} className="h-3.5 w-3.5" />
+              <span className={`text-xs font-medium ${STATUS_TEXT[status]}`}>
+                {STATUS_LABEL[status]}
+              </span>
               <span className="text-xs text-zinc-600">{col.length}</span>
+              {!readOnly && (
+                <button
+                  title="在此列新建任务"
+                  onClick={() => {
+                    setQuickCol(quickCol === status ? null : status);
+                    setQuickTitle("");
+                    setQuickError(null);
+                  }}
+                  className="ml-auto rounded p-0.5 text-zinc-500 transition-colors hover:bg-zinc-800 hover:text-zinc-200"
+                >
+                  <svg viewBox="0 0 16 16" className="h-3.5 w-3.5" fill="none" stroke="currentColor" strokeWidth="1.6" aria-hidden>
+                    <path d="M8 3v10M3 8h10" strokeLinecap="round" />
+                  </svg>
+                </button>
+              )}
             </div>
+            {quickCol === status && !readOnly && (
+              <div className="mb-2 rounded-lg border border-zinc-700 bg-zinc-900 px-2 py-1.5">
+                <input
+                  autoFocus
+                  value={quickTitle}
+                  disabled={creating}
+                  onChange={(e) => setQuickTitle(e.target.value)}
+                  placeholder="标题，回车创建"
+                  onKeyDown={(e) => {
+                    if (e.key === "Enter") void submitQuick(status);
+                    if (e.key === "Escape") setQuickCol(null);
+                  }}
+                  className="w-full bg-transparent text-xs text-zinc-200 outline-none placeholder:text-zinc-600"
+                />
+                {quickError && <p className="mt-1 text-[10px] text-red-400">{quickError}</p>}
+              </div>
+            )}
             <div className="space-y-2">
               {col.map((t) => (
                 <TaskCard
@@ -388,15 +788,13 @@ function BoardView({
                   task={t}
                   draggable={!readOnly}
                   onDragStart={(e) => onDragStart(e, t)}
+                  onOpen={() => onOpen(t.id)}
                 />
               ))}
               {col.length === 0 && (
-                <p className="px-1 py-4 text-center text-[10px] text-zinc-700">
-                  {readOnly ? "—" : "拖任务到这里"}
-                </p>
+                <p className="py-6 text-center text-xs text-zinc-600">暂无事项</p>
               )}
             </div>
-            <p className="mt-2 px-1 text-[10px] text-zinc-700">{PRIORITY_ORDER_LABEL}</p>
           </div>
         );
       })}
@@ -408,116 +806,313 @@ function TaskCard({
   task,
   draggable,
   onDragStart,
+  onOpen,
 }: {
   task: TaskSummary;
   draggable: boolean;
-  onDragStart: (e: DragEvent<HTMLAnchorElement>) => void;
+  onDragStart: (e: DragEvent<HTMLDivElement>) => void;
+  onOpen: () => void;
 }) {
   return (
-    <Link
-      to={`/tasks/${task.id}`}
+    <div
+      role="button"
+      tabIndex={0}
       draggable={draggable}
       onDragStart={onDragStart}
-      className="block rounded-lg border border-zinc-800 bg-zinc-900/80 px-2.5 py-2 transition-colors hover:border-zinc-600"
+      onClick={onOpen}
+      onKeyDown={(e) => {
+        if (e.key === "Enter") onOpen();
+      }}
+      className="cursor-pointer rounded-lg border border-zinc-800 bg-zinc-900/80 px-2.5 py-2 transition-colors hover:border-zinc-600"
     >
-      <div className="flex items-center gap-1.5">
-        <span className="shrink-0 font-mono text-[10px] text-emerald-400">{task.id}</span>
-        <span
-          className={`shrink-0 rounded border px-1 py-0.5 text-[10px] ${PRIORITY_BADGE[task.priority]}`}
-        >
-          {PRIORITY_LABEL[task.priority]}
-        </span>
-        {task.dueAt && (
-          <span className="ml-auto shrink-0 text-[10px] text-amber-400/80">
-            {formatDateTime(task.dueAt).slice(5)}
-          </span>
-        )}
+      <p className="line-clamp-2 text-sm leading-5 text-zinc-100">{task.title}</p>
+      <div className="mt-1.5 flex flex-wrap items-center gap-1">
+        <StatusPill status={task.status} />
+        <PriorityPill priority={task.priority} />
       </div>
-      <p className="mt-1 line-clamp-2 text-sm text-zinc-200">{task.title}</p>
-      {(task.labels.length > 0 || task.assignee) && (
-        <div className="mt-1 flex flex-wrap items-center gap-1 text-[10px] text-zinc-500">
+      {task.labels.length > 0 && (
+        <div className="mt-1 flex flex-wrap gap-1">
           {task.labels.map((l) => (
-            <span key={l} className="rounded bg-zinc-800 px-1 py-0.5">
-              {l}
-            </span>
+            <LabelPill key={l} label={l} />
           ))}
-          {task.assignee && <span className="ml-auto">@{task.assignee.username}</span>}
         </div>
       )}
-      <div className="mt-1 flex items-center gap-2 text-[10px] text-zinc-600">
-        {task.repo && (
-          <span className="truncate font-mono" title={`${task.repo.repo}${task.branch ? ":" + task.branch : ""}`}>
-            {task.repo.repo.split("/").slice(-1)[0]}
-            {task.branch ? `:${task.branch}` : ""}
-          </span>
+      <div className="mt-2 flex items-center">
+        {task.assignee ? (
+          <Avatar username={task.assignee.username} size="sm" />
+        ) : (
+          <span className="h-4 w-4 rounded-full border border-dashed border-zinc-700" title="未指派" />
         )}
-        {task.sessionCount > 0 && <span>{task.sessionCount} 会话</span>}
-        <span className="ml-auto">{formatRelativeTime(task.lastActivityAt || task.updatedAt)}</span>
+        <span className="ml-auto text-[10px] text-zinc-500">
+          {formatRelativeTime(task.lastActivityAt || task.updatedAt)}
+        </span>
       </div>
-    </Link>
+    </div>
   );
 }
 
 // ---- 计划：表格 ----
 
-function TableView({ tasks }: { tasks: TaskSummary[] }) {
-  if (tasks.length === 0) {
-    return <p className="py-12 text-center text-sm text-zinc-500">还没有任务</p>;
+function TableView({
+  tasks,
+  filtered,
+  readOnly,
+  onOpen,
+  onCreate,
+  onDeleteMany,
+}: {
+  tasks: TaskSummary[];
+  filtered: boolean; // 是否有筛选 / 搜索生效（空结果文案区分）
+  readOnly: boolean;
+  onOpen: (taskId: string) => void;
+  onCreate: (title: string) => Promise<void>;
+  onDeleteMany: (taskIds: string[]) => Promise<void>;
+}) {
+  const [selected, setSelected] = useState<Set<string>>(new Set());
+  const [confirmOpen, setConfirmOpen] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  // 末行内联快建。
+  const [quickTitle, setQuickTitle] = useState("");
+  const [creating, setCreating] = useState(false);
+  const [quickError, setQuickError] = useState<string | null>(null);
+
+  const sorted = useMemo(() => [...tasks].sort(compareTasks), [tasks]);
+  const allChecked = sorted.length > 0 && sorted.every((t) => selected.has(t.id));
+
+  function toggleOne(taskId: string) {
+    setSelected((prev) => {
+      const next = new Set(prev);
+      if (next.has(taskId)) next.delete(taskId);
+      else next.add(taskId);
+      return next;
+    });
   }
-  const sorted = [...tasks].sort(compareTasks);
-  return (
-    <div className="overflow-x-auto rounded-xl border border-zinc-800">
-      <table className="w-full text-left text-xs">
-        <thead className="bg-zinc-900/60 text-zinc-500">
-          <tr>
-            <th className="px-3 py-2 font-medium">任务</th>
-            <th className="px-3 py-2 font-medium">状态</th>
-            <th className="px-3 py-2 font-medium">优先级</th>
-            <th className="px-3 py-2 font-medium">处理人</th>
-            <th className="px-3 py-2 font-medium">仓库 / 分支</th>
-            <th className="px-3 py-2 font-medium">标签</th>
-            <th className="px-3 py-2 font-medium">截止</th>
-            <th className="px-3 py-2 font-medium">会话</th>
-            <th className="px-3 py-2 font-medium">最近活动</th>
-          </tr>
-        </thead>
-        <tbody>
-          {sorted.map((t) => (
-            <tr key={t.id} className="border-t border-zinc-800 hover:bg-zinc-900/40">
-              <td className="px-3 py-2">
-                <Link to={`/tasks/${t.id}`} className="text-zinc-200 hover:text-zinc-100">
-                  <span className="font-mono text-emerald-400">{t.id}</span> {t.title}
-                </Link>
-              </td>
-              <td className="px-3 py-2">
-                <span className={`rounded border px-1 py-0.5 text-[10px] ${STATUS_BADGE[t.status]}`}>
-                  {STATUS_LABEL[t.status]}
-                </span>
-              </td>
-              <td className="px-3 py-2">
-                <span className={`rounded border px-1 py-0.5 text-[10px] ${PRIORITY_BADGE[t.priority]}`}>
-                  {PRIORITY_LABEL[t.priority]}
-                </span>
-              </td>
-              <td className="px-3 py-2 text-zinc-400">{t.assignee ? `@${t.assignee.username}` : "—"}</td>
-              <td className="px-3 py-2 font-mono text-zinc-500">
-                {t.repo ? (
-                  <span className="truncate">
-                    {t.repo.repo}
-                    {t.branch ? `:${t.branch}` : ""}
-                  </span>
-                ) : (
-                  "—"
-                )}
-              </td>
-              <td className="px-3 py-2 text-zinc-500">{t.labels.join("、") || "—"}</td>
-              <td className="px-3 py-2 text-zinc-500">{t.dueAt ? formatDateTime(t.dueAt).slice(0, 10) : "—"}</td>
-              <td className="px-3 py-2 text-zinc-500">{t.sessionCount}</td>
-              <td className="px-3 py-2 text-zinc-500">{formatRelativeTime(t.lastActivityAt || t.updatedAt)}</td>
+  function toggleAll() {
+    setSelected(allChecked ? new Set() : new Set(sorted.map((t) => t.id)));
+  }
+
+  async function quickCreate() {
+    const title = quickTitle.trim();
+    if (!title || creating) return;
+    setCreating(true);
+    setQuickError(null);
+    try {
+      await onCreate(title);
+      setQuickTitle("");
+    } catch (err) {
+      setQuickError(describeActionError(err));
+    } finally {
+      setCreating(false);
+    }
+  }
+
+  async function deleteSelected() {
+    setDeleting(true);
+    try {
+      await onDeleteMany([...selected]);
+      setSelected(new Set());
+      setConfirmOpen(false);
+    } finally {
+      setDeleting(false);
+    }
+  }
+
+  if (sorted.length === 0) {
+    // 空列表也保留表头与末行「+」快建（新建的项目不该没有入口）。
+    return (
+      <div className="overflow-x-auto rounded-xl border border-zinc-800">
+        <table className="w-full text-left text-xs">
+          <thead className="bg-zinc-900/60 text-zinc-500">
+            <tr>
+              <th className="w-8 py-2 pl-3 pr-1" />
+              <th className="w-10 px-2 py-2 font-medium">#</th>
+              <th className="px-2 py-2 font-medium">标题</th>
+              <th className="px-2 py-2 font-medium">状态</th>
+              <th className="px-2 py-2 font-medium">处理人</th>
+              <th className="px-2 py-2 font-medium">优先级</th>
+              <th className="px-2 py-2 font-medium">标签</th>
+              <th className="px-2 py-2 font-medium">附件</th>
+              <th className="px-2 py-2 font-medium">开始日期</th>
+              <th className="px-2 py-2 font-medium">截止日期</th>
+              <th className="px-2 py-2 font-medium">创建时间</th>
+              <th className="px-2 py-2 font-medium">更新时间</th>
             </tr>
-          ))}
-        </tbody>
-      </table>
+          </thead>
+          <tbody>
+            <tr className="border-t border-zinc-800">
+              <td colSpan={12} className="py-10 text-center text-sm text-zinc-500">
+                {filtered ? "没有符合筛选条件的任务" : "还没有任务"}
+              </td>
+            </tr>
+            {!readOnly && (
+              <tr className="border-t border-zinc-800">
+                <td className="py-1.5 pl-3 pr-1 text-center text-zinc-500">+</td>
+                <td colSpan={11} className="px-2 py-1.5">
+                  <input
+                    value={quickTitle}
+                    disabled={creating}
+                    onChange={(e) => setQuickTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void quickCreate();
+                    }}
+                    placeholder="输入标题后回车，快速创建任务"
+                    className="w-full bg-transparent text-sm text-zinc-200 outline-none placeholder:text-zinc-600"
+                  />
+                  {quickError && <p className="pb-1 text-[10px] text-red-400">{quickError}</p>}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+    );
+  }
+
+  return (
+    <div>
+      {selected.size > 0 && (
+        <div className="mb-2 flex items-center gap-3 rounded-lg border border-zinc-700 bg-zinc-900 px-3 py-2 text-xs">
+          <span className="text-zinc-300">已选择 {selected.size} 项</span>
+          {!readOnly && (
+            <button
+              onClick={() => setConfirmOpen(true)}
+              disabled={deleting}
+              className="rounded-md border border-red-900 px-2 py-1 text-red-300 transition-colors hover:bg-red-950/50 disabled:opacity-40"
+            >
+              移入回收站
+            </button>
+          )}
+          <button
+            onClick={() => setSelected(new Set())}
+            disabled={deleting}
+            className="text-zinc-500 transition-colors hover:text-zinc-300 disabled:opacity-40"
+          >
+            取消选择
+          </button>
+        </div>
+      )}
+      <div className="overflow-x-auto rounded-xl border border-zinc-800">
+        <table className="w-full text-left text-xs">
+          <thead className="bg-zinc-900/60 text-zinc-500">
+            <tr>
+              <th className="w-8 py-2 pl-3 pr-1">
+                <input
+                  type="checkbox"
+                  checked={allChecked}
+                  onChange={toggleAll}
+                  aria-label="全选"
+                  className="h-3.5 w-3.5 accent-emerald-600"
+                />
+              </th>
+              <th className="w-10 px-2 py-2 font-medium">#</th>
+              <th className="px-2 py-2 font-medium">标题</th>
+              <th className="px-2 py-2 font-medium">状态</th>
+              <th className="px-2 py-2 font-medium">处理人</th>
+              <th className="px-2 py-2 font-medium">优先级</th>
+              <th className="px-2 py-2 font-medium">标签</th>
+              <th className="px-2 py-2 font-medium">附件</th>
+              <th className="px-2 py-2 font-medium">开始日期</th>
+              <th className="px-2 py-2 font-medium">截止日期</th>
+              <th className="px-2 py-2 font-medium">创建时间</th>
+              <th className="px-2 py-2 font-medium">更新时间</th>
+            </tr>
+          </thead>
+          <tbody>
+            {sorted.map((t, i) => (
+              <tr
+                key={t.id}
+                onClick={() => onOpen(t.id)}
+                className="cursor-pointer border-t border-zinc-800 transition-colors hover:bg-zinc-900/40"
+              >
+                <td className="py-2 pl-3 pr-1 align-middle" onClick={(e) => e.stopPropagation()}>
+                  <input
+                    type="checkbox"
+                    checked={selected.has(t.id)}
+                    onChange={() => toggleOne(t.id)}
+                    aria-label={`选择 ${t.title}`}
+                    className="h-3.5 w-3.5 accent-emerald-600"
+                  />
+                </td>
+                <td className="px-2 py-2 text-zinc-600">{i + 1}</td>
+                <td className="max-w-[18rem] truncate px-2 py-2 text-zinc-200" title={t.title}>
+                  {t.title}
+                </td>
+                <td className="px-2 py-2">
+                  <StatusPill status={t.status} />
+                </td>
+                <td className="px-2 py-2">
+                  {t.assignee ? (
+                    <span className="inline-flex max-w-[10rem] items-center gap-1.5 text-zinc-300">
+                      <Avatar username={t.assignee.username} size="sm" />
+                      <span className="truncate">
+                        {t.assignee.displayName || t.assignee.username}
+                      </span>
+                    </span>
+                  ) : (
+                    <span className="text-zinc-600">—</span>
+                  )}
+                </td>
+                <td className="px-2 py-2">
+                  <PriorityPill priority={t.priority} />
+                </td>
+                <td className="px-2 py-2">
+                  <div className="flex max-w-[10rem] flex-wrap gap-1">
+                    {t.labels.map((l) => (
+                      <LabelPill key={l} label={l} />
+                    ))}
+                  </div>
+                </td>
+                <td className="px-2 py-2 text-zinc-500">{t.attachmentCount ?? 0}</td>
+                <td className="whitespace-nowrap px-2 py-2 text-zinc-400">
+                  {t.startAt ? formatDate(t.startAt) : "—"}
+                </td>
+                <td className="whitespace-nowrap px-2 py-2 text-zinc-400">
+                  {t.dueAt ? formatDate(t.dueAt) : "—"}
+                </td>
+                <td className="whitespace-nowrap px-2 py-2 text-zinc-500">
+                  {formatDateTime(t.createdAt)}
+                </td>
+                <td
+                  className="whitespace-nowrap px-2 py-2 text-zinc-500"
+                  title={formatDateTime(t.lastActivityAt || t.updatedAt)}
+                >
+                  {formatRelativeTime(t.lastActivityAt || t.updatedAt)}
+                </td>
+              </tr>
+            ))}
+            {!readOnly && (
+              <tr className="border-t border-zinc-800">
+                <td className="py-1.5 pl-3 pr-1 text-center text-zinc-500">+</td>
+                <td colSpan={11} className="px-2 py-1.5">
+                  <input
+                    value={quickTitle}
+                    disabled={creating}
+                    onChange={(e) => setQuickTitle(e.target.value)}
+                    onKeyDown={(e) => {
+                      if (e.key === "Enter") void quickCreate();
+                    }}
+                    placeholder="输入标题后回车，快速创建任务"
+                    className="w-full bg-transparent text-sm text-zinc-200 outline-none placeholder:text-zinc-600"
+                  />
+                  {quickError && <p className="pb-1 text-[10px] text-red-400">{quickError}</p>}
+                </td>
+              </tr>
+            )}
+          </tbody>
+        </table>
+      </div>
+
+      {confirmOpen && (
+        <ConfirmDialog
+          danger
+          title="移入回收站"
+          body={`确定把选中的 ${selected.size} 个任务移入回收站？`}
+          confirmLabel="移入回收站"
+          busy={deleting}
+          onCancel={() => setConfirmOpen(false)}
+          onConfirm={deleteSelected}
+        />
+      )}
     </div>
   );
 }

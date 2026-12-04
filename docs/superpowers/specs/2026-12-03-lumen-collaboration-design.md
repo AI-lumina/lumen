@@ -917,3 +917,5 @@ A16–A18 是用户环境验证，记入验收记录的 DEFERRED-USER 清单。
 | 8 | 不单独设 `CanSeeProject`：项目可见性经带谓词的 `GetProjectForUser` 判定（§14） | 没有第二个调用方需要它 | 2026-12-03 |
 | 9 | 错误码补齐：`attachment_rejected`、`attachment_limit`、`bad_request`、`last_admin`、`project_has_tasks`、`read_only` 的适用范围（§15） | 写计划时定形，前文只列了码名 | 2026-12-03 |
 | 10 | **可否决**：对已归档项目的删除也返回 `read_only`，回收站一并冻结（§7.5） | 「归档后只读」与「有任务才能删」两条已确认规则的交集：归档的项目既改不了也删不了，且本期没有取消归档 | 2026-12-03 |
+| 11 | 任务增加 `start_at`（开始日期）字段，`startAt` 随列表/详情/PATCH 提供；迁移 0003 **直接修文件本体**（未随发布物分发）——已建过库的开发环境需手工 `ALTER TABLE tasks ADD COLUMN start_at INTEGER` | 用户 2026-12-04 提供目标产品截图（WorkBuddy 双日期字段） | 2026-12-04 |
+| 12 | 任务列表派生字段增加 `attachmentCount`（附件数，子查询实时算） | 同上截图：表格视图有附件列 | 2026-12-04 |

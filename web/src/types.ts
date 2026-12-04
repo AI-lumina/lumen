@@ -327,6 +327,8 @@ export interface Project {
 
 // task.TaskSummary：列表与看板用的摘要（不含正文/验收/交付物）。
 // sessionCount / lastActivityAt / sources 是读取时算的派生字段。
+// startAt：开始日期（毫秒，可空），语义与 dueAt 完全一致；Go 侧带 omitempty——
+// 为空时 JSON 里整字段缺席（undefined），所以是可选字段，前端按 falsy 判断。
 export interface TaskSummary {
   id: string; // 任务号，形如 T-5
   projectId: string;
@@ -338,6 +340,7 @@ export interface TaskSummary {
   assignee: UserRef | null;
   repo: RepoRef | null;
   branch: string;
+  startAt?: number | null;
   dueAt: number | null;
   createdBy: UserRef | null;
   createdAt: number;
@@ -347,6 +350,8 @@ export interface TaskSummary {
   sessionCount: number;
   lastActivityAt: number;
   sources: string[];
+  // 列表行的附件数（后端补齐前的过渡字段：缺省按 0 显示）。
+  attachmentCount?: number;
 }
 
 // task.Task：任务全文 = 摘要 + 正文三字段。
@@ -417,7 +422,7 @@ export interface CollabEvent {
 }
 
 // task.TaskUpdate：创建与修改任务共用的输入。TS 侧字段缺省（不出现）= 不改；
-// assigneeId/repoId/branch 传空串、dueAt 传 0 表示清空（编辑时全量提交）。
+// assigneeId/repoId/branch 传空串、dueAt/startAt 传 0 表示清空（编辑时全量提交）。
 export interface TaskUpdateInput {
   title?: string;
   body?: string;
@@ -429,6 +434,7 @@ export interface TaskUpdateInput {
   assigneeId?: string;
   repoId?: string;
   branch?: string;
+  startAt?: number;
   dueAt?: number;
 }
 

@@ -18,6 +18,25 @@ export function formatDateTime(ms: number): string {
   return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }
 
+// YYYY-MM-DD（本地时区；表格的日期列用）。
+export function formatDate(ms: number): string {
+  return formatDateTime(ms).slice(0, 10);
+}
+
+// ms ↔ date input 的 "YYYY-MM-DD"（本地时区；TaskForm / TaskDrawer 共用）。
+export function toDateInputValue(ms: number | null | undefined): string {
+  if (!ms) return "";
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
+}
+export function fromDateInputValue(s: string): number {
+  if (!s) return 0;
+  const [y, m, d] = s.split("-").map(Number);
+  if (!y || !m || !d) return 0;
+  return new Date(y, m - 1, d).getTime();
+}
+
 // 1.2k / 3.4M 风格的 token 数
 export function formatTokens(n: number): string {
   if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;

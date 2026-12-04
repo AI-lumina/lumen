@@ -49,6 +49,7 @@ CREATE TABLE tasks (
   assignee_id  TEXT REFERENCES users(id) ON DELETE SET NULL,
   repo_id      TEXT REFERENCES repos(id) ON DELETE SET NULL,
   branch       TEXT NOT NULL DEFAULT '',
+  start_at     INTEGER,
   due_at       INTEGER,
   created_by   TEXT REFERENCES users(id) ON DELETE SET NULL,
   created_at   INTEGER NOT NULL,

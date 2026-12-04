@@ -31,7 +31,7 @@ func TestCreateTaskNumbersAndDefaults(t *testing.T) {
 	}
 	first, err := d.CreateTask(NewTask{ProjectID: pr.ID, CreatedBy: owner.ID,
 		Fields: task.TaskUpdate{Title: pstr("第一个"), Labels: plabels([]string{" a ", "a", ""}), AssigneeID: pstr(peer.ID),
-			RepoID: pstr(repoID), Branch: pstr("main"), DueAt: pint64(1765324800000),
+			RepoID: pstr(repoID), Branch: pstr("main"), StartAt: pint64(1765238400000), DueAt: pint64(1765324800000),
 			Deliverables: &[]task.Deliverable{{Path: "out/report.md"}}}})
 	if err != nil {
 		t.Fatal(err)
@@ -48,6 +48,9 @@ func TestCreateTaskNumbersAndDefaults(t *testing.T) {
 	if first.CreatedBy == nil || first.CreatedBy.Username != "owner" || first.ProjectName != pr.Name {
 		t.Errorf("creator / project = %+v / %q", first.CreatedBy, first.ProjectName)
 	}
+	if first.StartAt == nil || *first.StartAt != 1765238400000 {
+		t.Errorf("start = %v", first.StartAt)
+	}
 	if first.DueAt == nil || *first.DueAt != 1765324800000 || first.Branch != "main" {
 		t.Errorf("due / branch = %v / %q", first.DueAt, first.Branch)
 	}
@@ -55,7 +58,7 @@ func TestCreateTaskNumbersAndDefaults(t *testing.T) {
 		t.Errorf("defaults = %+v", first)
 	}
 	second := mustTask(t, d, pr.ID, owner.ID, "第二个")
-	if second.ID != "T-2" || second.Assignee != nil || second.Repo != nil || second.DueAt != nil || len(second.Labels) != 0 {
+	if second.ID != "T-2" || second.Assignee != nil || second.Repo != nil || second.DueAt != nil || second.StartAt != nil || len(second.Labels) != 0 {
 		t.Errorf("second = %+v", second.TaskSummary)
 	}
 }
@@ -221,6 +224,16 @@ func TestUpdateTaskFieldsAndEvents(t *testing.T) {
 	}
 	if got, _, _ = d.UpdateTaskForUser(owner.ID, tk.ID, task.TaskUpdate{DueAt: pint64(5)}); got.DueAt == nil || *got.DueAt != 5 {
 		t.Errorf("due = %v", got.DueAt)
+	}
+	// startAt 与 dueAt 同规：设了之后，不带它的 PATCH 不清空；传 0 清空
+	if got, _, _ = d.UpdateTaskForUser(owner.ID, tk.ID, task.TaskUpdate{StartAt: pint64(7)}); got.StartAt == nil || *got.StartAt != 7 {
+		t.Errorf("start = %v", got.StartAt)
+	}
+	if got, _, _ = d.UpdateTaskForUser(owner.ID, tk.ID, task.TaskUpdate{DueAt: pint64(6)}); got.StartAt == nil || *got.StartAt != 7 {
+		t.Errorf("a patch without startAt must not clear it: %v", got.StartAt)
+	}
+	if got, _, _ = d.UpdateTaskForUser(owner.ID, tk.ID, task.TaskUpdate{StartAt: pint64(0)}); got.StartAt != nil {
+		t.Errorf("zero start should clear: %v", got.StartAt)
 	}
 	if got, _, _ = d.UpdateTaskForUser(owner.ID, tk.ID, task.TaskUpdate{DueAt: pint64(0)}); got.DueAt != nil {
 		t.Errorf("zero due should clear: %v", got.DueAt)

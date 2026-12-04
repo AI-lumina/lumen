@@ -72,3 +72,24 @@ func TestAttachments(t *testing.T) {
 		t.Errorf("outsider upload: got %v", err)
 	}
 }
+
+func TestAttachmentCountInTaskSummary(t *testing.T) {
+	// 表格视图的「附件」列来自列表接口的派生字段：随附件增删实时变化。
+	d := newTestDB(t)
+	_, owner, _, _ := collabUsers(t, d)
+	pr := mustProject(t, d, owner)
+	tk := mustTask(t, d, pr.ID, owner.ID, "附件计数")
+	if _, err := d.AddAttachment(newAttachment(tk.ID, owner.ID, 1)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.AddAttachment(newAttachment(tk.ID, owner.ID, 2)); err != nil {
+		t.Fatal(err)
+	}
+	list, err := d.ListTasksForUser(TaskFilter{UserID: owner.ID, ProjectID: pr.ID})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(list) != 1 || list[0].AttachmentCount != 2 {
+		t.Fatalf("attachmentCount = %d, want 2 (%+v)", list[0].AttachmentCount, list[0])
+	}
+}

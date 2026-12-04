@@ -1,8 +1,8 @@
 // 新建 / 编辑任务的弹层表单（协作设计 §12.2：标题、正文、验收标准、交付物、
-// 优先级、标签、处理人、仓库与分支、截止日期；编辑模式多一个状态）。
+// 优先级、标签、处理人、仓库与分支、开始日期、截止日期；编辑模式多一个状态）。
 // 处理人下拉 = 项目成员，仓库下拉 = 项目仓库（服务端还会校验一次）。
 // 创建走 POST /api/projects/{id}/tasks，编辑走 PATCH /api/tasks/{id}：
-// 编辑时全量提交，assigneeId/repoId/branch 传空串、dueAt 传 0 即清空。
+// 编辑时全量提交，assigneeId/repoId/branch 传空串、startAt/dueAt 传 0 即清空。
 
 import { useState, type FormEvent, type ReactNode } from "react";
 import { api, ApiError } from "../api";
@@ -22,6 +22,7 @@ import {
   STATUS_LABEL,
   TASK_STATUSES,
 } from "../lib/collab";
+import { fromDateInputValue, toDateInputValue } from "../lib/format";
 
 const FIELD_LABEL: Record<string, string> = {
   title: "标题",
@@ -32,6 +33,7 @@ const FIELD_LABEL: Record<string, string> = {
   assigneeId: "处理人",
   repoId: "仓库",
   branch: "分支",
+  startAt: "开始日期",
   dueAt: "截止日期",
   status: "状态",
 };
@@ -50,20 +52,6 @@ function describeError(err: unknown): string {
     return `操作失败（${err.code}）`;
   }
   return err instanceof Error ? err.message : "操作失败";
-}
-
-// ms ↔ date input 的 "YYYY-MM-DD"（本地时区）。
-function toDateInput(ms: number | null | undefined): string {
-  if (!ms) return "";
-  const d = new Date(ms);
-  const pad = (n: number) => String(n).padStart(2, "0");
-  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
-}
-function fromDateInput(s: string): number {
-  if (!s) return 0;
-  const [y, m, d] = s.split("-").map(Number);
-  if (!y || !m || !d) return 0;
-  return new Date(y, m - 1, d).getTime();
 }
 
 function Label({ children }: { children: ReactNode }) {
@@ -101,7 +89,8 @@ export default function TaskForm({
   const [branch, setBranch] = useState(initial?.branch ?? "");
   const [priority, setPriority] = useState<TaskPriority>(initial?.priority ?? "normal");
   const [status, setStatus] = useState<TaskStatus>(initial?.status ?? "todo");
-  const [dueInput, setDueInput] = useState(toDateInput(initial?.dueAt));
+  const [startInput, setStartInput] = useState(toDateInputValue(initial?.startAt));
+  const [dueInput, setDueInput] = useState(toDateInputValue(initial?.dueAt));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -138,7 +127,8 @@ export default function TaskForm({
           assigneeId,
           repoId,
           branch: branch.trim(),
-          dueAt: fromDateInput(dueInput),
+          startAt: fromDateInputValue(startInput),
+          dueAt: fromDateInputValue(dueInput),
         }
       : {
           // 创建：只带非空字段。
@@ -158,7 +148,8 @@ export default function TaskForm({
           ...(assigneeId ? { assigneeId } : {}),
           ...(repoId ? { repoId } : {}),
           ...(branch.trim() ? { branch: branch.trim() } : {}),
-          ...(fromDateInput(dueInput) ? { dueAt: fromDateInput(dueInput) } : {}),
+          ...(fromDateInputValue(startInput) ? { startAt: fromDateInputValue(startInput) } : {}),
+          ...(fromDateInputValue(dueInput) ? { dueAt: fromDateInputValue(dueInput) } : {}),
         };
 
     try {
@@ -347,6 +338,15 @@ export default function TaskForm({
                   </option>
                 ))}
               </select>
+            </div>
+            <div>
+              <Label>开始日期</Label>
+              <input
+                type="date"
+                value={startInput}
+                onChange={(e) => setStartInput(e.target.value)}
+                className={inputCls}
+              />
             </div>
             <div>
               <Label>截止日期</Label>
