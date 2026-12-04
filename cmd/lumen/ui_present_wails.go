@@ -35,7 +35,7 @@ var uiTrayIcon []byte
 
 // presentUI 按构建标签二选一的呈现口（wails 版）。browser=true 时绕过窗口，
 // 走与默认构建完全相同的浏览器模式。
-func presentUI(ctx context.Context, opts uiconsole.Opts, browser bool) error {
+func presentUI(ctx context.Context, opts uiconsole.Opts, browser, detachChild bool) error {
 	if browser {
 		return runBrowserConsole(ctx, opts)
 	}

@@ -78,6 +78,10 @@ type Opts struct {
 	// URL 并拉起系统浏览器；nil 表示什么都不做（测试）。
 	OpenBrowser func(url string)
 
+	// URLFile 非空时，监听就绪后把带令牌的完整 URL 写到该文件（后台分离启动时
+	// 父进程已退出，这是取回地址的通道）。写失败不影响服务。
+	URLFile string
+
 	// AllowNoToken 跳过令牌校验，只给桌面窗口模式用（-tags wails）：页面经
 	// Wails 的 webview 内部管线直达 Handler，不经 TCP 监听，窗口外的进程没有
 	// 这条通道，无跨源风险。浏览器模式必须保持 false（false 是零值，缺省即令牌
@@ -128,6 +132,13 @@ func (c *Console) Run(ctx context.Context) (string, error) {
 
 	errCh := make(chan error, 1)
 	go func() { errCh <- srv.Serve(ln) }()
+	// URLFile 非空时写盘：后台分离启动的父进程已退出，这是取回地址的通道。
+	if c.opts.URLFile != "" {
+		if dir := filepath.Dir(c.opts.URLFile); dir != "" {
+			_ = os.MkdirAll(dir, 0o755)
+		}
+		_ = os.WriteFile(c.opts.URLFile, []byte(url+"\n"), 0o600)
+	}
 	if c.opts.OpenBrowser != nil {
 		c.opts.OpenBrowser(url)
 	}

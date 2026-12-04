@@ -42,6 +42,8 @@ func cmdUi(args []string) error {
 	addr := fs.String("addr", envDefault("LUMEN_UI_ADDR", "127.0.0.1:0"), "监听地址（只允许回环地址；浏览器模式）")
 	noOpen := fs.Bool("no-open", os.Getenv("LUMEN_UI_NO_OPEN") != "", "不自动打开浏览器（URL 仍打印；浏览器模式）")
 	browser := fs.Bool("browser", false, "强制浏览器模式（-tags wails 构建里绕过桌面窗口）")
+	detach := fs.Bool("detach", false, "后台分离启动：派生独立子进程后本终端立即释放（wails 构建默认建议）")
+	detachChild := fs.Bool("detach-child", false, "内部标志：--detach 派生的子进程")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
@@ -99,11 +101,28 @@ func cmdUi(args []string) error {
 				openBrowserConsole(url)
 			}
 		},
+		URLFile: filepath.Join(stateDir, "ui", "url.txt"),
+	}
+
+	// 后台分离启动：派生独立子进程（无控制台）后本终端立即释放。
+	// wails 构建的子进程直接开桌面窗口；浏览器模式保持前台（--detach 不生效）。
+	if *detach && !*detachChild && !*browser {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		child := exec.Command(exe, append(os.Args[1:], "--detach-child")...)
+		child.SysProcAttr = detachSysProcAttr()
+		if err := child.Start(); err != nil {
+			return fmt.Errorf("后台启动失败：%v（改用 lumen ui --browser 前台运行）", err)
+		}
+		fmt.Printf("lumen 控制台已在后台启动；地址：%s\n", *addr)
+		return nil
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	return presentUI(ctx, opts, *browser)
+	return presentUI(ctx, opts, *browser, *detachChild)
 }
 
 // runBrowserConsole 是浏览器模式的共同路径（默认构建的唯一形态、wails 构建

@@ -6,6 +6,7 @@ import (
 	"flag"
 	"fmt"
 	"os"
+	"os/exec"
 	"os/signal"
 	"path/filepath"
 	"syscall"
@@ -27,11 +28,27 @@ func cmdWatch(args []string) error {
 	backfill := fs.Bool("backfill", false, "全量回填（忽略每来源 200 个文件的截断）")
 	interval := fs.Duration("interval", 10*time.Second, "轮询间隔")
 	quiet := fs.Bool("quiet", false, "静默模式（仅输出错误，适合后台自启）")
+	detach := fs.Bool("detach", false, "后台分离启动（无控制台；日志写 <状态目录>/logs/watch.log，父进程立即退出）")
+	detachChild := fs.Bool("detach-child", false, "内部标志：--detach 派生的子进程")
 	if err := fs.Parse(args); err != nil {
 		return err
 	}
 	if fs.NArg() > 0 {
 		return errors.New("watch 不接受位置参数")
+	}
+
+	if *detach && !*detachChild {
+		exe, err := os.Executable()
+		if err != nil {
+			return err
+		}
+		child := exec.Command(exe, append(os.Args[1:], "--detach-child")...)
+		child.SysProcAttr = detachSysProcAttr()
+		if err := child.Start(); err != nil {
+			return fmt.Errorf("后台启动失败：%v", err)
+		}
+		fmt.Println("watcher 已在后台启动")
+		return nil
 	}
 
 	host, token, err := client.LoadAuth()
@@ -42,6 +59,22 @@ func cmdWatch(args []string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return errors.New("无法定位家目录：" + err.Error())
+	}
+
+	if *detachChild {
+		// 分离子进程没有控制台：错误日志落到文件（追加）。
+		stateDir, err := watcher.StateDir()
+		if err == nil {
+			logDir := filepath.Join(stateDir, "logs")
+			if os.MkdirAll(logDir, 0o755) == nil {
+				if f, ferr := os.OpenFile(filepath.Join(logDir, "watch.log"),
+					os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); ferr == nil {
+					defer f.Close()
+					os.Stdout = f
+					os.Stderr = f
+				}
+			}
+		}
 	}
 
 	cfg := watcher.Config{

@@ -52,7 +52,7 @@ func cmdInstall(_ []string) error {
 	}
 
 	// 2) HKCU Run 自启动（/f 幂等覆盖）
-	runData := fmt.Sprintf(`"%s" watch --quiet`, target)
+	runData := fmt.Sprintf(`"%s" watch --quiet --detach`, target) // --detach：登录拉起不弹控制台窗口
 	if out, err := exec.Command("reg", "add", runKeyPath, "/v", runValueName,
 		"/t", "REG_SZ", "/d", runData, "/f").CombinedOutput(); err != nil {
 		return fmt.Errorf("注册开机自启失败：%v\n%s", err, strings.TrimSpace(string(out)))

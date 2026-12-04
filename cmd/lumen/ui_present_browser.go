@@ -14,6 +14,6 @@ import (
 
 // presentUI 按构建标签二选一的呈现口；浏览器构建忽略 browser flag（本来就
 // 是浏览器）。
-func presentUI(ctx context.Context, opts uiconsole.Opts, _ bool) error {
+func presentUI(ctx context.Context, opts uiconsole.Opts, _, _ bool) error {
 	return runBrowserConsole(ctx, opts)
 }
