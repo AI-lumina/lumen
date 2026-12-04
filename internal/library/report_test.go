@@ -153,3 +153,38 @@ func TestReportInstallsStates(t *testing.T) {
 		}
 	}
 }
+
+// T5（stage-2）：git/ 前缀的记账行不上报——服务端 ReplaceDeviceInstalls 只认
+// 已知 share_id，会整体丢弃这些行（stage-2 设计 §1）。
+func TestReportInstallsFiltersGitEntries(t *testing.T) {
+	var reported []share.InstallReport
+	called := false
+	mux := http.NewServeMux()
+	mux.HandleFunc("/api/device/installs", func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &reported)
+		called = true
+		w.WriteHeader(http.StatusOK)
+	})
+	f := newInstallFixture(t, mux)
+	// 一条普通分享记账 + 两条 git 来源记账（不同形态：ok 与 needs_secret）
+	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "mcp", ShareID: "srv-share",
+		Name: "m", Version: 1, ContentSHA: "x", State: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "skill", ShareID: "git/github.com/o/r/greet",
+		Name: "greet", Version: 2, ContentSHA: "y", State: "ok"}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "mcp", ShareID: "git/local-path-repo/keyed",
+		Name: "keyed", Version: 1, ContentSHA: "z", State: "needs_secret", Detail: "K"}); err != nil {
+		t.Fatal(err)
+	}
+	f.s.reportInstalls(context.Background())
+	if !called {
+		t.Fatal("PUT /api/device/installs not called")
+	}
+	if len(reported) != 1 || reported[0].ShareID != "srv-share" {
+		t.Fatalf("应只上报非 git 行：%+v", reported)
+	}
+}

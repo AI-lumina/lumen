@@ -102,6 +102,13 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 	}
 	reports := make([]share.InstallReport, 0, len(recs))
 	for _, rec := range recs {
+		// git/ 前缀是团队仓库对账（stage-2 设计 §1）的本地事实：服务端
+		// ReplaceDeviceInstalls 只认已知 share_id（WHERE EXISTS shares），
+		// 这些行发上去会被整体丢弃——跳过。舰队可见性走现有清单扫描
+		// （对账装的 junction 就是 skill，设备页自然可见）。
+		if strings.HasPrefix(rec.ShareID, "git/") {
+			continue
+		}
 		state := rec.State
 		if state != "source_revoked" && state != "conflict" {
 			state = s.currentInstallState(rec)

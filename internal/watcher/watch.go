@@ -57,6 +57,12 @@ type Config struct {
 	// --once 也启动：冒烟（设计 §12）靠 watch --once 驱动 drain 完成合成上传，
 	// 且 drain 的事件消费只在上传成功后发生，进程中途退出不会丢事件。
 	DrainLoop func(ctx context.Context)
+
+	// ReconcileLoop 是团队仓库对账循环（stage-2 设计 §4，reconcile.Run），由 CLI
+	// 层注入。nil 表示不跑（settings 里没配 sync 仓库）。纪律与 ShareLoop 完全
+	// 一致：独立 goroutine、panic recover、失败只写日志、不碰采集的进程内状态；
+	// --once 不启动（对账是常驻功能，单轮走 `lumen sync <url>`）。
+	ReconcileLoop func(ctx context.Context)
 }
 
 // Run 是 watcher 主循环：单例锁 → 反复「发现 → 去抖决策 → 转换/脱敏/上传 →
@@ -99,6 +105,7 @@ func Run(ctx context.Context, cfg Config) error {
 		cfg.CodexDir, cfg.ClaudeDir, cfg.ZcodeDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
 	startShareLoop(ctx, cfg)
 	startDrainLoop(ctx, cfg)
+	startReconcileLoop(ctx, cfg)
 
 	states := make(map[string]FileState)
 	deniedSeen := make(map[string]bool) // deny 跳过只记一次日志
@@ -180,6 +187,24 @@ func startDrainLoop(ctx context.Context, cfg Config) {
 				}
 			}()
 			cfg.DrainLoop(ctx)
+		}(ctx)
+	}
+}
+
+// startReconcileLoop 在注入了 ReconcileLoop 时启动团队仓库对账循环（stage-2
+// 设计 §4）。纪律与 startShareLoop 完全一致（panic recover、「停摆到重启」、
+// --once 不启动）：对账的失败语义（拉取失败整轮跳过、条目失败保留旧版）全部
+// 收在 reconcile 包内，这里只管 goroutine 生命周期。
+func startReconcileLoop(ctx context.Context, cfg Config) {
+	if cfg.ReconcileLoop != nil && !cfg.Once {
+		go func(ctx context.Context) {
+			defer func() {
+				if r := recover(); r != nil {
+					cfg.logErrf("reconcile loop panicked, it stays down until the watcher restarts: %v\n%s",
+						r, debug.Stack())
+				}
+			}()
+			cfg.ReconcileLoop(ctx)
 		}(ctx)
 	}
 }

@@ -26,6 +26,20 @@ type Settings struct {
 	Repos map[string]RepoSetting `json:"repos"`
 	// Share 是分享功能的开关。nil 表示还没有人改过它，按默认值来。
 	Share *ShareSettings `json:"share,omitempty"`
+	// Sync 是团队仓库对账（stage-2 设计 §3）的配置。nil 或 Repo 为空 = 关。
+	Sync *SyncSettings `json:"sync,omitempty"`
+}
+
+// SyncSettings 是团队仓库对账的配置：守护进程从这个仓库拉取 skills / MCP
+// 定义并对账（每 60s 一轮）。Ref 为空按 main 处理。
+type SyncSettings struct {
+	Repo string `json:"repo"`
+	Ref  string `json:"ref,omitempty"`
+}
+
+// SyncEnabled 报告团队仓库对账是否已配置。
+func (s *Settings) SyncEnabled() bool {
+	return s.Sync != nil && strings.TrimSpace(s.Sync.Repo) != ""
 }
 
 // ShareSettings 是分享功能在 settings.json 里的开关。

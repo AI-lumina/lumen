@@ -3,6 +3,10 @@
 // 槽解析 → 冲突检查 → 写入（三件保障在 agentcfg.WriteMCP）→ 记账。
 // 需要重试的失败分两类回报：判定性的终态（conflict/unsupported/needs_secret/
 // failed）直接回报；环境级（网络、IO、ErrHeld）返回 error 不回报，下一轮重来。
+//
+// 指令路径与内容路径共用落地段：InstallFromContent / InstallMCPFromContent 是
+// 「内容已在本地」的入口（团队仓库对账，internal/reconcile 用），指令路径先取
+// 输入（installVersion + 下载）再进同一段。落地段行为两条路径完全一致。
 package library
 
 import (
@@ -47,29 +51,26 @@ func (s *Syncer) runInstall(ctx context.Context, job share.Job) (string, string,
 
 // installVersion 取一个分享版本的完整定义。分享对该设备所有者已不可见 → 404
 // → 这条指令已不可能完成，终态 failed（重放也不会变好，§7.6 前置）。
-func (s *Syncer) installVersion(ctx context.Context, job share.Job) (*share.ShareVersion, *InstallRecord, string, string, error) {
+func (s *Syncer) installVersion(ctx context.Context, job share.Job) (*share.ShareVersion, string, string, error) {
 	ver, err := client.GetShareVersion(ctx, s.cfg.ServerURL, s.cfg.Token,
 		job.TargetKind, job.ShareID, job.Version)
 	if err != nil {
 		if st, rejected := client.IsRejected(err); rejected && st == http.StatusNotFound {
-			return nil, nil, "failed", "分享已不可见，无法安装", nil
+			return nil, "failed", "分享已不可见，无法安装", nil
 		}
-		return nil, nil, "", "", err
+		return nil, "", "", err
 	}
-	old, err := s.cfg.Ledger.Get(job.ShareID)
-	if err != nil {
-		return nil, nil, "", "", err
-	}
-	return ver, old, "", "", nil
+	return ver, "", "", nil
 }
 
-// installSkill 实现 §7.6 的 skill 五步。
+// installSkill 实现 §7.6 的 skill 五步的取输入段（步骤 1），落地交给
+// installFromContent（步骤 2–5）。
 func (s *Syncer) installSkill(ctx context.Context, job share.Job) (string, string, error) {
 	detected := s.cfg.Agents.Detected()
 	if len(detected) == 0 {
 		return "unsupported", "设备上没有受支持的 agent", nil
 	}
-	ver, old, status, detail, err := s.installVersion(ctx, job)
+	ver, status, detail, err := s.installVersion(ctx, job)
 	if err != nil || status != "" {
 		return status, detail, err
 	}
@@ -87,13 +88,44 @@ func (s *Syncer) installSkill(ctx context.Context, job share.Job) (string, strin
 		}
 		return "", "", err
 	}
+	// tmp 名沿用指令 id：幂等重放的断言与排查都以它为锚。
+	return s.installFromContent(job.ShareID, ver, data, "install-"+job.ID)
+}
+
+// InstallFromContent 从归档字节安装一个 skill 版本——内容已在本地（团队仓库
+// 对账的入口，internal/reconcile 打包后调它），只差落地段。ver.Version 决定
+// 实体目录与记账版本，shareID 是账本与实体目录的键。返回与指令路径同一词汇的
+// （结果状态, 明细）；error 是环境级失败。
+func (s *Syncer) InstallFromContent(shareID string, ver *share.ShareVersion, archive []byte) (string, string, error) {
+	if s.cfg.Ledger == nil {
+		return "", "", errors.New("安装记账不可用")
+	}
+	// shareID 含 /（git/<slug>/<name>），tmp 是目录名：换掉斜杠。
+	tmp := "install-" + strings.NewReplacer("/", "_").Replace(shareID) +
+		"-v" + fmt.Sprint(ver.Version)
+	return s.installFromContent(shareID, ver, archive, tmp)
+}
+
+// installFromContent 是 skill 安装的落地段（§7.6 步骤 2–5）：解包到 tmp →
+// 冲突检查（全有或全无）→ 实体入库 + 各 agent 建链接 → 旧版本清理 → 记账。
+// tmpName 是解包临时目录的基名（指令路径 install-<jobID>，对账路径
+// install-<shareID>-v<N>，互不碰撞）。两条调用路径行为一致。
+func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, archive []byte, tmpName string) (string, string, error) {
+	detected := s.cfg.Agents.Detected()
+	if len(detected) == 0 {
+		return "unsupported", "设备上没有受支持的 agent", nil
+	}
+	old, err := s.cfg.Ledger.Get(shareID)
+	if err != nil {
+		return "", "", err
+	}
 	// 步骤 2：解包到 tmp（InspectArchive 已拒绝绝对路径/../链接条目/超限/
 	// 重复条目），与实体同卷（library 在 stateDir 内，tmp 也在其中）。
-	_, contents, err := share.InspectArchive(data)
+	_, contents, err := share.InspectArchive(archive)
 	if err != nil {
 		return "failed", fmt.Sprintf("归档不合规：%v", err), nil
 	}
-	tmpDir := filepath.Join(s.cfg.LibraryDir, "tmp", "install-"+job.ID)
+	tmpDir := filepath.Join(s.cfg.LibraryDir, "tmp", tmpName)
 	if err := os.RemoveAll(tmpDir); err != nil {
 		return "", "", err
 	}
@@ -125,7 +157,7 @@ func (s *Syncer) installSkill(ctx context.Context, job share.Job) (string, strin
 	}
 	// 步骤 4：实体入库 + 各 agent 建链接。实体目录在 library/ 之内（§10.1
 	// 允许递归删除），同版本重装时直接重建。
-	entity := filepath.Join(s.cfg.LibraryDir, "skills", job.ShareID, fmt.Sprint(ver.Version))
+	entity := filepath.Join(s.cfg.LibraryDir, "skills", shareID, fmt.Sprint(ver.Version))
 	if err := os.RemoveAll(entity); err != nil {
 		return "", "", err
 	}
@@ -156,7 +188,7 @@ func (s *Syncer) installSkill(ctx context.Context, job share.Job) (string, strin
 		created = append(created, filepath.Join(s.cfg.Agents.SkillsDir(a), ver.Name))
 	}
 	// 旧版本实体清理（library 内的递归删除）。
-	shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", job.ShareID)
+	shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", shareID)
 	if entries, err := os.ReadDir(shareRoot); err == nil {
 		for _, e := range entries {
 			if e.Name() != fmt.Sprint(ver.Version) {
@@ -168,7 +200,7 @@ func (s *Syncer) installSkill(ctx context.Context, job share.Job) (string, strin
 	linkPaths := append([]string{}, created...)
 	sort.Strings(linkPaths)
 	if err := s.cfg.Ledger.Upsert(InstallRecord{
-		Kind: share.KindSkill, ShareID: job.ShareID, Name: ver.Name,
+		Kind: share.KindSkill, ShareID: shareID, Name: ver.Name,
 		Version: ver.Version, ContentSHA: ver.ContentSHA,
 		Agents: detected, LinkPaths: linkPaths, EntityDir: entity, State: "ok",
 	}); err != nil {
@@ -195,15 +227,34 @@ func (s *Syncer) skillIntact(rec *InstallRecord) bool {
 	return true
 }
 
-// installMCP 实现 §7.6 的 MCP 四步。
+// installMCP 实现 §7.6 的 MCP 四步的取输入段，落地交给 InstallMCPFromContent。
 func (s *Syncer) installMCP(ctx context.Context, job share.Job) (string, string, error) {
 	detected := s.cfg.Agents.Detected()
 	if len(detected) == 0 {
 		return "unsupported", "设备上没有受支持的 agent", nil
 	}
-	ver, old, status, detail, err := s.installVersion(ctx, job)
+	ver, status, detail, err := s.installVersion(ctx, job)
 	if err != nil || status != "" {
 		return status, detail, err
+	}
+	return s.InstallMCPFromContent(job.ShareID, ver)
+}
+
+// InstallMCPFromContent 从版本定义安装一个 MCP——定义（含密钥槽）已在本地
+// （团队仓库对账的入口），只差落地段：transport 分流 → 槽解析 → 冲突检查 →
+// 写入 → 记账。槽值经 client.LoadSecret(shareID, 槽)（keyring → 环境变量
+// LUMEN_SECRET_<槽>）。返回与指令路径同一词汇的（结果状态, 明细）。
+func (s *Syncer) InstallMCPFromContent(shareID string, ver *share.ShareVersion) (string, string, error) {
+	if s.cfg.Ledger == nil {
+		return "", "", errors.New("安装记账不可用")
+	}
+	detected := s.cfg.Agents.Detected()
+	if len(detected) == 0 {
+		return "unsupported", "设备上没有受支持的 agent", nil
+	}
+	old, err := s.cfg.Ledger.Get(shareID)
+	if err != nil {
+		return "", "", err
 	}
 	var spec share.MCPSpec
 	if err := json.Unmarshal([]byte(ver.Definition), &spec); err != nil {
@@ -226,7 +277,7 @@ func (s *Syncer) installMCP(ctx context.Context, job share.Job) (string, string,
 	var missing []string
 	values := map[string]string{}
 	for _, slot := range ver.Secrets {
-		v, err := client.LoadSecret(job.ShareID, slot)
+		v, err := client.LoadSecret(shareID, slot)
 		if err != nil {
 			return "", "", err
 		}
@@ -240,7 +291,7 @@ func (s *Syncer) installMCP(ctx context.Context, job share.Job) (string, string,
 		sort.Strings(missing)
 		// 记账只含 ID/版本/缺失槽名（retryNeedsSecret 按 Detail 的逗号分隔
 		// 槽名重试），槽引用版定义随之存档；EntrySHA 沿用旧版（配置未动）。
-		rec := InstallRecord{Kind: share.KindMCP, ShareID: job.ShareID, Name: ver.Name,
+		rec := InstallRecord{Kind: share.KindMCP, ShareID: shareID, Name: ver.Name,
 			Version: ver.Version, ContentSHA: ver.ContentSHA,
 			EntrySlots: ver.Definition, State: "needs_secret",
 			Detail: strings.Join(missing, ",")}
@@ -318,13 +369,13 @@ func (s *Syncer) installMCP(ctx context.Context, job share.Job) (string, string,
 	}
 	// 步骤 4：记账（记 lumen 写进去的那份：sha + 槽引用版条目，不存明文值）。
 	if err := s.cfg.Ledger.Upsert(InstallRecord{
-		Kind: share.KindMCP, ShareID: job.ShareID, Name: ver.Name,
+		Kind: share.KindMCP, ShareID: shareID, Name: ver.Name,
 		Version: ver.Version, ContentSHA: ver.ContentSHA, Agents: written,
 		EntrySHA: entrySHA, EntrySlots: ver.Definition, State: "ok",
 	}); err != nil {
 		return "", "", err
 	}
-	detail = "装到 " + strings.Join(written, ", ")
+	detail := "装到 " + strings.Join(written, ", ")
 	if len(skipped) > 0 {
 		detail += "；跳过 " + strings.Join(skipped, ",") + "（不支持该传输）"
 	}

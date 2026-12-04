@@ -15,6 +15,7 @@ import (
 	"lumen/internal/client"
 	"lumen/internal/hookcap"
 	"lumen/internal/library"
+	"lumen/internal/reconcile"
 	"lumen/internal/transcript"
 	"lumen/internal/watcher"
 )
@@ -72,6 +73,20 @@ func cmdWatch(args []string) error {
 		}
 	}
 	cfg.ShareLoop = func(ctx context.Context) { library.Run(ctx, lib) }
+
+	// 团队仓库对账循环（stage-2 设计 §3/§4）：settings.sync 配置了仓库才注入，
+	// 与 ShareLoop 共用同一套 agent 目录、library 目录与安装记账。没有配置或
+	// 记账不可用时保持 nil（watcher 不启动 goroutine）。
+	if lib.Ledger != nil {
+		if settings, serr := client.LoadSettings(); serr == nil && settings.SyncEnabled() {
+			rec, rerr := newReconciler(settings.Sync.Repo, settings.Sync.Ref, agents, lib.Ledger, *quiet)
+			if rerr != nil {
+				fmt.Fprintf(os.Stderr, "lumen: 对账循环不可用（%v）\n", rerr)
+			} else {
+				cfg.ReconcileLoop = func(ctx context.Context) { reconcile.Run(ctx, rec) }
+			}
+		}
+	}
 
 	// hook 采集的 drain 循环（hook-capture 设计 §9）：把 spool 事件合成会话并走
 	// 既有上传管线。登录态每轮经 LoadAuth 现取——未登录整轮静默跳过；上传复用
