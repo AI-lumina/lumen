@@ -176,3 +176,61 @@ func write(t *testing.T, path, body string) {
 		t.Fatal(err)
 	}
 }
+
+func TestScanRepoIllegalSlotNameBlocked(t *testing.T) {
+	// 槽名只允许 [A-Z0-9_]（与 SecretEnvName 的环境变量约定一致）：
+	// 小写槽既提取不到（引擎以为没有槽），也会把字面量写进 agent 配置——必须拒装。
+	dir := t.TempDir()
+	write := func(rel, body string) {
+		p := filepath.Join(dir, rel)
+		os.MkdirAll(filepath.Dir(p), 0o755)
+		os.WriteFile(p, []byte(body), 0o644)
+	}
+	write(filepath.Join("mcp", "bad.yaml"), strings.Join([]string{
+		"transport: stdio",
+		"command: git",
+		"args:",
+		"  - \"--version\"",
+		"env:",
+		"  DEMO_TOKEN: \"{{lumen-secret:demo-token}}\"", // 小写：非法
+	}, "\n"))
+	skills, mcps, _, err := ScanRepo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(skills) != 0 || len(mcps) != 1 {
+		t.Fatalf("scan = %d skills, %d mcps", len(skills), len(mcps))
+	}
+	if mcps[0].Problem == "" || !strings.Contains(mcps[0].Problem, "demo-token") {
+		t.Errorf("illegal slot must produce Problem naming the literal, got %q", mcps[0].Problem)
+	}
+	if len(mcps[0].Secrets) != 0 {
+		t.Errorf("illegal slot must not be declared: %v", mcps[0].Secrets)
+	}
+}
+
+func TestScanRepoCommentSlotExampleIgnored(t *testing.T) {
+	// 注释里的语法示例（{{lumen-secret:槽}}）不该把条目挡下来：整行注释忽略。
+	dir := t.TempDir()
+	p := filepath.Join(dir, "mcp", "ok.yaml")
+	os.MkdirAll(filepath.Dir(p), 0o755)
+	os.WriteFile(p, []byte(strings.Join([]string{
+		"# 密钥以 {{lumen-secret:槽}} 声明——这行是注释。",
+		"transport: stdio",
+		"command: git",
+		"args:",
+		"  - \"--version\"",
+		"env:",
+		"  DEMO_TOKEN: \"{{lumen-secret:DEMO_TOKEN}}\"",
+	}, "\n")), 0o644)
+	_, mcps, _, err := ScanRepo(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(mcps) != 1 || mcps[0].Problem != "" {
+		t.Fatalf("mcps = %+v", mcps)
+	}
+	if diff := strings.Join(mcps[0].Secrets, ","); diff != "DEMO_TOKEN" {
+		t.Errorf("declared slots = %q", mcps[0].Secrets)
+	}
+}

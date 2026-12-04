@@ -170,6 +170,8 @@ func scanMCPDir(dir string) ([]MCPEntry, []string, error) {
 // 里的 {{lumen-secret:槽}}；redact 命中且不是槽引用的行 → Blocked。注意与分享
 // 侧同规：裸的键名也能命中（如 "--api-key=" 这种前缀式规则），所以 args 里的
 // 槽引用要配在不会单独命中规则的名下（--token 可以，--api-key 会被拦）。
+// 密钥扫描跑在剥掉整行注释之后的文本上——与 parseMCPSpec「整行注释忽略」同约定，
+// 注释里的语法示例（如 {{lumen-secret:槽}}）不会把条目挡下来。
 // fileName 是真实文件名（含扩展名），只用于 blocked 明细的 file:line。
 func parseMCPEntry(name, fileName string, raw []byte) MCPEntry {
 	entry := MCPEntry{Name: name, Secrets: []string{}}
@@ -180,7 +182,15 @@ func parseMCPEntry(name, fileName string, raw []byte) MCPEntry {
 	}
 	spec.Name = name
 	entry.Spec = spec
-	entry.Secrets = extractSlotRefs(raw)
+	raw = stripWholeLineComments(raw)
+	declared, illegal := extractSlotRefs(raw)
+	if len(illegal) > 0 {
+		// 槽形态但槽名不合法（如小写/连字符）：装出去就是字面量，agent 读到的是
+		// 没解析的 {{...}}。槽名的字符集与 SecretEnvName 的环境变量约定一致。
+		entry.Problem = "槽名只允许大写字母/数字/下划线：" + strings.Join(illegal, ", ")
+		return entry
+	}
+	entry.Secrets = declared
 	var hits []string
 	for i, line := range strings.Split(string(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))), "\n") {
 		stripped := stripSlotRefs(line)
@@ -205,21 +215,39 @@ var (
 	slotAnyRe = regexp.MustCompile(`\{\{lumen-secret:[^}]*\}\}`)
 )
 
-// extractSlotRefs 提取原始文本里声明的槽名（按首次出现顺序去重）。
-func extractSlotRefs(raw []byte) []string {
-	var out []string
+// extractSlotRefs 把原始文本里的槽引用分成两堆：declared 是合法槽名
+// （[A-Z0-9_]+，与 SecretEnvName 的环境变量约定一致），illegal 是槽形态但
+// 槽名不合法的原文（调用方据此拒装——装出去就是没解析的字面量）。
+func extractSlotRefs(raw []byte) (declared []string, illegal []string) {
 	seen := map[string]bool{}
 	for _, m := range slotRefRe.FindAllStringSubmatch(string(raw), -1) {
 		if !seen[m[1]] {
 			seen[m[1]] = true
-			out = append(out, m[1])
+			declared = append(declared, m[1])
 		}
 	}
-	return out
+	for _, m := range slotAnyRe.FindAllStringSubmatch(string(raw), -1) {
+		if !slotRefRe.MatchString(m[0]) {
+			illegal = append(illegal, m[0])
+		}
+	}
+	return declared, illegal
 }
 
 // stripSlotRefs 去掉 s 里的全部槽引用，剩下的才是要过密钥检查的部分。
 func stripSlotRefs(s string) string { return slotAnyRe.ReplaceAllString(s, "") }
+
+// stripWholeLineComments 把整行注释行置空（与 parseMCPSpec 的「整行注释忽略」同
+// 约定）；行号保持不变，blocked 明细仍指向原文件行。
+func stripWholeLineComments(raw []byte) []byte {
+	lines := strings.Split(string(bytes.TrimPrefix(raw, []byte("\xef\xbb\xbf"))), "\n")
+	for i, l := range lines {
+		if strings.HasPrefix(strings.TrimSpace(l), "#") {
+			lines[i] = ""
+		}
+	}
+	return []byte(strings.Join(lines, "\n"))
+}
 
 // parseMCPSpec 解析 mcp/<name>.yaml 的 v1 schema（设计 §2）：
 //
