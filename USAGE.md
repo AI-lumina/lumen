@@ -19,9 +19,10 @@
 7. [hook 会话采集（lumen hooks）](#7-hook-会话采集lumen-hooks)
 8. [lumen mcp（agent 的看板工具）](#8-lumen-mcpagent-的看板工具)
 9. [skill / MCP 分享与密钥](#9-skill--mcp-分享与密钥)
-10. [CLI 参考](#10-cli-参考)
-11. [配置与环境变量](#11-配置与环境变量)
-12. [常见问题](#12-常见问题)
+10. [本机控制台（lumen ui）](#10-本机控制台lumen-ui)
+11. [CLI 参考](#11-cli-参考)
+12. [配置与环境变量](#12-配置与环境变量)
+13. [常见问题](#13-常见问题)
 
 ---
 
@@ -249,7 +250,22 @@ lumen library uninstall <name>    # 本地卸载（服务端状态由守护进�
 
 密钥槽的取值顺序（分享与对账共用）：keyring → 环境变量 `LUMEN_SECRET_<槽名>`。
 
-## 10. CLI 参考
+## 10. 本机控制台（lumen ui）
+
+`lumen ui` 起一个**只监听 127.0.0.1** 的本机控制台并自动打开系统浏览器——设备侧常用功能的图形入口：
+
+- **状态总览**：登录（用户名 + 服务器）、会话采集（watcher 运行中/未运行）、团队仓库对账配置、hook 安装概况；一键打开团队网页。
+- **团队仓库对账**：填仓库地址与分支 → 保存配置（watcher 每 60 秒自动对账）→ **立即对账**看逐条目结果（新增/更新/移除/失败/阻止）；「关闭并卸载」卸掉全部对账条目。
+- **hook 采集**：25 家工具逐行检测/安装/卸载，可批量「安装全部已检测」。
+
+```bash
+lumen ui                     # 起控制台并打开浏览器；Ctrl+C 退出
+lumen ui --addr 127.0.0.1:49800 --no-open   # 指定端口 / 只打印 URL
+```
+
+安全：只绑回环；每次启动生成随机令牌，打开的 URL 自带令牌，没有令牌的请求一律 404（本机其它进程与跨源页面都摸不到）。控制台与 CLI 是同一条实现链，不新增任何写入口。
+
+## 11. CLI 参考
 
 | 命令 | 说明 |
 |---|---|
@@ -269,7 +285,7 @@ lumen library uninstall <name>    # 本地卸载（服务端状态由守护进�
 | `lumen library list` \| `uninstall <name>` | 本机已装分享 / 本地卸载 |
 | `lumen logout` | 退出登录（吊销服务端会话 + 清本机凭据与采集指纹；watcher 运行中会拒绝） |
 
-## 11. 配置与环境变量
+## 12. 配置与环境变量
 
 **`settings.json`**（`LUMEN_CONFIG_DIR` 目录下，人类可编辑）：
 
@@ -290,7 +306,7 @@ lumen library uninstall <name>    # 本地卸载（服务端状态由守护进�
 | `LUMEN_SINGLETON_PORT` | watcher 单例锁端口覆盖（默认 49731；冒烟/多实例隔离用，生产不设） |
 | `LUMEN_DATA`、`LUMEN_ADDR`、`LUMEN_SECRET` | 服务端：数据目录、监听地址、会话签名密钥（见 DEPLOY.md） |
 
-## 12. 常见问题
+## 13. 常见问题
 
 **Q：watcher 起不来，提示端口 49731 被占？**
 已有一个 lumen watcher 在跑（单例锁）。`lumen status` 能看到它；测试或多实例场景用 `LUMEN_SINGLETON_PORT` 换端口。
