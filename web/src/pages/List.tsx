@@ -2,12 +2,13 @@
 // 列表行字段来自 TranscriptRow（queries.go）；repo 名称由 /api/repos 的 id 映射解析。
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "react-router-dom";
-import { api, apiPost, fetchMe } from "../api";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { Link } from "react-router-dom";
+import { api } from "../api";
 import type { RepoRow, TranscriptRow } from "../types";
 import { formatCost, formatRelativeTime, formatTokens } from "../lib/format";
 import StatsCards from "../components/StatsCards";
+import TopNav from "../components/TopNav";
 
 const PAGE_SIZE = 20;
 
@@ -48,8 +49,7 @@ export default function List() {
     queryFn: () => api<{ repos: RepoRow[] }>("/api/repos"),
   });
 
-  // 登录态 / 角色（仅用于 admin 导航入口的显隐）
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe });
+  // 登录态 / 角色的查询已移入 TopNav（共用 ["me"] 缓存）
 
   const tq = useInfiniteQuery({
     queryKey: ["transcripts", repo],
@@ -104,67 +104,29 @@ export default function List() {
   const initialLoading = tq.isLoading;
   const loadError = tq.error;
 
-  // 退出登录：服务端吊销会话 → 清空缓存（避免下一个用户看到残留渲染）→ 回登录页。
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-  async function onLogout() {
-    try {
-      await apiPost("/api/auth/logout");
-    } catch {
-      // 会话已失效（401 会跳登录页）也继续清理本地状态
-    }
-    queryClient.clear();
-    navigate("/login", { replace: true });
-  }
-
   return (
     <div className="mx-auto max-w-4xl px-4 py-6">
-      <div className="mb-4 flex items-end justify-between gap-4">
-        <h1 className="text-xl font-semibold tracking-tight">lumen</h1>
-        <div className="flex items-center gap-2">
-          <Link
-            to="/shares"
-            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-          >
-            资源库
-          </Link>
-          {meQ.data?.user.role === "admin" && (
-            <Link
-              to="/admin"
-              className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-            >
-              管理
-            </Link>
-          )}
-          <button
-            type="button"
-            onClick={onLogout}
-            title={`退出 ${meQ.data?.user.username ?? ""}`}
-            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-          >
-            退出
-          </button>
-          <input
-            type="search"
-            placeholder="搜索模型 / 用户…"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            className="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-zinc-500"
-          />
-          <select
-            value={repo}
-            onChange={(e) => setRepo(e.target.value)}
-            className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-300 outline-none focus:border-zinc-500"
-          >
-            <option value="">全部仓库</option>
-            {(rq.data?.repos ?? []).map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.repo}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+      <TopNav>
+        <input
+          type="search"
+          placeholder="搜索模型 / 用户…"
+          value={searchInput}
+          onChange={(e) => setSearchInput(e.target.value)}
+          className="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-zinc-500"
+        />
+        <select
+          value={repo}
+          onChange={(e) => setRepo(e.target.value)}
+          className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-300 outline-none focus:border-zinc-500"
+        >
+          <option value="">全部仓库</option>
+          {(rq.data?.repos ?? []).map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.repo}
+            </option>
+          ))}
+        </select>
+      </TopNav>
 
       {/* 统计卡片区（个人/团队 + 7/30 天窗口 + daily 柱状图） */}
       <StatsCards />

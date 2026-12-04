@@ -10,7 +10,7 @@
 // GET /api/shares/drafts（草稿确认卡）、GET /api/shares、GET /api/devices。
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
-import { Link } from "react-router-dom";
+import { useSearchParams } from "react-router-dom";
 import { api, apiPost, ApiError, fetchMe, type SessionUser } from "../api";
 import { formatRelativeTime } from "../lib/format";
 import type {
@@ -24,6 +24,7 @@ import type {
   ShareRow,
   ShareVersion,
 } from "../types";
+import TopNav from "../components/TopNav";
 
 type Tab = "mine" | "shared" | "devices";
 
@@ -207,7 +208,13 @@ function DraftCard({
 }
 
 export default function Shares() {
-  const [tab, setTab] = useState<Tab>("mine");
+  // 初始 tab 支持从 URL 带入（TopNav 的「设备」入口指向 /shares?tab=devices），
+  // 之后仍在页面内本地切换。
+  const [params] = useSearchParams();
+  const initTab = params.get("tab");
+  const [tab, setTab] = useState<Tab>(
+    initTab === "shared" || initTab === "devices" ? initTab : "mine",
+  );
   const [me, setMe] = useState<SessionUser | null | undefined>(undefined);
   const [view, setView] = useState<CatalogView | null>(null);
   const [catalogFailed, setCatalogFailed] = useState(false);
@@ -395,6 +402,7 @@ export default function Shares() {
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-6">
+      <TopNav />
       <div className="mb-4 flex items-end justify-between gap-4">
         <h1 className="text-xl font-semibold tracking-tight">资源库</h1>
         <div className="flex items-center gap-2">
@@ -407,12 +415,6 @@ export default function Shares() {
           <TabButton active={tab === "devices"} onClick={() => setTab("devices")}>
             设备
           </TabButton>
-          <Link
-            to="/"
-            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
-          >
-            ← 返回
-          </Link>
         </div>
       </div>
 

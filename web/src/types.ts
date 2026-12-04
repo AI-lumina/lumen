@@ -1,5 +1,5 @@
 // 与后端 JSON 字段一一对应的类型（internal/transcript/types.go、internal/db/queries.go、
-// internal/api/read_handlers.go）。字段改动必须两侧同步。
+// internal/api/read_handlers.go、internal/task/types.go）。字段改动必须两侧同步。
 
 // Message：六种消息形态共用的扁平联合（按 type 判别）。
 export type MessageType =
@@ -248,4 +248,206 @@ export interface ShareVersion {
   definition: string;
   secrets: string[];
   size: number;
+}
+
+// ---- 协作：项目与任务（internal/task/types.go；协作设计 2026-12-03 §5.2/§12.6）----
+// 字段改动必须与 Go 侧同步；这里只放 wire 类型，展示映射在 lib/collab.ts。
+
+// task.Status
+export type TaskStatus = "todo" | "doing" | "paused" | "done";
+
+// task.Priority
+export type TaskPriority = "low" | "normal" | "high" | "urgent";
+
+// task.Deliverable：声明的交付物（路径与命名必须写明）。
+export interface Deliverable {
+  path: string;
+  note?: string;
+}
+
+// task.UserRef：对用户的公开引用（处理人、创建者、评论作者、事件 actor）。
+export interface UserRef {
+  id: string;
+  username: string;
+  displayName: string;
+}
+
+// task.RepoRef：项目关联仓库。
+export interface RepoRef {
+  id: string;
+  repo: string;
+}
+
+// task.Member：项目成员（UserRef + role/addedAt）。role 是项目内角色。
+export interface ProjectMember {
+  id: string;
+  username: string;
+  displayName: string;
+  role: "admin" | "member";
+  addedAt: number;
+}
+
+// task.ACLGap：成员 × 项目仓库有没有仓库 ACL（D12 缺口，只给项目管理员）。
+export interface ACLGap {
+  userId: string;
+  username: string;
+  repo: string;
+  hasAcl: boolean;
+}
+
+// task.ProjectSummary：GET /api/projects 的行。counts 是四状态的任务计数；
+// role 是调用者的角色（admin/member/site_admin，站点 admin 不是成员也可见全部项目）。
+export interface ProjectSummary {
+  id: string;
+  name: string;
+  description: string;
+  role: "admin" | "member" | "site_admin";
+  counts: Record<TaskStatus, number>;
+  archivedAt: number | null;
+  updatedAt: number;
+}
+
+// task.Project：GET /api/projects/{id} 的响应。这里的 role 对站点 admin 也是
+// "admin"（ProjectRole 把两者都归一成 admin，acl.go）；aclGaps 只在 role=admin 时返回。
+export interface Project {
+  id: string;
+  name: string;
+  description: string;
+  goal: string;
+  linkConsent: boolean;
+  role: "admin" | "member";
+  members: ProjectMember[];
+  repos: RepoRef[];
+  counts: Record<TaskStatus, number>;
+  aclGaps?: ACLGap[];
+  createdAt: number;
+  updatedAt: number;
+  archivedAt: number | null;
+}
+
+// task.TaskSummary：列表与看板用的摘要（不含正文/验收/交付物）。
+// sessionCount / lastActivityAt / sources 是读取时算的派生字段。
+export interface TaskSummary {
+  id: string; // 任务号，形如 T-5
+  projectId: string;
+  projectName: string;
+  title: string;
+  status: TaskStatus;
+  priority: TaskPriority;
+  labels: string[];
+  assignee: UserRef | null;
+  repo: RepoRef | null;
+  branch: string;
+  dueAt: number | null;
+  createdBy: UserRef | null;
+  createdAt: number;
+  updatedAt: number;
+  doneAt: number | null;
+  deletedAt: number | null;
+  sessionCount: number;
+  lastActivityAt: number;
+  sources: string[];
+}
+
+// task.Task：任务全文 = 摘要 + 正文三字段。
+export interface Task extends TaskSummary {
+  body: string;
+  acceptance: string;
+  deliverables: Deliverable[];
+}
+
+// GET /api/tasks/{id} 的响应（api/task_handlers.go handleTaskGet）：任务全文 +
+// 最近 50 条评论 + 附件 + 关联会话（只含看得见的）与隐藏数 + 提交。
+export interface TaskDetail extends Task {
+  comments: Comment[];
+  attachments: Attachment[];
+  sessions: SessionLink[];
+  hiddenSessions: number;
+  commits: CommitItem[];
+}
+
+// task.Comment
+export interface Comment {
+  id: string;
+  taskId: string;
+  author: UserRef | null;
+  body: string;
+  createdAt: number;
+  editedAt: number | null;
+}
+
+// task.Attachment
+export interface Attachment {
+  id: string;
+  taskId: string;
+  sha256: string;
+  name: string;
+  mediaType: string;
+  size: number;
+  uploader: UserRef | null;
+  createdAt: number;
+}
+
+// task.SessionLink：任务页一条关联会话的摘要。transcriptId 是 transcripts 的
+// 行 id（详情页 /t/<id>）；how 取 marker / manual / mcp。
+export interface SessionLink {
+  transcriptId: string;
+  sessionId: string;
+  source: string;
+  username: string;
+  model: string | null;
+  cwd: string | null;
+  messageCount: number;
+  createdAt: number;
+  updatedAt: number;
+  how: string;
+  linkedAt: number;
+}
+
+// task.Event：动态的一行。data 按 kind 不同（设计文档 §6.3），前端按需解析。
+export interface CollabEvent {
+  id: string;
+  projectId: string;
+  taskId: string | null;
+  taskTitle: string | null;
+  actor: UserRef | null;
+  kind: string;
+  data: unknown;
+  createdAt: number;
+}
+
+// task.TaskUpdate：创建与修改任务共用的输入。TS 侧字段缺省（不出现）= 不改；
+// assigneeId/repoId/branch 传空串、dueAt 传 0 表示清空（编辑时全量提交）。
+export interface TaskUpdateInput {
+  title?: string;
+  body?: string;
+  acceptance?: string;
+  deliverables?: Deliverable[];
+  status?: TaskStatus;
+  priority?: TaskPriority;
+  labels?: string[];
+  assigneeId?: string;
+  repoId?: string;
+  branch?: string;
+  dueAt?: number;
+}
+
+// task.ProjectUpdate：修改项目的输入，缺省不改。
+export interface ProjectUpdateInput {
+  name?: string;
+  description?: string;
+  goal?: string;
+  linkConsent?: boolean;
+}
+
+// task.ValidationError：400 validation_failed 的 detail 元素（同一字段可有多条）。
+export interface ValidationError {
+  field: string;
+  reason: string;
+}
+
+// 400 attachment_rejected 的 detail（redact.CheckAttachment 的 AttachmentRejection）。
+export interface AttachmentRejection {
+  reason: string;
+  line?: number;
 }

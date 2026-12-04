@@ -12,6 +12,7 @@ import { api, ApiError, fetchMe } from "../api";
 import type { AdminUserRow } from "../types";
 import { formatDateTime } from "../lib/format";
 import AclMatrix from "../components/AclMatrix";
+import TopNav from "../components/TopNav";
 
 type Tab = "users" | "acl";
 
@@ -42,6 +43,7 @@ export default function Admin() {
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-6">
+      <TopNav />
       <div className="mb-4 flex items-end justify-between gap-4">
         <h1 className="text-xl font-semibold tracking-tight">管理后台</h1>
         <Link to="/" className="text-xs text-zinc-500 hover:text-zinc-300">

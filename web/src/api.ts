@@ -5,6 +5,9 @@ export class ApiError extends Error {
   constructor(
     public status: number,
     public code: string,
+    // 服务端在 validation_failed / attachment_rejected 时附带的 detail
+    //（[{field,reason}] 或 {reason,line?}），其余错误缺省。
+    public detail?: unknown,
   ) {
     super(`api: ${status} ${code}`);
   }
@@ -17,7 +20,9 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
     credentials: "include",
     ...init,
     headers: {
-      ...(init?.body ? { "Content-Type": "application/json" } : {}),
+      ...(init?.body && !(init.body instanceof FormData)
+        ? { "Content-Type": "application/json" }
+        : {}),
       ...init?.headers,
     },
   });
@@ -29,11 +34,9 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
   }
   const data: unknown = await resp.json().catch(() => null);
   if (!resp.ok) {
-    const code =
-      data && typeof data === "object" && "error" in data
-        ? String((data as { error: unknown }).error)
-        : `http_${resp.status}`;
-    throw new ApiError(resp.status, code);
+    const obj = data && typeof data === "object" ? (data as Record<string, unknown>) : null;
+    const code = obj && "error" in obj ? String(obj.error) : `http_${resp.status}`;
+    throw new ApiError(resp.status, code, obj?.detail);
   }
   return data as T;
 }
