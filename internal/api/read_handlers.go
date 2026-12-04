@@ -25,6 +25,7 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 
 // handleListTranscripts 分页列出当前用户可见的 transcripts。
 // query: repo（repo id，可选）、cursor（keyset 游标）、limit（1..100，默认 20）。
+// mine（可选，值为 1 时只列本人上传的）。
 func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
 	q := r.URL.Query()
@@ -44,7 +45,7 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, q.Get("cursor"), limit)
+	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, q.Get("mine") == "1", q.Get("cursor"), limit)
 	if errors.Is(err, db.ErrBadCursor) {
 		writeErr(w, 400, "bad_request")
 		return

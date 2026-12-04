@@ -41,6 +41,40 @@ func New(d *db.DB, secret string) *Server {
 			prot.Head("/blobs/{sha}", s.handleBlobServe)
 			prot.Post("/ingest", s.handleIngest)
 			prot.Post("/commit-track", s.handleCommitTrack)
+			// 协作：项目（设计文档 2026-12-03-lumen-collaboration-design.md §11）。
+			prot.Get("/projects", s.handleProjectsList)
+			prot.Post("/projects", s.handleProjectCreate)
+			prot.Get("/projects/{id}", s.handleProjectGet)
+			prot.Patch("/projects/{id}", s.handleProjectUpdate)
+			prot.Post("/projects/{id}/archive", s.handleProjectArchive)
+			prot.Delete("/projects/{id}", s.handleProjectDelete)
+			// 协作：项目的成员与仓库。
+			prot.Post("/projects/{id}/members", s.handleMemberAdd)
+			prot.Patch("/projects/{id}/members/{userId}", s.handleMemberRole)
+			prot.Delete("/projects/{id}/members/{userId}", s.handleMemberRemove)
+			prot.Post("/projects/{id}/repos", s.handleProjectRepoAdd)
+			prot.Delete("/projects/{id}/repos/{repoId}", s.handleProjectRepoRemove)
+			// 协作：任务与简报。
+			prot.Get("/tasks", s.handleTasksList)
+			prot.Post("/projects/{id}/tasks", s.handleTaskCreate)
+			prot.Get("/tasks/{id}", s.handleTaskGet)
+			prot.Patch("/tasks/{id}", s.handleTaskUpdate)
+			prot.Delete("/tasks/{id}", s.handleTaskDelete)
+			prot.Post("/tasks/{id}/restore", s.handleTaskRestore)
+			prot.Get("/tasks/{id}/brief", s.handleTaskBrief)
+			// 协作：评论与动态。
+			prot.Post("/tasks/{id}/comments", s.handleCommentAdd)
+			prot.Patch("/comments/{id}", s.handleCommentEdit)
+			prot.Delete("/comments/{id}", s.handleCommentDelete)
+			prot.Get("/events", s.handleEventsList)
+			// 协作：附件。
+			prot.Post("/tasks/{id}/attachments", s.handleAttachmentUpload)
+			prot.Get("/attachments/{id}", s.handleAttachmentDownload)
+			prot.Delete("/attachments/{id}", s.handleAttachmentDelete)
+			// 协作：任务的关联会话。
+			prot.Get("/tasks/{id}/sessions", s.handleTaskSessions)
+			prot.Post("/tasks/{id}/sessions", s.handleTaskSessionLink)
+			prot.Delete("/tasks/{id}/sessions/{transcriptId}", s.handleTaskSessionUnlink)
 
 			// Skill / MCP 分享（设计文档 2026-11-27-lumen-share-design.md §8）。
 			// S2 发布：prepare、草稿确认、列表、详情、开关。静态段 /shares/catalog、
