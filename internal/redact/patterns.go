@@ -6,12 +6,16 @@
 //
 // 模式来源：agentlogs fork 的 redact-sensitive-files.ts（文件规则照抄）与
 // secret-patterns.ts（1647 条：27 条精选见 curatedSecretPatterns，其余长尾经
-// tools/genredact 生成到 patterns_full.go，在包初始化时合并加载）。
+// tools/genredact 生成到 patterns_full.go，首次脱敏时才编译）。
+//
+// 应用模式表之前先过一遍必要条件预筛（prefilter.go）：每条模式只在它的锚点字面量
+// 出现、且核匹配时才真正跑，比顺序跑全部模式快两个数量级，结果逐字节相同。
 package redact
 
 import (
 	"log"
 	"regexp"
+	"sync"
 )
 
 // 精选高频密钥模式（RE2 语法，无 lookahead/lookbehind）。
@@ -75,11 +79,20 @@ func compileFullPatterns() []*regexp.Regexp {
 	return out
 }
 
-// secretPatterns 是完整密钥模式表：精选在前、全量长尾（patterns_full.go）追加在后。
+// fullPatterns 是编译好的全量长尾模式表，首次使用时才编译（见 secretPatterns）。
+var fullPatterns = sync.OnceValue(compileFullPatterns)
+
+// secretPatterns 返回完整密钥模式表：精选在前、全量长尾（patterns_full.go）追加在后。
 // 应用顺序即切片顺序：具体前缀（sk-ant-/sk-proj-）先于泛化模式（sk-）应用；
 // 等长替换后的 '*' 不在任何 token 字符类中，重复应用幂等。
-// 包初始化时求值；compileFullPatterns 的编译失败条目被跳过并打日志。
-var secretPatterns = append(curatedSecretPatterns, compileFullPatterns()...)
+//
+// 长尾表懒编译：本包经 hookcap / mcpserver 被客户端每个子命令 import，而包初始化
+// 编译 1600+ 条正则要约 16ms——lumen hook 接收器每次工具事件都起一个进程，不该
+// 白付这笔钱。第一次脱敏时才付，由 patterns() 统一触发。
+func secretPatterns() []*regexp.Regexp {
+	curated := curatedSecretPatterns[:len(curatedSecretPatterns):len(curatedSecretPatterns)]
+	return append(curated, fullPatterns()...)
+}
 
 // preserveJSONBytes 是等长替换时保留的字节：全部空白 + JSON 结构字符。
 // 与 fork redact.ts 的 PRESERVE_CHARS 一致，另按计划规格补入空格。
@@ -94,12 +107,11 @@ var preserveJSONBytes = func() [256]bool {
 
 // ContainsSecret 报告 s 是否命中任一密钥模式。
 func ContainsSecret(s string) bool {
-	for _, re := range secretPatterns {
-		if re.MatchString(s) {
-			return true
-		}
-	}
-	return false
+	p := patterns()
+	c := p.candidates(s)
+	return p.eachCandidate(&c, s, func(_ int, re *regexp.Regexp) bool {
+		return re.MatchString(s)
+	})
 }
 
 // RedactString 等长替换 s 中的密钥：命中片段逐字节检查，
@@ -107,45 +119,54 @@ func ContainsSecret(s string) bool {
 // 字节级替换保证 len(out) == len(s)；多字节 UTF-8 字符按字节展开为多个 '*'，
 // 结果仍是合法 UTF-8，可直接应用于原始 JSON 文本。
 //
+// 模式按顺序应用，预筛只跳过不可能命中的模式（见 prefilter.go）：锚点字面量出现
+// 且核（锚点之后的必要子表达式）在当前字符串上匹配，才真正跑这条模式。
+//
 // 命中片段内的 JSON 转义序列逐字复制：转义指示字节若被掩码会产生非法转义
 // （\n→\*、\uXXXX→\u****），破坏 JSON 合法性。泄漏面 ≤ 每转义 2-4 个指示字节，
 // 可接受。匹配边界截断的转义序列（如片段止于 \u12）同样逐字复制，
 // 片段外未触及的字节补全序列，整体仍是合法转义。
 func RedactString(s string) string {
-	for _, re := range secretPatterns {
-		s = re.ReplaceAllStringFunc(s, func(match string) string {
-			out := make([]byte, 0, len(match))
-			for i := 0; i < len(match); {
-				c := match[i]
-				if c == '\\' {
-					// \X 两字节；\u 再带 4 字节。合法 JSON 转义仅
-					// \" \\ \/ \b \f \n \r \t \uXXXX，输入为合法 JSON 时
-					// 逐字复制即保持合法。
-					out = append(out, '\\')
-					i++
-					if i >= len(match) {
-						break
-					}
-					isUnicodeEscape := match[i] == 'u'
+	p := patterns()
+	c := p.candidates(s)
+	p.eachCandidate(&c, s, func(_ int, re *regexp.Regexp) bool {
+		s = re.ReplaceAllStringFunc(s, maskMatch)
+		return false
+	})
+	return s
+}
+
+// maskMatch 把一次命中片段等长改写：转义序列与保留字符原样，其余 '*'。
+func maskMatch(match string) string {
+	out := make([]byte, 0, len(match))
+	for i := 0; i < len(match); {
+		c := match[i]
+		if c == '\\' {
+			// \X 两字节；\u 再带 4 字节。合法 JSON 转义仅
+			// \" \\ \/ \b \f \n \r \t \uXXXX，输入为合法 JSON 时
+			// 逐字复制即保持合法。
+			out = append(out, '\\')
+			i++
+			if i >= len(match) {
+				break
+			}
+			isUnicodeEscape := match[i] == 'u'
+			out = append(out, match[i])
+			i++
+			if isUnicodeEscape {
+				for k := 0; k < 4 && i < len(match); k++ {
 					out = append(out, match[i])
 					i++
-					if isUnicodeEscape {
-						for k := 0; k < 4 && i < len(match); k++ {
-							out = append(out, match[i])
-							i++
-						}
-					}
-					continue
 				}
-				if preserveJSONBytes[c] {
-					out = append(out, c)
-				} else {
-					out = append(out, '*')
-				}
-				i++
 			}
-			return string(out)
-		})
+			continue
+		}
+		if preserveJSONBytes[c] {
+			out = append(out, c)
+		} else {
+			out = append(out, '*')
+		}
+		i++
 	}
-	return s
+	return string(out)
 }

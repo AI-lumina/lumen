@@ -67,7 +67,7 @@ func TestRedactStillUsesCuratedFirst(t *testing.T) {
 	if !ContainsSecret("sk-ant-api03-abcdefghij1234567890") {
 		t.Fatal("anthropic key missed after full-set merge")
 	}
-	merged, longtail := secretPatterns, compileFullPatterns()
+	merged, longtail := secretPatterns(), compileFullPatterns()
 	if len(merged) != len(curatedSecretPatterns)+len(longtail) {
 		t.Fatalf("merged list mismatch: %d != curated %d + longtail %d",
 			len(merged), len(curatedSecretPatterns), len(longtail))
