@@ -153,11 +153,19 @@ const taskCols = `k.id, k.project_id, p.name, k.title, k.status, k.priority, k.l
 	COALESCE((SELECT GROUP_CONCAT(DISTINCT t.source) FROM task_sessions lnk JOIN transcripts t ON t.id = lnk.transcript_id
 		WHERE lnk.task_id = k.id AND lnk.removed_at IS NULL), '')`
 
-const taskJoins = ` FROM tasks k
+// taskLeftJoins 是 taskJoins 里 FROM 之后的部分：连接条件只依赖别名 k，所以任务表
+// 怎么进来都行（ListTasksForUser 先分页再连接）。
+const taskLeftJoins = `
 	LEFT JOIN projects p ON p.id = k.project_id
 	LEFT JOIN users a ON a.id = k.assignee_id
 	LEFT JOIN repos r ON r.id = k.repo_id
 	LEFT JOIN users c ON c.id = k.created_by`
+
+const taskJoins = ` FROM tasks k` + taskLeftJoins
+
+// taskOrder 是任务列表的排序：先按优先级，再按创建时间与 id。
+const taskOrder = `CASE k.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
+	k.created_at, k.id`
 
 // scanTask 按 taskCols 扫描一行；full 为 true 时后面还跟着 body、acceptance、deliverables 三列。
 // JSON 列与可空的连接列都先扫进 string / NullString 再组装——database/sql 不往自定义类型里扫。
@@ -264,10 +272,15 @@ func (d *DB) ListTasksForUser(f TaskFilter) ([]task.TaskSummary, error) {
 		where += ` AND EXISTS (SELECT 1 FROM json_each(k.labels) je WHERE je.value = ?)`
 		args = append(args, f.Label)
 	}
-	rows, err := d.Query(`SELECT `+taskCols+taskJoins+` WHERE `+where+`
-		ORDER BY CASE k.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
-			k.created_at, k.id
-		LIMIT ?`, append(args, f.Limit)...)
+	// 先选出这一页的 id，再只对它们算派生列（关联会话数、最近活动、来源）。派生列是
+	// 相关子查询，与排序 LIMIT 写在同一层时 SQLite 要先对全部候选行算一遍才能排序。
+	rows, err := d.Query(`WITH page AS MATERIALIZED (
+		SELECT k.id FROM tasks k WHERE `+where+`
+		ORDER BY `+taskOrder+`
+		LIMIT ?)
+	SELECT `+taskCols+`
+	FROM page JOIN tasks k ON k.id = page.id`+taskLeftJoins+`
+	ORDER BY `+taskOrder, append(args, f.Limit)...)
 	if err != nil {
 		return nil, err
 	}

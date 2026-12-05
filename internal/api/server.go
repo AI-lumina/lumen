@@ -23,6 +23,7 @@ func New(d *db.DB, secret string) *Server {
 	s.router = chi.NewRouter()
 	s.router.Use(middleware.RequestID, middleware.Recoverer, middleware.Logger)
 	s.router.Use(securityHeaders)
+	s.router.Use(compressResponses)
 	s.router.Route("/api", func(r chi.Router) {
 		r.Post("/auth/password/login", s.handlePasswordLogin)
 		r.Post("/auth/logout", s.handleLogout)
@@ -39,6 +40,7 @@ func New(d *db.DB, secret string) *Server {
 			prot.Get("/stats/overview", s.handleStatsOverview)
 			prot.Get("/blobs/{sha}", s.handleBlobServe)
 			prot.Head("/blobs/{sha}", s.handleBlobServe)
+			prot.Post("/blobs/exists", s.handleBlobExists)
 			prot.Post("/ingest", s.handleIngest)
 			prot.Post("/commit-track", s.handleCommitTrack)
 			// 协作：项目（设计文档 2026-12-03-lumen-collaboration-design.md §11）。

@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -85,8 +87,14 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(s.BlobDir, "transcripts", row.UserID, row.ID+".json"))
+	f, err := os.Open(filepath.Join(s.BlobDir, "transcripts", row.UserID, row.ID+".json"))
 	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
 		writeErr(w, 500, "internal")
 		return
 	}
@@ -95,11 +103,43 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	writeJSON(w, 200, struct {
-		*db.TranscriptRow
-		Transcript json.RawMessage `json:"transcript"`
-		Commits    []commitJSON    `json:"commits"`
-	}{row, json.RawMessage(raw), commits})
+	writeTranscriptDetail(w, row, f, info.Size(), commits)
+}
+
+// writeTranscriptDetail 把「行字段 + 落盘的 transcript JSON 原文 + commits」流式写出：
+// {<行字段>…,"transcript":<原文>,"commits":[…]}。
+//
+// 原文不再交给 encoding/json：作为 json.RawMessage 编码时它会被重新紧凑化一遍（整份
+// JSON 再拷贝、再转义一次，大体积会话上百毫秒、几十 MB 内存），而原文在 ingest 时
+// 已经校验过。这里只有行字段与 commits 两个小对象经编码器，正文从磁盘直接流向响应。
+func writeTranscriptDetail(w http.ResponseWriter, row *db.TranscriptRow, body io.Reader, size int64, commits []commitJSON) {
+	head, err := json.Marshal(row) // {...}，结尾的 } 摘掉接后续字段
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	tail, err := json.Marshal(commits)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	const (
+		keyTranscript = `,"transcript":`
+		keyCommits    = `,"commits":`
+	)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.FormatInt(
+		size+int64(len(head)-1+len(keyTranscript)+len(keyCommits)+len(tail)+len("}\n")), 10))
+	w.WriteHeader(http.StatusOK)
+	w.Write(head[:len(head)-1])
+	io.WriteString(w, keyTranscript)
+	if n, err := io.Copy(w, body); err != nil {
+		// 状态行已发出，响应改不了了；留一条痕迹，否则「正文被截断」在服务端无从查起。
+		log.Printf("transcript detail %s: sent %d/%d bytes: %v", row.ID, n, size, err)
+	}
+	io.WriteString(w, keyCommits)
+	w.Write(tail)
+	io.WriteString(w, "}\n")
 }
 
 func (s *Server) listCommits(transcriptRowID string) ([]commitJSON, error) {

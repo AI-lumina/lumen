@@ -13,9 +13,69 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"lumen/internal/db"
+	"lumen/internal/transcript"
 )
 
 var blobSHARe = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
+// handleBlobExists 服务 POST /api/blobs/exists：批量问「这些 blob 你有吗、我看得见
+// 吗」。判定与逐个 HEAD /api/blobs/<sha> 返回 200 完全一致——blobs 行存在且有可见
+// transcript 关联（transcript_blobs 对 blobs 有外键，所以「有可见关联」已蕴含前者）。
+// 客户端上传前用它取代逐个 HEAD：图片多的会话少跑几十轮往返。可见性仍只经
+// TranscriptCanSeeSQL 这一个谓词。
+func (s *Server) handleBlobExists(w http.ResponseWriter, r *http.Request) {
+	var req transcript.BlobExistsRequest
+	if !decodeJSON(w, r, &req) || len(req.Shas) > transcript.BlobExistsMaxShas {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	user := UserFrom(r)
+	seen := make(map[string]bool, len(req.Shas))
+	shas := make([]string, 0, len(req.Shas))
+	for _, sha := range req.Shas {
+		sha = strings.ToLower(sha)
+		if !blobSHARe.MatchString(sha) {
+			writeErr(w, 400, "bad_request")
+			return
+		}
+		if !seen[sha] {
+			seen[sha] = true
+			shas = append(shas, sha)
+		}
+	}
+	out := transcript.BlobExistsResponse{Existing: []string{}}
+	if len(shas) == 0 {
+		writeJSON(w, 200, out)
+		return
+	}
+	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(shas)), ",")
+	args := make([]any, 0, len(shas)+4)
+	for _, sha := range shas {
+		args = append(args, sha)
+	}
+	args = append(args, db.CanSeeArgs(user.ID)...)
+	rows, err := s.DB.Query(`SELECT DISTINCT tb.sha256 FROM transcript_blobs tb
+		JOIN transcripts t ON t.id = tb.transcript_id
+		WHERE tb.sha256 IN (`+placeholders+`) AND `+db.TranscriptCanSeeSQL, args...)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var sha string
+		if err := rows.Scan(&sha); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		out.Existing = append(out.Existing, sha)
+	}
+	if err := rows.Err(); err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, out)
+}
 
 // blobInlineMediaTypes 是允许原样存储并内联回放的 media_type 白名单。
 // 其余一律收敛为 application/octet-stream（下载语义）：text/html 等可执行类型
