@@ -26,7 +26,10 @@ func Discover(dbPath string, limit int) ([]Session, error) {
 	}
 	defer db.Close()
 
-	dirCol := "''"
+	// 先按更新时间截断，再对返回的会话数消息数。计数子查询写在排序 LIMIT 的同一层时，
+	// SQLite 要先算出全部会话的计数才能排序——watcher 每 10s 发现一轮，这笔钱白付
+	//（实测 3000 会话 × 150 条消息：58ms → 6ms）。
+	dirCol := "'' AS directory"
 	if sch.hasDirectory {
 		dirCol = "s.directory"
 	}
@@ -37,18 +40,20 @@ func Discover(dbPath string, limit int) ([]Session, error) {
 	if sch.hasTimeDeleted {
 		conds = append(conds, "s.time_deleted IS NULL")
 	}
-	q := `SELECT s.id, ` + dirCol + `, s.time_updated,
-		(SELECT count(*) FROM message m WHERE m.session_id = s.id)
-		FROM session s`
+	inner := `SELECT s.id, ` + dirCol + `, s.time_updated FROM session s`
 	if len(conds) > 0 {
-		q += " WHERE " + strings.Join(conds, " AND ")
+		inner += " WHERE " + strings.Join(conds, " AND ")
 	}
-	q += " ORDER BY s.time_updated DESC, s.id"
+	inner += " ORDER BY s.time_updated DESC, s.id"
 	var args []any
 	if limit > 0 {
-		q += " LIMIT ?"
+		inner += " LIMIT ?"
 		args = append(args, limit)
 	}
+	q := `SELECT s.id, s.directory, s.time_updated,
+		(SELECT count(*) FROM message m WHERE m.session_id = s.id)
+		FROM (` + inner + `) s
+		ORDER BY s.time_updated DESC, s.id`
 
 	rows, err := db.Query(q, args...)
 	if err != nil {

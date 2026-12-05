@@ -52,6 +52,25 @@ func parseCommitFromOutput(output string, timestamp string) (Commit, bool) {
 	}, true
 }
 
+// commit 回读的行级预筛。上传之后整个文件还要再读一遍找 commit，而绝大多数行与
+// commit 无关：只有带工具块 / 函数调用的记录才可能产出 commit，其余行连 JSON 都不用
+// 解析。每次上传都会重扫，这笔钱省下来是纯赚。
+//
+//   - marker 必须逐字节出现在行里，解码出的类型才可能是目标类型（tool_use /
+//     tool_result / function_call / function_call_output）；
+//   - 行里带 \u 转义时不预筛：转义可以把这些字母拆开，老老实实解析。
+//
+// 两条合起来与「逐行解析」完全等价。
+const (
+	claudeToolMarker = `"tool_`
+	codexCallMarker  = `"function_call`
+	unicodeEscape    = `\u`
+)
+
+func mayHold(line []byte, marker string) bool {
+	return bytes.Contains(line, []byte(marker)) || bytes.Contains(line, []byte(unicodeEscape))
+}
+
 // claudeContentBlock 是 Claude 记录 message.content 数组的块超集。
 type claudeContentBlock struct {
 	Type  string `json:"type"`
@@ -74,7 +93,10 @@ func ScanClaudeCommits(path string) ([]Commit, error) {
 	var commits []Commit
 	pending := make(map[string]bool) // tool_use_id → 等待结果
 
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		if !mayHold(line, claudeToolMarker) {
+			continue
+		}
 		var rec struct {
 			Type      string `json:"type"`
 			Timestamp string `json:"timestamp"`
@@ -82,7 +104,7 @@ func ScanClaudeCommits(path string) ([]Commit, error) {
 				Content json.RawMessage `json:"content"`
 			} `json:"message"`
 		}
-		if !jsonLine(line, &rec) {
+		if !jsonLineBytes(line, &rec) {
 			continue
 		}
 		var blocks []claudeContentBlock
@@ -156,7 +178,10 @@ func ScanCodexCommits(path string) ([]Commit, error) {
 	var commits []Commit
 	pending := make(map[string]bool) // call_id → 等待结果
 
-	for _, line := range strings.Split(string(data), "\n") {
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		if !mayHold(line, codexCallMarker) {
+			continue
+		}
 		var rec struct {
 			Timestamp string `json:"timestamp"`
 			Payload   struct {
@@ -166,7 +191,7 @@ func ScanCodexCommits(path string) ([]Commit, error) {
 				Output    json.RawMessage `json:"output"`
 			} `json:"payload"`
 		}
-		if !jsonLine(line, &rec) {
+		if !jsonLineBytes(line, &rec) {
 			continue
 		}
 		p := rec.Payload

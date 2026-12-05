@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"fmt"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -298,8 +299,9 @@ func TestResolveRepoID(t *testing.T) {
 	}
 }
 
-// HEAD 去重：服务端已有的 blob（HEAD /api/blobs/<sha> 200）跳过上传，
-// 不存在的（404/其他）保留；multipart 文件字段只含需上传的部分。
+// HEAD 去重（旧服务端：没有批量端点，回退逐个 HEAD）：服务端已有的 blob
+// （HEAD /api/blobs/<sha> 200）跳过上传，不存在的（404/其他）保留；multipart 文件
+// 字段只含需上传的部分。
 func TestUploadSkipsExistingBlobs(t *testing.T) {
 	blobA := []byte("blob-a-bytes")
 	blobB := []byte("blob-b-bytes")
@@ -309,6 +311,7 @@ func TestUploadSkipsExistingBlobs(t *testing.T) {
 
 	var mu sync.Mutex
 	headHits := map[string]bool{}
+	batchHits := 0
 	var postedFiles []string
 	postedBodies := map[string][]byte{}
 
@@ -325,6 +328,14 @@ func TestUploadSkipsExistingBlobs(t *testing.T) {
 				w.WriteHeader(http.StatusNotFound)
 			}
 		case http.MethodPost:
+			if r.URL.Path == "/api/blobs/exists" {
+				// 旧服务端：不认识批量端点
+				mu.Lock()
+				batchHits++
+				mu.Unlock()
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
 			if err := r.ParseMultipartForm(16 << 20); err != nil {
 				t.Errorf("parse multipart: %v", err)
 				w.WriteHeader(http.StatusBadRequest)
@@ -360,6 +371,9 @@ func TestUploadSkipsExistingBlobs(t *testing.T) {
 	if res.Status != "created" {
 		t.Fatalf("status = %q", res.Status)
 	}
+	if batchHits != 1 {
+		t.Fatalf("batch probe hits = %d, want 1 (tried first, then fell back)", batchHits)
+	}
 	if !headHits[shaA] || !headHits[shaB] {
 		t.Fatalf("HEAD probes missing: %v", headHits)
 	}
@@ -368,6 +382,92 @@ func TestUploadSkipsExistingBlobs(t *testing.T) {
 	}
 	if string(postedBodies["blob:"+shaB]) != string(blobB) {
 		t.Fatalf("blob body = %q, want %q", postedBodies["blob:"+shaB], blobB)
+	}
+}
+
+// 新服务端：一次 POST /api/blobs/exists 问完，不再逐个 HEAD。
+func TestUploadSkipsExistingBlobsBatch(t *testing.T) {
+	blobA := []byte("blob-a-bytes")
+	blobB := []byte("blob-b-bytes")
+	sumA := sha256.Sum256(blobA)
+	sumB := sha256.Sum256(blobB)
+	shaA, shaB := hex.EncodeToString(sumA[:]), hex.EncodeToString(sumB[:])
+
+	var asked []string
+	var postedFiles []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch {
+		case r.Method == http.MethodHead:
+			t.Errorf("HEAD probe %s: batch endpoint should have answered", r.URL.Path)
+			w.WriteHeader(http.StatusNotFound)
+		case r.Method == http.MethodPost && r.URL.Path == "/api/blobs/exists":
+			var req transcript.BlobExistsRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("decode batch request: %v", err)
+			}
+			asked = append(asked, req.Shas...)
+			w.Header().Set("Content-Type", "application/json")
+			// 多报一个没被问到的 sha：客户端不许因此少传
+			fmt.Fprintf(w, `{"existing":[%q,"deadbeef"]}`, shaA)
+		case r.Method == http.MethodPost:
+			r.ParseMultipartForm(16 << 20)
+			for key := range r.MultipartForm.File {
+				postedFiles = append(postedFiles, key)
+			}
+			w.Write([]byte(`{"id":"x","status":"created"}`))
+		default:
+			t.Errorf("unexpected request %s %s", r.Method, r.URL.Path)
+			w.WriteHeader(http.StatusMethodNotAllowed)
+		}
+	}))
+	defer srv.Close()
+
+	res, err := Upload(context.Background(), srv.URL, "tok", testTranscript(),
+		map[string][]byte{shaA: blobA, shaB: blobB})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Status != "created" {
+		t.Fatalf("status = %q", res.Status)
+	}
+	if len(asked) != 2 {
+		t.Fatalf("batch asked %v, want both shas", asked)
+	}
+	if len(postedFiles) != 1 || postedFiles[0] != "blob:"+shaB {
+		t.Fatalf("posted file fields = %v, want only blob:%s", postedFiles, shaB)
+	}
+}
+
+// blobExistsBatch 的失败口径：端点不可用 / 响应坏了一律 ok=false，让调用方回退 HEAD。
+func TestBlobExistsBatchFailures(t *testing.T) {
+	sha := strings.Repeat("ab", 32)
+	for _, tc := range []struct {
+		name   string
+		status int
+		body   string
+	}{
+		{"old server 404", http.StatusNotFound, ""},
+		{"old server 405", http.StatusMethodNotAllowed, ""},
+		{"server error", http.StatusInternalServerError, `{"error":"internal"}`},
+		{"garbage json", http.StatusOK, `{"existing":[`},
+	} {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(tc.status)
+			w.Write([]byte(tc.body))
+		}))
+		if _, ok := blobExistsBatch(context.Background(), srv.URL, "tok", []string{sha}); ok {
+			t.Errorf("%s: ok = true, want false", tc.name)
+		}
+		srv.Close()
+	}
+	if _, ok := blobExistsBatch(context.Background(), "http://127.0.0.1:1", "tok", []string{sha}); ok {
+		t.Error("connection refused: ok = true, want false")
+	}
+	if _, ok := blobExistsBatch(context.Background(), "", "tok", []string{sha}); ok {
+		t.Error("empty shas: ok = true, want false")
+	}
+	if _, ok := blobExistsBatch(context.Background(), "", "tok", make([]string, transcript.BlobExistsMaxShas+1)); ok {
+		t.Error("too many shas: ok = true, want false")
 	}
 }
 

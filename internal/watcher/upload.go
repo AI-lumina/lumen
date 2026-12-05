@@ -132,14 +132,97 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 	return res, nil
 }
 
+// filterExistingBlobs 问出服务端已有的 blob，返回需上传的子集。
+//
+// 两个以上时先用 POST /api/blobs/exists 一次问完（图片多的会话原先要按并发 4 逐个
+// HEAD，串好几轮往返）；端点不可用（旧服务端）或请求失败就回退到逐个 HEAD。判定口径
+// 两边一致：200 / 在 existing 里 → 已存在，跳过上传；其余一律保留——宁重传不丢引用：
+// 重传在服务端按 sha 幂等，无副作用；而误判「不存在→跳过」会让 ingest 因引用校验
+// 失败整体 403。
+func filterExistingBlobs(ctx context.Context, serverURL, token string, blobs map[string][]byte) map[string][]byte {
+	if len(blobs) == 0 {
+		return blobs
+	}
+	if len(blobs) > 1 {
+		shas := make([]string, 0, len(blobs))
+		for sha := range blobs {
+			shas = append(shas, strings.ToLower(sha))
+		}
+		if exists, ok := blobExistsBatch(ctx, serverURL, token, shas); ok {
+			return withoutBlobs(blobs, exists)
+		}
+	}
+	return filterExistingBlobsByHead(ctx, serverURL, token, blobs)
+}
+
+// withoutBlobs 返回 blobs 里不在 exists 中的条目。
+func withoutBlobs(blobs map[string][]byte, exists map[string]bool) map[string][]byte {
+	if len(exists) == 0 {
+		return blobs
+	}
+	kept := make(map[string][]byte, len(blobs))
+	for sha, data := range blobs {
+		if !exists[strings.ToLower(sha)] {
+			kept[sha] = data
+		}
+	}
+	return kept
+}
+
+// blobExistsBatch 向服务端批量询问 blob 是否已存在。返回 (已存在集合, true)；端点
+// 不可用（旧服务端的 404/405）、请求失败、响应读不出来一律 (nil, false)，由调用方
+// 回退到逐个 HEAD。只认自己问过的 sha：服务端的回答不可能让客户端少传没问的东西。
+func blobExistsBatch(ctx context.Context, serverURL, token string, shas []string) (map[string]bool, bool) {
+	if len(shas) == 0 || len(shas) > transcript.BlobExistsMaxShas {
+		return nil, false
+	}
+	payload, err := json.Marshal(transcript.BlobExistsRequest{Shas: shas})
+	if err != nil {
+		return nil, false
+	}
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeout)
+	defer cancel()
+	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
+		strings.TrimRight(serverURL, "/")+"/api/blobs/exists", bytes.NewReader(payload))
+	if err != nil {
+		return nil, false
+	}
+	req.Header.Set("Authorization", "Bearer "+token)
+	req.Header.Set("Content-Type", "application/json")
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return nil, false
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		io.Copy(io.Discard, io.LimitReader(resp.Body, 1<<10))
+		return nil, false
+	}
+	var res transcript.BlobExistsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return nil, false
+	}
+	asked := make(map[string]bool, len(shas))
+	for _, sha := range shas {
+		asked[sha] = true
+	}
+	exists := make(map[string]bool, len(res.Existing))
+	for _, sha := range res.Existing {
+		sha = strings.ToLower(sha)
+		if asked[sha] {
+			exists[sha] = true
+		}
+	}
+	return exists, true
+}
+
 // headProbeConcurrency 是 HEAD 去重探测的并发数（plan Task 4：并发 4）。
 const headProbeConcurrency = 4
 
-// filterExistingBlobs 用 HEAD /api/blobs/<sha> 探测服务端已有的 blob：
-// 200 → 已存在，跳过上传；404/其他状态/网络错误 → 一律保留（宁重传不丢引用：
-// 重传在服务端按 sha 幂等，无副作用；而误判"不存在→跳过"会让 ingest 因引用
-// 校验失败整体 403）。并发 headProbeConcurrency；返回需上传的 blob 子集。
-func filterExistingBlobs(ctx context.Context, serverURL, token string, blobs map[string][]byte) map[string][]byte {
+// filterExistingBlobsByHead 用 HEAD /api/blobs/<sha> 逐个探测服务端已有的 blob：
+// 200 → 已存在，跳过上传；404/其他状态/网络错误 → 一律保留。并发 headProbeConcurrency；
+// 返回需上传的 blob 子集。批量端点不可用时（旧服务端）走这里。
+func filterExistingBlobsByHead(ctx context.Context, serverURL, token string, blobs map[string][]byte) map[string][]byte {
 	if len(blobs) == 0 {
 		return blobs
 	}
