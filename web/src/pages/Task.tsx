@@ -23,6 +23,7 @@ import type {
 import { formatDateTime, formatRelativeTime } from "../lib/format";
 import TopNav from "../components/TopNav";
 import TaskForm from "../components/TaskForm";
+import TaskCollaborators from "../components/TaskCollaborators";
 import MessageFlow from "../components/MessageFlow";
 import { Markdown } from "../components/renderers/markdown";
 import {
@@ -353,7 +354,19 @@ export default function TaskPage() {
       {/* 4. 附件 */}
       <AttachmentSection task={t} meId={me?.id} isProjectAdmin={isProjectAdmin} readOnly={readOnly} busy={busy} run={run} />
 
-      {/* 5. 关联会话 */}
+      {/* 5. 参与人（不改变项目级任务可见性） */}
+      {project && (
+        <div className="mb-3">
+          <TaskCollaborators
+            taskId={t.id}
+            project={project}
+            readOnly={readOnly}
+            onChanged={invalidate}
+          />
+        </div>
+      )}
+
+      {/* 6. 关联会话 */}
       <SessionsSection
         task={t}
         me={me}
@@ -366,7 +379,7 @@ export default function TaskPage() {
         onLinkOpen={() => setLinkOpen(true)}
       />
 
-      {/* 6. 提交 */}
+      {/* 7. 提交 */}
       <Section title={`提交（${t.commits.length}）`}>
         {t.commits.length === 0 ? (
           <p className="text-xs text-zinc-600">关联会话里回读到的 commit 会出现在这里。</p>
@@ -389,10 +402,10 @@ export default function TaskPage() {
         )}
       </Section>
 
-      {/* 7. 评论 */}
+      {/* 8. 评论 */}
       <CommentsSection task={t} me={me} isProjectAdmin={isProjectAdmin} readOnly={readOnly} busy={busy} run={run} />
 
-      {/* 8. 动态 */}
+      {/* 9. 动态 */}
       <TaskEvents taskId={id} nameOf={nameOf} />
 
       {/* 编辑弹层 */}

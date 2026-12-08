@@ -56,6 +56,16 @@ func (d *DB) AddAttachment(a NewAttachment) (*task.Attachment, error) {
 		VALUES (?,?,?,?,?,?,?,?)`, id, a.TaskID, a.SHA256, a.Name, a.MediaType, a.Size, a.UploaderID, now); err != nil {
 		return nil, err
 	}
+	// 任务附件同时进入项目资产索引：一个文件只有一份存储与一条任务附件记录，
+	// 项目 Assets 视图通过 project_assets 聚合它。删除附件时由 FK 级联收起索引行。
+	if _, err := tx.Exec(`INSERT INTO project_assets
+		(id, project_id, task_id, attachment_id, kind, name, description, path, url,
+		 media_type, size, sha256, created_by, created_at, updated_at)
+		VALUES (?,?,?,?, 'file', ?, '', '', '', ?, ?, ?, ?, ?, ?)`,
+		"asset-"+id, projectID, a.TaskID, id, a.Name, a.MediaType, a.Size, a.SHA256,
+		a.UploaderID, now, now); err != nil {
+		return nil, err
+	}
 	if err := insertEvent(tx, projectID, &a.TaskID, a.UploaderID, "task_attachment",
 		map[string]any{"attachment_id": id, "name": a.Name}); err != nil {
 		return nil, err

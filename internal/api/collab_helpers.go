@@ -3,6 +3,7 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"log"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -40,10 +41,16 @@ func writeCollabErr(w http.ResponseWriter, err error) {
 		code, errCode = 400, "last_admin"
 	case errors.Is(err, db.ErrProjectHasTasks):
 		code, errCode = 400, "project_has_tasks"
+	case errors.Is(err, db.ErrConflict):
+		code, errCode = 409, "conflict"
 	case errors.Is(err, db.ErrAttachmentLimit):
 		code, errCode = 400, "attachment_limit"
 	case errors.Is(err, db.ErrAttachmentTooLarge):
 		code, errCode = 413, "body_too_large"
+	default:
+		// 兜底分支吃掉的错误原来只留下「internal」三个字，等于不可排障——记一条
+		// 日志（2026-12-06 GUI 冒烟撞到一次无人能解释的 PATCH 500，靠它定位）。
+		log.Printf("lumen-server: collab 500: %v", err)
 	}
 	writeErr(w, code, errCode)
 }

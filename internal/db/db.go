@@ -19,7 +19,12 @@ type DB struct {
 }
 
 func Open(path string) (*DB, error) {
-	sqlDB, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)")
+	// _txlock=immediate：写事务在 BEGIN 时就拿写锁。缺省的 deferred 事务是「先读
+	// 后升级」，升级撞上别人的写会立即回 SQLITE_BUSY（BUSY_SNAPSHOT 不走
+	// busy_timeout）——协作写接口在网页与采集并发时会偶发 500 internal（2026-12-06
+	// 桌面 GUI 冒烟撞到一次，靠 collab 500 日志定位）。immediate 让 busy_timeout
+	// 正常生效，写锁在 BEGIN 排队。
+	sqlDB, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate")
 	if err != nil {
 		return nil, err
 	}

@@ -1,13 +1,16 @@
-// /projects/:id 项目工作台（协作设计 §12.2）。
-//   ?tab=plan|activity|settings（缺省 plan）+ ?view=board|table（计划的双视图）。
-//   计划：四列看板（原生 HTML5 拖放换列，不引库）+ 同数据的表格视图 + 回收站入口；
+// /projects/:id 项目工作台（协作设计 §12.2，工作台增量见 2026-12-08 逆向分析）。
+//   ?tab=todos|tasks|assets|experts|skills|activity|settings（缺省 todos）；
+//   旧链接 ?tab=plan 映射到 tasks；?view=board|table 只作用于任务的双视图。
+//   计划：独立的 Todo 状态机，支持负责人、优先级、截止时间和来源任务；
+//   任务：四列看板（原生 HTML5 拖放换列，不引库）+ 同数据的表格视图 + 回收站入口；
 //         行 / 卡片点击开右侧任务抽屉（components/TaskDrawer.tsx），不跳页；
 //         工具栏（双视图共用）：筛选（状态/优先级/标签/处理人，纯客户端）+ 标题搜索；
 //         表格支持多选批量移入回收站、末行「+」内联快建；看板列头「+」列内快建。
+//   资产 / 专家 / 技能：项目工作台资源面；
 //   动态：只读时间线（全部 / 与我有关，15s 轮询，cursor 加载更多）；
 //   配置：管理员可改（基本信息 / 关联即同意 / 成员 / 仓库 / ACL 缺口 / 归档与删除），
 //         普通成员看到只读概览。已归档项目禁用全部写控件并显示「已归档，只读」。
-// 数据源：GET /api/projects/{id}、GET /api/tasks?project=、GET /api/events?project=。
+// 数据源：GET /api/projects/{id}、/tasks、/todos、/assets、/experts、/skills 与 /events。
 
 import { useMemo, useState, type DragEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
@@ -26,6 +29,10 @@ import { formatDateTime, formatRelativeTime, formatDate } from "../lib/format";
 import TopNav from "../components/TopNav";
 import TaskForm from "../components/TaskForm";
 import TaskDrawer from "../components/TaskDrawer";
+import ProjectTodos from "../components/ProjectTodos";
+import ProjectAssets from "../components/ProjectAssets";
+import ProjectExperts from "../components/ProjectExperts";
+import ProjectSkills from "../components/ProjectSkills";
 import { Avatar, LabelPill, PriorityPill, StatusIcon, StatusPill } from "../components/Pill";
 import { Markdown } from "../components/renderers/markdown";
 import {
@@ -116,7 +123,18 @@ const EMPTY_FILTER: TaskFilter = { statuses: [], priorities: [], labels: [], ass
 export default function ProjectPage() {
   const { id } = useParams<{ id: string }>();
   const [params, setParams] = useSearchParams();
-  const tab = params.get("tab") === "activity" || params.get("tab") === "settings" ? params.get("tab")! : "plan";
+  const rawTab = params.get("tab");
+  const tab: "todos" | "tasks" | "assets" | "experts" | "skills" | "activity" | "settings" =
+    rawTab === "tasks" ||
+    rawTab === "assets" ||
+    rawTab === "experts" ||
+    rawTab === "skills" ||
+    rawTab === "activity" ||
+    rawTab === "settings"
+      ? rawTab
+      : rawTab === "plan"
+        ? "tasks"
+        : "todos";
   const view = params.get("view") === "table" ? "table" : "board";
   // 计划视图的筛选 / 搜索（纯客户端）与任务抽屉。
   const [search, setSearch] = useState("");
@@ -298,10 +316,22 @@ export default function ProjectPage() {
         </p>
       )}
 
-      {/* tab 行（计划视图的工具栏在计划区内，见 PlanToolbar） */}
+      {/* tab 行（任务视图的工具栏在任务区内，见 PlanToolbar） */}
       <div className="mb-4 flex flex-wrap items-center gap-2 border-b border-zinc-800 pb-2">
-        <TabButton active={tab === "plan"} onClick={() => setTab("plan")}>
+        <TabButton active={tab === "todos"} onClick={() => setTab("todos")}>
           计划
+        </TabButton>
+        <TabButton active={tab === "tasks"} onClick={() => setTab("tasks")}>
+          任务
+        </TabButton>
+        <TabButton active={tab === "assets"} onClick={() => setTab("assets")}>
+          资产
+        </TabButton>
+        <TabButton active={tab === "experts"} onClick={() => setTab("experts")}>
+          专家
+        </TabButton>
+        <TabButton active={tab === "skills"} onClick={() => setTab("skills")}>
+          技能
         </TabButton>
         <TabButton active={tab === "activity"} onClick={() => setTab("activity")}>
           动态
@@ -316,7 +346,11 @@ export default function ProjectPage() {
         </p>
       )}
 
-      {tab === "plan" && (
+      {tab === "todos" && (
+        <ProjectTodos project={project} readOnly={readOnly} onChanged={invalidate} />
+      )}
+
+      {tab === "tasks" && (
         <>
           <PlanToolbar
             view={view}
@@ -359,6 +393,18 @@ export default function ProjectPage() {
             />
           )}
         </>
+      )}
+
+      {tab === "assets" && (
+        <ProjectAssets project={project} readOnly={readOnly} onChanged={invalidate} />
+      )}
+
+      {tab === "experts" && (
+        <ProjectExperts project={project} readOnly={readOnly} onChanged={invalidate} />
+      )}
+
+      {tab === "skills" && (
+        <ProjectSkills project={project} readOnly={readOnly} onChanged={invalidate} />
       )}
 
       {tab === "activity" && <EventsTab projectId={id} members={project.members} />}

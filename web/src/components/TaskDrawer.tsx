@@ -34,6 +34,7 @@ import {
 import { PRIORITY_PILL, STATUS_PILL } from "../lib/ui";
 import { Avatar, LabelPill, Pill, StatusIcon } from "./Pill";
 import { Markdown } from "./renderers/markdown";
+import TaskCollaborators from "./TaskCollaborators";
 
 // 与 pages/Task.tsx 同口径的错误翻译（抽屉内自包含）。
 function describeActionError(err: unknown): string {
@@ -291,6 +292,15 @@ export default function TaskDrawer({
 
               <div className="mt-4">
                 <AttachmentBlock task={t} meId={meId} isProjectAdmin={isProjectAdmin} readOnly={readOnly} onChanged={invalidateLocal} onError={setError} />
+              </div>
+
+              <div className="mt-4">
+                <TaskCollaborators
+                  taskId={t.id}
+                  project={project}
+                  readOnly={readOnly}
+                  onChanged={invalidateLocal}
+                />
               </div>
 
               <div className="mt-5 border-t border-zinc-800 pt-4">

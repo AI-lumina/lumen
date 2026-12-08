@@ -224,7 +224,7 @@ export interface InstallStatus {
   deviceId: string;
   deviceName: string;
   version: number;
-  state: "ok" | "modified" | "missing" | "needs_secret" | "conflict" | "source_revoked";
+  state: "ok" | "partial" | "modified" | "missing" | "needs_secret" | "conflict" | "source_revoked";
 }
 
 // 指令状态（GET /api/jobs/{id}，导入后的行内轮询）。
@@ -418,6 +418,138 @@ export interface CollabEvent {
   actor: UserRef | null;
   kind: string;
   data: unknown;
+  createdAt: number;
+}
+
+// ---- 团队工作台：计划、资产、专家、技能、任务参与人 ----
+
+// task.TodoStatus：与 TaskStatus 分离。Todo 管计划，Task 管 AI 执行会话。
+export type TodoStatus = "pending" | "doing" | "blocked" | "done" | "cancelled";
+
+export interface Todo {
+  id: string;
+  projectId: string;
+  title: string;
+  description: string;
+  status: TodoStatus;
+  priority: TaskPriority;
+  dueAt: number | null;
+  assignees: UserRef[];
+  sourceTaskId: string | null;
+  sourceTaskTitle: string | null;
+  createdBy: UserRef | null;
+  createdAt: number;
+  updatedAt: number;
+  doneAt: number | null;
+}
+
+export interface TodoUpdateInput {
+  title?: string;
+  description?: string;
+  status?: TodoStatus;
+  priority?: TaskPriority;
+  dueAt?: number;
+  assigneeIds?: string[];
+  sourceTaskId?: string;
+}
+
+export type AssetKind = "file" | "link" | "artifact";
+
+// task.Asset：项目资产索引。attachmentId 非空时，下载地址复用任务附件端点。
+export interface ProjectAsset {
+  id: string;
+  projectId: string;
+  taskId: string | null;
+  taskTitle: string | null;
+  attachmentId: string | null;
+  kind: AssetKind;
+  name: string;
+  description: string;
+  path: string;
+  url: string;
+  mediaType: string;
+  size: number;
+  sha256: string;
+  createdBy: UserRef | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface AssetUpdateInput {
+  kind?: AssetKind;
+  name?: string;
+  description?: string;
+  path?: string;
+  url?: string;
+}
+
+export type ExpertSource = "builtin" | "marketplace" | "custom";
+
+export interface ProjectExpert {
+  id: string;
+  projectId: string;
+  name: string;
+  description: string;
+  prompt: string;
+  provider: string;
+  source: ExpertSource;
+  version: string;
+  runtimeAlias: string;
+  icon: string;
+  enabled: boolean;
+  createdBy: UserRef | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface ExpertUpdateInput {
+  name?: string;
+  description?: string;
+  prompt?: string;
+  provider?: string;
+  source?: ExpertSource;
+  version?: string;
+  runtimeAlias?: string;
+  icon?: string;
+  enabled?: boolean;
+}
+
+export type SkillSource = "builtin" | "marketplace" | "project" | "custom";
+
+export interface ProjectSkill {
+  id: string;
+  projectId: string;
+  name: string;
+  slug: string;
+  description: string;
+  provider: string;
+  source: SkillSource;
+  version: string;
+  icon: string;
+  enabled: boolean;
+  createdBy: UserRef | null;
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface SkillUpdateInput {
+  name?: string;
+  slug?: string;
+  description?: string;
+  provider?: string;
+  source?: SkillSource;
+  version?: string;
+  icon?: string;
+  enabled?: boolean;
+}
+
+export type CollaboratorRole = "participant" | "watcher";
+
+export interface TaskCollaborator {
+  taskId: string;
+  user: UserRef;
+  role: CollaboratorRole;
+  addedBy: UserRef | null;
   createdAt: number;
 }
 

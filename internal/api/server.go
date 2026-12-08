@@ -32,6 +32,7 @@ func New(d *db.DB, secret string) *Server {
 		r.Group(func(prot chi.Router) {
 			prot.Use(s.requireAuth)
 			prot.Get("/me", s.handleMe)
+			prot.Get("/agents", s.handleAgents)
 			prot.Post("/device/approve", s.handleDeviceApprove)
 			prot.Post("/device/deny", s.handleDeviceDeny)
 			prot.Get("/repos", s.handleListRepos)
@@ -56,6 +57,23 @@ func New(d *db.DB, secret string) *Server {
 			prot.Delete("/projects/{id}/members/{userId}", s.handleMemberRemove)
 			prot.Post("/projects/{id}/repos", s.handleProjectRepoAdd)
 			prot.Delete("/projects/{id}/repos/{repoId}", s.handleProjectRepoRemove)
+			// 团队工作台：计划、资产、专家、技能。
+			prot.Get("/projects/{id}/todos", s.handleTodosList)
+			prot.Post("/projects/{id}/todos", s.handleTodoCreate)
+			prot.Patch("/projects/{id}/todos/{todoId}", s.handleTodoUpdate)
+			prot.Delete("/projects/{id}/todos/{todoId}", s.handleTodoDelete)
+			prot.Get("/projects/{id}/assets", s.handleAssetsList)
+			prot.Post("/projects/{id}/assets", s.handleAssetCreate)
+			prot.Patch("/projects/{id}/assets/{assetId}", s.handleAssetUpdate)
+			prot.Delete("/projects/{id}/assets/{assetId}", s.handleAssetDelete)
+			prot.Get("/projects/{id}/experts", s.handleExpertsList)
+			prot.Post("/projects/{id}/experts", s.handleExpertCreate)
+			prot.Patch("/projects/{id}/experts/{expertId}", s.handleExpertUpdate)
+			prot.Delete("/projects/{id}/experts/{expertId}", s.handleExpertDelete)
+			prot.Get("/projects/{id}/skills", s.handleSkillsList)
+			prot.Post("/projects/{id}/skills", s.handleSkillCreate)
+			prot.Patch("/projects/{id}/skills/{skillId}", s.handleSkillUpdate)
+			prot.Delete("/projects/{id}/skills/{skillId}", s.handleSkillDelete)
 			// 协作：任务与简报。
 			prot.Get("/tasks", s.handleTasksList)
 			prot.Post("/projects/{id}/tasks", s.handleTaskCreate)
@@ -77,6 +95,10 @@ func New(d *db.DB, secret string) *Server {
 			prot.Get("/tasks/{id}/sessions", s.handleTaskSessions)
 			prot.Post("/tasks/{id}/sessions", s.handleTaskSessionLink)
 			prot.Delete("/tasks/{id}/sessions/{transcriptId}", s.handleTaskSessionUnlink)
+			// 协作任务：显式参与人（不改变项目级任务可见性）。
+			prot.Get("/tasks/{id}/collaborators", s.handleTaskCollaboratorsList)
+			prot.Post("/tasks/{id}/collaborators", s.handleTaskCollaboratorSet)
+			prot.Delete("/tasks/{id}/collaborators/{userId}", s.handleTaskCollaboratorRemove)
 
 			// Skill / MCP 分享（设计文档 2026-11-27-lumen-share-design.md §8）。
 			// S2 发布：prepare、草稿确认、列表、详情、开关。静态段 /shares/catalog、
