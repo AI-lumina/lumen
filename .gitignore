@@ -8,3 +8,8 @@
 /web/node_modules/
 /internal/webdist/dist/*
 !/internal/webdist/dist/index.html
+
+# 本机逆向工作区与分析产物（不入库）
+/.rea/
+/docs/workbuddy-reverse/
+/docs/superpowers/analysis/
