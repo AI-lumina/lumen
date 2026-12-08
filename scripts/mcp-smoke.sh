@@ -8,6 +8,7 @@
 # keyring、不碰真实家目录（install 只跑 --print，不写任何配置）。
 # 端口用 PORT（默认 3983）。末行输出 ok = 通过。
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/smoke-bin.sh" # LUMEN_PREBUILT：发行包验收时拷包里的二进制
 
 REPO="${1:?用法：bash mcp-smoke.sh <lumen 仓库目录> <工作目录>}"
 WORK="${2:?用法：bash mcp-smoke.sh <lumen 仓库目录> <工作目录>}"
@@ -21,8 +22,8 @@ mkdir -p "$WORK/data" "$WORK/cfg"
 # curl 是原生程序，读不了 msys 的 /tmp 这类虚拟路径：文件路径给 Windows 写法。
 NWORK="$(cygpath -m "$WORK" 2>/dev/null || echo "$WORK")"
 cd "$REPO"
-go build -o "$WORK/lumen-server.exe" ./cmd/lumen-server
-go build -o "$WORK/lumen.exe" ./cmd/lumen
+build_bin "$WORK/lumen-server.exe" ./cmd/lumen-server
+build_bin "$WORK/lumen.exe" ./cmd/lumen
 
 # 起服务端。users 表是空的，预置的管理员就是 admin。
 LUMEN_SECRET=smoke LUMEN_DATA="$WORK/data" "$WORK/lumen-server.exe" -addr "127.0.0.1:$PORT" \

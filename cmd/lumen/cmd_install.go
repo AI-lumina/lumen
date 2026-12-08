@@ -42,6 +42,18 @@ func cmdInstall(_ []string) error {
 	if err := os.MkdirAll(targetDir, 0o755); err != nil {
 		return err
 	}
+	// 包里的 defaults.json（默认服务器地址）跟着安装：只在目标还没有时拷贝，
+	// 设备上改过的配置不会被升级覆盖。
+	if src := filepath.Join(filepath.Dir(self), "defaults.json"); src != filepath.Join(targetDir, "defaults.json") {
+		if data, err := os.ReadFile(src); err == nil {
+			dst := filepath.Join(targetDir, "defaults.json")
+			if _, err := os.Stat(dst); os.IsNotExist(err) {
+				if err := os.WriteFile(dst, data, 0o644); err == nil {
+					fmt.Println("已安装默认配置：", dst)
+				}
+			}
+		}
+	}
 	if samePath(self, target) {
 		fmt.Println("已位于稳定路径：", target, "（跳过复制）")
 	} else {

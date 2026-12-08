@@ -7,6 +7,7 @@
 # 不读真实家目录、不写真实 keyring（MCP 无密钥槽）。对账不需要服务端与登录态。
 # 末行输出 ok = 通过。
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/smoke-bin.sh" # LUMEN_PREBUILT：发行包验收时拷包里的二进制
 
 REPO="${1:?用法：bash sync-smoke.sh <lumen 仓库目录> <工作目录>}"
 WORK="${2:?用法：bash sync-smoke.sh <lumen 仓库目录> <工作目录>}"
@@ -17,7 +18,7 @@ NWORK="$(cygpath -m "$WORK" 2>/dev/null || echo "$WORK")" # git/cygwin 路径形
 rm -rf "$WORK"
 mkdir -p "$WORK/home/.claude" "$WORK/home/.codex" "$WORK/cfg" # 目录存在 = agent 已装（agentcfg.Detected）
 cd "$REPO"
-go build -o "$WORK/lumen.exe" ./cmd/lumen
+build_bin "$WORK/lumen.exe" ./cmd/lumen
 
 # ---- origin：本地 bare 仓库 + 推一版团队仓库布局 ----
 ORIGIN="$WORK/origin.git"

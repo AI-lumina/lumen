@@ -52,7 +52,8 @@ func main() {
 		log.Fatal(err)
 	}
 	if userCount == 0 {
-		log.Printf("!! users table empty: the NEXT successful login becomes the admin")
+		// 没有自助注册：空库必须先 -seed-admin 建出第一个管理员，否则没人能登录。
+		log.Printf("!! users table empty: run -seed-admin user:pass before exposing the server (no self-signup)")
 	}
 
 	s := api.New(d, secret)

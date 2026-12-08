@@ -1,0 +1,632 @@
+#!/usr/bin/env bun
+// 桌面 GUI 全业务端到端（桌面壳设计 2026-12-05）：驱动**真实的 Wails 桌面窗口**，
+// 用界面把 lumen 的业务功能走一遍。每一步截图到 <workdir>/shots/gui/，文件系统类
+// 的断言（junction、hook 配置）在 Node 侧做。
+//
+// 用法：bun ui-gui-full-e2e.ts <lumen-wails.exe> <服务器> <管理员> <管理员密码>
+// <成员> <成员密码> <工作目录（Windows 形态）>
+// 由 scripts/ui-gui-full-smoke.sh 调用：那边起好隔离的服务端 + 后台采集（admin
+// 身份，会话/设备/清单都有数据），并把隔离环境放进本进程的环境变量；窗口调试口
+// 走 LUMEN_UI_DEBUG_PORT。退出码 0 = 通过。
+
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { join } from "node:path";
+
+const [exe, server, adminUser, adminPass, memberUser, memberPass, work] = process.argv.slice(2);
+if (!exe || !server || !adminUser || !adminPass || !memberUser || !memberPass || !work) {
+  console.error(
+    "用法：bun ui-gui-full-e2e.ts <lumen-wails.exe> <服务器> <管理员> <管理员密码> <成员> <成员密码> <工作目录>",
+  );
+  process.exit(2);
+}
+const CDP_PORT = Number(process.env.UI_CDP_PORT ?? 9383);
+const HOME = join(work, "home");
+const shots = join(work, "shots", "gui");
+mkdirSync(shots, { recursive: true });
+const WATCHDOG_MS = Number(process.env.UI_E2E_TIMEOUT_MS ?? 240_000);
+
+const sleep = (ms: number) => new Promise((r) => setTimeout(r, ms));
+
+// ─── CDP（Chromium 远程调试协议的最小封装）────────────────────────────────────
+
+class CDP {
+  private ws: WebSocket;
+  private next = 1;
+  private pending = new Map<number, { resolve: (v: unknown) => void; reject: (e: Error) => void }>();
+  readonly exceptions: string[] = [];
+
+  private constructor(ws: WebSocket) {
+    this.ws = ws;
+    ws.addEventListener("message", (ev) => {
+      const msg = JSON.parse(String(ev.data));
+      if (msg.id && this.pending.has(msg.id)) {
+        const p = this.pending.get(msg.id)!;
+        this.pending.delete(msg.id);
+        if (msg.error) p.reject(new Error(msg.error.message));
+        else p.resolve(msg.result);
+      } else if (msg.method === "Runtime.exceptionThrown") {
+        const d = msg.params.exceptionDetails;
+        this.exceptions.push(d.exception?.description ?? d.text);
+      }
+    });
+    ws.addEventListener("close", () => {
+      for (const p of this.pending.values()) p.reject(new Error("到调试口的连接断了"));
+      this.pending.clear();
+    });
+  }
+
+  static connect(url: string): Promise<CDP> {
+    return new Promise((resolve, reject) => {
+      const ws = new WebSocket(url);
+      ws.addEventListener("open", () => resolve(new CDP(ws)));
+      ws.addEventListener("error", () => reject(new Error(`CDP 连不上 ${url}`)));
+    });
+  }
+
+  send(method: string, params: object = {}): Promise<unknown> {
+    const id = this.next++;
+    this.ws.send(JSON.stringify({ id, method, params }));
+    return new Promise((resolve, reject) => this.pending.set(id, { resolve, reject }));
+  }
+
+  async eval<T>(expression: string): Promise<T> {
+    const res = (await this.send("Runtime.evaluate", {
+      expression,
+      awaitPromise: true,
+      returnByValue: true,
+    })) as { result: { value?: T }; exceptionDetails?: { text: string } };
+    if (res.exceptionDetails) throw new Error(`页面里执行出错：${res.exceptionDetails.text}`);
+    return res.result.value as T;
+  }
+
+  async shot(name: string): Promise<void> {
+    const res = (await this.send("Page.captureScreenshot", { format: "png" })) as { data: string };
+    writeFileSync(join(shots, `${name}.png`), Buffer.from(res.data, "base64"));
+  }
+}
+
+// 页面里的辅助函数（每次整页导航后重新注入）。clickContaining 找「文本包含 needle
+// 的最深元素」点它——卡片 / 行这类容器直接按整段文本匹配不到。
+const HELPERS = `
+window.__e2e = {
+  setInput(el, value) {
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value').set.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  },
+  setTextarea(el, value) {
+    Object.getOwnPropertyDescriptor(HTMLTextAreaElement.prototype, 'value').set.call(el, value);
+    el.dispatchEvent(new Event('input', { bubbles: true }));
+  },
+  pressEnter(el) {
+    el.dispatchEvent(new KeyboardEvent('keydown', { key: 'Enter', bubbles: true }));
+  },
+  api: (path, init) => fetch(path, { credentials: 'include', ...init }).then((r) => r.status),
+  clickText: (tag, text) => {
+    const el = Array.from(document.querySelectorAll(tag)).find((n) => n.textContent.trim() === text);
+    if (!el) return false;
+    el.click();
+    return true;
+  },
+  clickContaining: (tag, needle) => {
+    const all = Array.from(document.querySelectorAll(tag)).filter((n) => n.textContent.includes(needle));
+    if (!all.length) return false;
+    all.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
+    all[0].click();
+    return true;
+  },
+  clickWithin: (needle, buttonText) => {
+    const all = Array.from(document.querySelectorAll('div,section,li,tr')).filter((n) => n.textContent.includes(needle));
+    all.sort((a, b) => a.querySelectorAll('*').length - b.querySelectorAll('*').length);
+    for (const box of all) {
+      const btn = Array.from(box.querySelectorAll('button')).find((b) => b.textContent.trim() === buttonText);
+      if (btn) { btn.click(); return true; }
+    }
+    return false;
+  },
+  navLink: (text) => {
+    const a = Array.from(document.querySelectorAll('nav a,nav button')).find((n) => n.textContent.trim() === text);
+    if (!a) return false;
+    a.click();
+    return true;
+  },
+  uploadToInput: (selector, name, content) => {
+    const input = document.querySelector(selector);
+    if (!input) return false;
+    const dt = new DataTransfer();
+    dt.items.add(new File([content], name, { type: 'text/plain' }));
+    input.files = dt.files;
+    input.dispatchEvent(new Event('change', { bubbles: true }));
+    return true;
+  },
+  aclCheckMemberRow: (username) => {
+    const row = Array.from(document.querySelectorAll('tbody tr')).find((r) => r.textContent.includes(username));
+    if (!row) return false;
+    const boxes = Array.from(row.querySelectorAll('input[type=checkbox]'));
+    if (boxes.length < 2) return false;
+    boxes[boxes.length - 1].click();
+    return true;
+  },
+  fileExists: (p) => { try { return require('fs').existsSync(p); } catch { return false; } },
+};`;
+
+// ─── 驱动用的基础件 ──────────────────────────────────────────────────────────
+
+const READY = `document.readyState === "complete" && (document.getElementById("root")?.children.length ?? 0) > 0`;
+
+function assert(cond: unknown, what: string): asserts cond {
+  if (!cond) throw new Error(`断言失败：${what}`);
+}
+
+async function waitFor(cdp: CDP, expression: string, label: string, timeoutMs = 20_000): Promise<unknown> {
+  const deadline = Date.now() + timeoutMs;
+  for (;;) {
+    try {
+      const v = await cdp.eval<unknown>(expression);
+      if (v) return v;
+    } catch {
+      // 导航中
+    }
+    if (Date.now() > deadline) throw new Error(`等不到：${label}`);
+    await sleep(250);
+  }
+}
+
+async function injectHelpers(cdp: CDP): Promise<void> {
+  await cdp.eval(HELPERS);
+}
+
+async function step(name: string, fn: () => Promise<void>, cdp: CDP): Promise<void> {
+  try {
+    await fn();
+    console.log(`PASS ${name}`);
+  } catch (e) {
+    await cdp.shot(`FAIL-${name}`).catch(() => {});
+    throw e;
+  }
+}
+
+async function findPage(): Promise<{ webSocketDebuggerUrl: string }> {
+  const deadline = Date.now() + 40_000;
+  for (;;) {
+    try {
+      const list = (await (await fetch(`http://127.0.0.1:${CDP_PORT}/json/list`)).json()) as {
+        type: string;
+        url: string;
+        webSocketDebuggerUrl: string;
+      }[];
+      const page = list.find((t) => t.type === "page" && /^http:\/\/lumen-[0-9a-f]+\.localhost:\d+\//.test(t.url));
+      if (page) return page;
+    } catch {
+      // 调试口还没开
+    }
+    if (Date.now() > deadline) throw new Error("40 秒内没找到桌面窗口的页面");
+    await sleep(300);
+  }
+}
+
+// Node 侧：按命令行精确停掉这个环境里的后台采集（e2e 后段注销前必须停），并等
+// 进程真的消失。匹配在 Node 里做：冒烟传进来的 work 是 cygpath -m 的正斜杠形态，
+// 而 WMI 的 CommandLine 是反斜杠——powershell 里 Contains 永远对不上（2026-12-06
+// 踩过：count 恒 0 是「匹配到 0 个」，不是「杀干净了」）。
+const WORK_WIN = work.replace(/\//g, "\\").toLowerCase();
+
+function watcherPids(): string[] {
+  const q = spawnSync("powershell", [
+    "-NoProfile", "-Command",
+    // PowerShell 的 -f 不解释 \t：输出的是字面的反斜杠+t，下面按这两个字符切分。
+    `Get-CimInstance Win32_Process -Filter "Name='lumen.exe'" | ForEach-Object { '{0}\\t{1}' -f $_.ProcessId, $_.CommandLine }`,
+  ], { encoding: "utf8" });
+  return (q.stdout ?? "")
+    .split("\n")
+    .map((line) => {
+      const [pid, ...rest] = line.split("\\t");
+      const cmd = (rest.join("\\t") ?? "").replace(/\//g, "\\").toLowerCase();
+      return cmd.includes(WORK_WIN) && cmd.includes(" watch") ? pid.trim() : "";
+    })
+    .filter(Boolean);
+}
+
+function killWatchers(): void {
+  for (let i = 0; i < 10; i++) {
+    const pids = watcherPids();
+    if (pids.length === 0) return;
+    for (const pid of pids) {
+      spawnSync("powershell", ["-NoProfile", "-Command", `Stop-Process -Id ${pid} -Force -ErrorAction SilentlyContinue`], { stdio: "ignore" });
+    }
+    sleep(500);
+  }
+  const left = watcherPids();
+  if (left.length) throw new Error(`停不掉后台采集：${left.join(",")}`);
+}
+
+// ─── 窗口进程 ────────────────────────────────────────────────────────────────
+
+let child: ChildProcess | undefined;
+if (process.argv[2] === "window") {
+  // 参数[0] 是 bun 与脚本自己；这里 exe 已经是 argv[2]。
+}
+child = spawn(exe, ["ui"], {
+  env: { ...process.env, LUMEN_UI_DEBUG_PORT: String(CDP_PORT) },
+  stdio: "ignore",
+  detached: true,
+  windowsHide: true,
+});
+const killTree = () => {
+  if (child?.pid) spawnSync("taskkill", ["/PID", String(child.pid), "/T", "/F"], { stdio: "ignore" });
+};
+setTimeout(() => {
+  console.error(`e2e 超时（${WATCHDOG_MS / 1000} 秒）`);
+  killTree();
+  process.exit(3);
+}, WATCHDOG_MS).unref?.();
+
+// ─── 走查 ────────────────────────────────────────────────────────────────────
+
+let code = 0;
+try {
+  const page = await findPage();
+  console.log(`窗口页面：${page.url.replace(/\?token=[0-9a-f]+/, "?token=…")}`);
+  const cdp = await CDP.connect(page.webSocketDebuggerUrl);
+  await cdp.send("Runtime.enable");
+  await cdp.send("Page.enable");
+
+  // 1) 登录页：壳标记 + 服务器地址栏。预填值可能是设备当前配置（LUMEN_TOKEN +
+  // server.json 的组合）也可能是发行包内置默认地址——**它指向哪台服务端不能假设**，
+  // 所以后面一步必须把地址显式改成测试服务端再提交。
+  await step("登录页", async () => {
+    await waitFor(cdp, `${READY} && location.pathname === "/login"`, "登录页");
+    await injectHelpers(cdp);
+    const s = await cdp.eval<{ shell: string; hasServer: boolean; hostAttr: string }>(`({
+      shell: document.documentElement.dataset.lumenShell ?? "",
+      hasServer: !!document.querySelector('label[for="server"]'),
+      hostAttr: document.documentElement.dataset.lumenHost ?? "",
+    })`);
+    assert(s.shell === "1", `壳标记 ${JSON.stringify(s)}`);
+    assert(s.hasServer, "壳里应有服务器地址栏");
+    console.log(`  服务器地址预填：${s.hostAttr === "" ? "（空，走内置默认）" : s.hostAttr}`);
+    await cdp.shot("01-login");
+  }, cdp);
+
+  // 2) 登录失败口径（地址先显式填成测试服务端，绝不把请求发到预填的内置默认地址）。
+  await step("登录失败口径", async () => {
+    const ok = await cdp.eval<boolean>(`(() => {
+      window.__e2e.setInput(document.getElementById("server"), ${JSON.stringify(server)});
+      window.__e2e.setInput(document.getElementById("username"), ${JSON.stringify(adminUser)});
+      window.__e2e.setInput(document.getElementById("password"), "wrong-pass");
+      document.querySelector("form").requestSubmit();
+      return document.getElementById("server").value === ${JSON.stringify(server)};
+    })()`);
+    assert(ok, "表单没填上（地址必须是测试服务端）");
+    await waitFor(cdp, `document.body.innerText.includes("用户名或密码错误")`, "错误提示");
+    assert((await cdp.eval<string>(`location.pathname`)) === "/login", "应停在登录页");
+    await cdp.shot("02-login-wrong");
+  }, cdp);
+
+  // 3) 壳内登录（管理员）。
+  await step("壳内登录", async () => {
+    await cdp.eval(`window.__e2e.setInput(document.getElementById("password"), ${JSON.stringify(adminPass)});
+      document.querySelector("form").requestSubmit(); true`);
+    await waitFor(cdp, `${READY} && location.pathname === "/" && !document.body.innerText.includes("加载中")`, "会话页");
+    await injectHelpers(cdp);
+    const s = await cdp.eval<{ me: number; admin: boolean }>(`(async () => ({
+      me: await window.__e2e.api("/api/me"),
+      admin: !!Array.from(document.querySelectorAll("a")).find((a) => a.textContent.trim() === "管理"),
+    }))()`);
+    assert(s.me === 200, `/api/me ${s.me}`);
+    assert(s.admin, "管理员应看到「管理」入口");
+    await cdp.shot("03-sessions");
+  }, cdp);
+
+  // 4) 会话列表：采集上来的会话在，筛选控件在，搜索框能用。
+  await step("会话列表与筛选", async () => {
+    await waitFor(cdp, `document.body.innerText.includes("gpt-5.2-codex")`, "会话出现");
+    assert(await cdp.eval<boolean>(`!!document.querySelector("select")`), "应有仓库筛选");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "团队")`), "个人/团队切换应存在");
+    const before = await cdp.eval<boolean>(`document.body.innerText.includes("github.com/team/repo")`);
+    assert(before, "会话应显示仓库");
+    await cdp.shot("04-list");
+  }, cdp);
+
+  // 5) 会话详情：点第一行进详情，消息流渲染。
+  await step("会话详情", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.clickContaining("a", "gpt-5.2-codex")`), "点不到会话行");
+    await waitFor(cdp, `${READY} && location.pathname.startsWith("/t/") && !document.body.innerText.includes("加载中")`, "详情页");
+    await injectHelpers(cdp);
+    const s = await cdp.eval<{ text: string; commit: string }>(`({
+      text: document.body.innerText,
+      commit: document.body.innerText.includes("COMMITTS") || document.body.innerText.includes("COMMITS"),
+    })`);
+    assert(!s.text.includes("加载失败"), "详情页报错");
+    assert(s.text.includes("JOKE.md") || s.text.length > 400, `详情内容太少（${s.text.length} 字）`);
+    assert(s.text.includes("COMMIT"), "应有 commits 侧栏");
+    await cdp.shot("05-detail");
+  }, cdp);
+
+  // 6) 项目：新建 → 卡片 → 打开看板（详情页没有顶栏，先整页导航回去）。
+  await step("新建项目", async () => {
+    await cdp.eval(`location.assign("/projects"); true`);
+    await waitFor(cdp, `${READY} && location.pathname === "/projects" && !document.body.innerText.includes("加载中")`, "项目列表");
+    await injectHelpers(cdp);
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "+ 新建项目")`), "点不到新建项目");
+    await waitFor(cdp, `document.body.innerText.includes("名称（必填）")`, "新建弹层");
+    await cdp.eval(`(() => {
+      const form = Array.from(document.querySelectorAll("form")).find((f) => f.textContent.includes("名称（必填）"));
+      const input = form.querySelector("input");
+      window.__e2e.setInput(input, "GUI 冒烟项目");
+      const tas = form.querySelectorAll("textarea");
+      window.__e2e.setTextarea(tas[0], "从桌面窗口建的项目");
+      window.__e2e.setTextarea(tas[1], "跑通桌面 GUI 的全部业务");
+      return true;
+    })()`);
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "创建")`), "点不到创建");
+    await waitFor(cdp, `document.body.innerText.includes("GUI 冒烟项目")`, "项目卡片");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickContaining("div", "GUI 冒烟项目")`), "点不到项目卡片");
+    await waitFor(cdp, `location.pathname.startsWith("/projects/")`, "项目详情");
+    // 项目页默认是「计划」（计划项看板，列头「待安排」）；任务看板在「任务」tab。
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "任务")`), "点不到任务 tab");
+    await waitFor(cdp, `document.body.innerText.includes("待开始")`, "看板");
+    await cdp.shot("06-project-board");
+  }, cdp);
+
+  // 7) 项目配置：关联仓库 + 添加成员。
+  await step("项目配置（仓库与成员）", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "配置")`), "点不到配置 tab");
+    await waitFor(cdp, `document.body.innerText.includes("仓库（")`, "配置页");
+    const repoOk = await cdp.eval<boolean>(`(() => {
+      const input = document.querySelector('input[placeholder^="https://github.com"]');
+      if (!input) return false;
+      window.__e2e.setInput(input, "github.com/team/repo");
+      return true;
+    })()`);
+    assert(repoOk, "找不到仓库输入框");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "关联")`), "点不到关联");
+    await waitFor(cdp, `document.body.innerText.includes("github.com/team/repo")`, "仓库已关联");
+    const memOk = await cdp.eval<boolean>(`(() => {
+      const input = document.querySelector('input[placeholder="用户名"]');
+      if (!input) return false;
+      window.__e2e.setInput(input, ${JSON.stringify(memberUser)});
+      return true;
+    })()`);
+    assert(memOk, "找不到成员输入框");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickWithin("成员（", "添加")`), "点不到添加成员");
+    await waitFor(cdp, `document.body.innerText.includes("成员（2）")`, "成员已加");
+    await cdp.shot("07-project-config");
+  }, cdp);
+
+  // 8) 任务看板：列「+」快建任务 → 打开抽屉 → 评论 + 附件上传。
+  await step("看板建任务与抽屉", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "任务")`), "点不到任务 tab");
+    await waitFor(cdp, `document.body.innerText.includes("待开始")`, "看板");
+    assert(
+      await cdp.eval<boolean>(`(() => {
+        const b = document.querySelector('button[title="在此列新建任务"]');
+        if (!b) return false; b.click(); return true;
+      })()`),
+      "点不到列「+」",
+    );
+    await waitFor(cdp, `!!document.querySelector('input[placeholder="标题，回车创建"]')`, "快建输入框");
+    await cdp.eval(`(() => {
+      const input = document.querySelector('input[placeholder="标题，回车创建"]');
+      window.__e2e.setInput(input, "GUI 建的任务");
+      window.__e2e.pressEnter(input);
+      return true;
+    })()`);
+    await waitFor(cdp, `document.body.innerText.includes("GUI 建的任务")`, "任务卡片");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickContaining("div", "GUI 建的任务")`), "点不到任务卡片");
+    await waitFor(cdp, `document.body.innerText.includes("附件（")`, "任务抽屉");
+    // 评论（单行 input 在 form onSubmit 里：合成 Enter 不触发隐式提交，用 requestSubmit）
+    await waitFor(cdp, `!!document.querySelector('input[placeholder^="添加评论"]')`, "评论框");
+    await cdp.eval(`(() => {
+      const input = document.querySelector('input[placeholder^="添加评论"]');
+      window.__e2e.setInput(input, "GUI 发的评论");
+      input.closest("form").requestSubmit();
+      return true;
+    })()`);
+    await waitFor(cdp, `document.body.innerText.includes("GUI 发的评论")`, "评论出现");
+    // 附件（DataTransfer 构造文件，走真实的上传管线与服务端安全闸门）
+    const up = await cdp.eval<boolean>(`window.__e2e.uploadToInput('input[type=file]', "notes.txt", "clean notes\\nsecond line")`);
+    assert(up, "找不到附件 input[type=file]");
+    await waitFor(cdp, `document.body.innerText.includes("notes.txt")`, "附件出现");
+    await cdp.shot("08-task-drawer");
+    // 跳到详情页（抽屉顶部的「在详情页打开」链接）
+    assert(await cdp.eval<boolean>(`(() => { const a = document.querySelector('a[title="在详情页打开"]'); if (!a) return false; a.click(); return true; })()`), "点不到详情页链接");
+    await waitFor(cdp, `${READY} && location.pathname.startsWith("/tasks/") && !document.body.innerText.includes("加载中")`, "任务详情页");
+    await injectHelpers(cdp);
+  }, cdp);
+
+  // 9) 任务详情页：状态流转 + 简报预览。
+  await step("任务状态与简报", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "进行中")`), "点不到「进行中」");
+    await waitFor(cdp, `(() => { const b = Array.from(document.querySelectorAll("button")).find((x) => x.textContent.trim() === "进行中"); return b && b.className.includes("emerald"); })()`, "状态翻正");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "展开预览")`), "点不到展开预览");
+    await waitFor(cdp, `document.body.innerText.includes("项目：GUI 冒烟项目")`, "简报渲染");
+    assert(await cdp.eval<boolean>(`document.body.innerText.includes("[lumen-task:")`), "简报应带任务标记");
+    await cdp.shot("09-task-detail");
+  }, cdp);
+
+  // 10) 共享库：我的（清单 + 开启分享）→ 草稿 → 发布 → 共享 → 设备。
+  await step("共享库（发布流）", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.navLink("共享")`), "点不到「共享」");
+    await waitFor(cdp, `location.pathname === "/shares" && document.body.innerText.includes("greet")`, "我的清单");
+    assert(await cdp.eval<boolean>(`document.body.innerText.includes("codex-only")`), "清单里应有 codex-only");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickWithin("greet", "开启分享")`), "点不到 greet 的开启分享");
+    // 设备 60s 一轮取指令；页面自己每 8s 轮询草稿，这里轮到「发布」按钮出现为止。
+    await waitFor(
+      cdp,
+      `(() => { const b = Array.from(document.querySelectorAll("button")).find((x) => x.textContent.trim() === "发布"); return !!b; })()`,
+      "草稿就绪（发布按钮）",
+      150_000,
+    );
+    await cdp.shot("10-draft");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "发布")`), "点不到发布");
+    await waitFor(cdp, `document.body.innerText.includes("v1")`, "已发布（v1）");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "共享")`), "点不到共享 tab");
+    await waitFor(cdp, `document.body.innerText.includes("@Admin")`, "共享里看到 @Admin 的分享");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "设备")`), "点不到设备 tab");
+    await waitFor(cdp, `document.body.innerText.includes("在线") || document.body.innerText.includes("离线")`, "设备页");
+    await cdp.shot("10-shares");
+  }, cdp);
+
+  // 11) 本机页：状态总览（watcher 在跑）→ 对账装/卸（文件断言）→ hook 装/卸（文件断言）。
+  await step("本机页（对账与 hook）", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.navLink("本机")`), "点不到「本机」");
+    await waitFor(cdp, `location.pathname === "/local" && document.body.innerText.includes("状态总览")`, "本机页");
+    await waitFor(cdp, `document.body.innerText.includes("watcher 运行中")`, "状态总览显示采集运行中");
+    // 对账：保存并立即对账（本地 bare origin）
+    await cdp.eval(`(() => {
+      window.__e2e.setInput(document.getElementById("sync-repo"), ${JSON.stringify(join(work, "origin.git"))});
+      window.__e2e.setInput(document.getElementById("sync-ref"), "main");
+      return true;
+    })()`);
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "保存并立即对账")`), "点不到保存并立即对账");
+    await waitFor(cdp, `document.body.innerText.includes("新增：teamskill")`, "对账装上 teamskill", 60_000);
+    assert(existsSync(join(HOME, ".claude", "skills", "teamskill")), "junction 没落地");
+    await cdp.shot("11-local-sync");
+    // hook：给 Cursor 安装（假 home 里预建了 .cursor，检测为已检测）
+    assert(await cdp.eval<boolean>(`window.__e2e.clickWithin("cursor", "安装")`), "点不到 Cursor 安装");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认安装")`), "点不到确认安装");
+    await waitFor(cdp, `document.body.innerText.includes("已装 1 个工具")`, "hook 计数翻正", 30_000);
+    const hooksFile = join(HOME, ".cursor", "hooks.json");
+    assert(existsSync(hooksFile), "hooks.json 没写出来");
+    const hooksContent = readFileSync(hooksFile, "utf8");
+    assert(hooksContent.includes("hook ") && hooksContent.includes("--tool cursor"), "hooks.json 里没有 lumen 的 cursor 条目");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickWithin("cursor", "卸载")`), "点不到 Cursor 卸载");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认卸载")`), "点不到确认卸载");
+    await waitFor(cdp, `document.body.innerText.includes("未装任何工具")`, "hook 卸载回滚", 30_000);
+    // 卸载只摘 lumen 自己的条目；hooks.json 是该工具的共享文件，留空壳是正常语义。
+    const hooksAfter = existsSync(hooksFile) ? readFileSync(hooksFile, "utf8") : "";
+    assert(!hooksAfter.includes("--tool cursor"), "卸载后 hooks.json 里还有 cursor 条目");
+    // 关闭对账并卸载（两步确认）
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "关闭并卸载")`), "点不到关闭并卸载");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认关闭并卸载？")`), "点不到确认关闭并卸载");
+    await waitFor(
+      cdp,
+      `document.body.innerText.includes("已卸载") || document.body.innerText.includes("对账已关闭")`,
+      "对账关闭",
+      60_000,
+    );
+    assert(!existsSync(join(HOME, ".claude", "skills", "teamskill")), "关闭对账后 junction 应被卸掉");
+    await cdp.shot("11-local-off");
+  }, cdp);
+
+  // 12) 管理：建用户 + ACL 矩阵授权。
+  await step("管理（建用户与 ACL）", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.navLink("管理")`), "点不到「管理」");
+    await waitFor(cdp, `location.pathname === "/admin" && !!document.getElementById("new-username")`, "管理页");
+    await cdp.eval(`(() => {
+      window.__e2e.setInput(document.getElementById("new-username"), "guiuser");
+      window.__e2e.setInput(document.getElementById("new-password"), "GuiPass123");
+      document.querySelector("#new-username").closest("form").requestSubmit();
+      return true;
+    })()`);
+    await waitFor(cdp, `document.body.innerText.includes("guiuser")`, "新用户出现在表里");
+    await cdp.shot("12-admin-users");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "权限矩阵")`), "点不到权限矩阵 tab");
+    await waitFor(cdp, `document.body.innerText.includes("github.com/team/repo")`, "矩阵出现仓库");
+    assert(await cdp.eval<boolean>(`window.__e2e.aclCheckMemberRow(${JSON.stringify(memberUser)})`), "点不到 member×repo 的格子");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "保存")`), "点不到保存");
+    await waitFor(cdp, `document.body.innerText.includes("权限已保存")`, "授权保存");
+    await cdp.shot("12-admin-acl");
+  }, cdp);
+
+  // 12b) 主题切换：☀️ 翻 <html> 的 .light 类 + 写 settings.json（Node 断言文件），
+  // 走查亮色下的会话页，再切回深色。
+  await step("主题切换", async () => {
+    // 持久化是「发完不管」的 POST：点完立刻读是另一条连接上的 GET，服务端不保证
+    // 先处理 POST——必须轮询到持久化的值到位，不能断言一次读的结果。
+    const persistedIs = (want: string) =>
+      `(async () => { const r = await fetch("/api/ui-theme", { credentials: "include" }); return (await r.json()).theme === ${JSON.stringify(want)}; })()`;
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "☀️")`), "点不到主题按钮");
+    await waitFor(cdp, `document.documentElement.classList.contains("light")`, "亮色类挂上");
+    await waitFor(cdp, persistedIs("light"), "壳记住 light");
+    assert(existsSync(join(work, "cfg", "settings.json")), "settings.json 应存在");
+    assert(readFileSync(join(work, "cfg", "settings.json"), "utf8").includes(`"theme": "light"`), "settings.json 应记录 light");
+    const bodyBg = await cdp.eval<string>(`getComputedStyle(document.body).backgroundColor`);
+    assert(!bodyBg.includes("24, 24, 27"), `亮色下页面底色应翻浅，得到 ${bodyBg}`);
+    await cdp.shot("12b-theme-light");
+    // 亮色已持久化：整页重载后 <html> 从一开始就带着 .light（壳按 settings.json
+    // 预挂，首帧就是对的颜色，不闪深色）。DOMContentLoaded 时主脚本的同步段已经
+    // 跑完、异步读壳还没回来——那一刻类还在，就说明是页面自带的而不是之后补的。
+    const probe = (await cdp.send("Page.addScriptToEvaluateOnNewDocument", {
+      source: `document.addEventListener("DOMContentLoaded", () => { window.__e2eFirstTheme = document.documentElement.className; });`,
+    })) as { identifier: string };
+    await cdp.eval(`location.assign("/projects"); true`);
+    await waitFor(cdp, `${READY} && location.pathname === "/projects"`, "亮色下重载");
+    await cdp.send("Page.removeScriptToEvaluateOnNewDocument", { identifier: probe.identifier });
+    await injectHelpers(cdp);
+    assert((await cdp.eval<string>("window.__e2eFirstTheme")) === "light", "重载后首帧应已是亮色（壳预挂 .light）");
+    assert(await cdp.eval<boolean>(`document.documentElement.classList.contains("light")`), "重载后应仍是亮色");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "🌙")`), "点不到主题按钮");
+    await waitFor(cdp, `!document.documentElement.classList.contains("light")`, "切回深色");
+    await waitFor(cdp, persistedIs("dark"), "壳记住 dark");
+  }, cdp);
+
+  // 13) 注销：确认后由壳先停后台采集，再吊销会话 / 清凭据（不再有 409 需要人工
+  // 停采集再重试）。
+  await step("注销（先停采集 → 成功）", async () => {
+    // 「退出」要等登录态查询回来才渲染（上一步刚整页重载过）：等到它在再点。
+    await waitFor(cdp, `Array.from(document.querySelectorAll("button")).some((b) => b.textContent.trim() === "退出")`, "退出按钮出现");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "退出")`), "点不到退出");
+    await waitFor(cdp, `Array.from(document.querySelectorAll("button")).some((b) => b.textContent.trim() === "确认退出？")`, "确认态");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认退出？")`), "点不到确认退出");
+    // 停止采集可能要一两秒：等壳跳登录页（上限 30s，对应 watcher.Stop 的 20s）。
+    await waitFor(cdp, `${READY} && location.pathname === "/login"`, "退出后的登录页", 30_000);
+    await injectHelpers(cdp);
+    const me = await cdp.eval<number>(`window.__e2e.api("/api/me")`);
+    assert(me === 401, `退出后 /api/me 应 401，得到 ${me}`);
+    const stopped = await cdp.eval<boolean>(
+      `(async () => { const r = await fetch("/api/shell", { credentials: "include" }); const s = await r.json(); return s.watchRunning === false; })()`,
+    );
+    assert(stopped, "注销应把后台采集一起停掉");
+    await cdp.shot("13-logged-out");
+  }, cdp);
+
+  // 14) 成员二次登录：权限走查（有会话 / 有项目 / 无管理入口）。
+  await step("成员权限走查", async () => {
+    await cdp.eval(`(() => {
+      window.__e2e.setInput(document.getElementById("username"), ${JSON.stringify(memberUser)});
+      window.__e2e.setInput(document.getElementById("password"), ${JSON.stringify(memberPass)});
+      document.querySelector("form").requestSubmit();
+      return true;
+    })()`);
+    await waitFor(cdp, `${READY} && location.pathname !== "/login" && !document.body.innerText.includes("加载中")`, "成员的登录后页面");
+    await injectHelpers(cdp);
+    // 注销时若有并发请求先 401，登录页可能带 ?next=/projects（保留原页面）；先回
+    // 会话页再走查，不假设登录后一定是 "/"。
+    if ((await cdp.eval<string>("location.pathname")) !== "/") {
+      assert(await cdp.eval<boolean>(`window.__e2e.navLink("会话")`), "点不到会话");
+    }
+    await waitFor(cdp, `${READY} && location.pathname === "/" && !document.body.innerText.includes("加载中")`, "成员的会话页");
+    await injectHelpers(cdp);
+    // 仓库授权过 → 能看到 admin 采集的会话；没有管理入口。
+    await waitFor(cdp, `document.body.innerText.includes("gpt-5.2-codex")`, "成员能看到被授权的会话");
+    const noAdmin = await cdp.eval<boolean>(`!Array.from(document.querySelectorAll("a")).some((a) => a.textContent.trim() === "管理")`);
+    assert(noAdmin, "成员不应看到管理入口");
+    assert(await cdp.eval<boolean>(`window.__e2e.navLink("项目")`), "点不到项目");
+    await waitFor(cdp, `document.body.innerText.includes("GUI 冒烟项目")`, "成员看到项目");
+    await cdp.shot("14-member");
+  }, cdp);
+
+  // 15) 成员退出 + 全程无未捕获异常。
+  await step("成员退出与页面健康", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "退出")`), "点不到退出");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认退出？")`), "点不到确认退出");
+    await waitFor(cdp, `${READY} && location.pathname === "/login"`, "回到登录页", 30_000);
+    assert(cdp.exceptions.length === 0, `页面异常：\n${cdp.exceptions.join("\n")}`);
+    await cdp.shot("15-member-out");
+  }, cdp);
+
+  console.log(`截图：${shots}`);
+} catch (e) {
+  console.error(String(e));
+  code = 1;
+} finally {
+  try {
+    killWatchers(); // 兜底：e2e 中途失败时清掉本环境的 watcher
+  } catch {
+    // 收尾失败不该盖住真正的测试结果
+  }
+  killTree();
+}
+process.exit(code);

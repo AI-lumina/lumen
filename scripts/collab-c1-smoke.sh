@@ -5,6 +5,7 @@
 # 全部数据都在工作目录里。只起服务端，不起 watcher 与客户端，不读任何家目录，不碰 OS keyring。
 # 不影响别的 lumen-server（端口用 PORT，默认 3981）。末行输出 ok = 通过。
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/smoke-bin.sh" # LUMEN_PREBUILT：发行包验收时拷包里的二进制
 
 REPO="${1:?用法：bash collab-c1-smoke.sh <lumen 仓库目录> <工作目录>}"
 WORK="${2:?用法：bash collab-c1-smoke.sh <lumen 仓库目录> <工作目录>}"
@@ -18,7 +19,7 @@ mkdir -p "$WORK/data"
 # curl 是原生程序，读不了 msys 的 /tmp 这类虚拟路径：给它的文件路径用 Windows 写法。
 NWORK="$(cygpath -m "$WORK" 2>/dev/null || echo "$WORK")"
 cd "$REPO"
-go build -o "$WORK/lumen-server.exe" ./cmd/lumen-server
+build_bin "$WORK/lumen-server.exe" ./cmd/lumen-server
 
 # 起服务端。users 表是空的，预置的管理员就是 admin。
 LUMEN_SECRET=smoke LUMEN_DATA="$WORK/data" "$WORK/lumen-server.exe" -addr "127.0.0.1:$PORT" \

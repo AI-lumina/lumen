@@ -7,6 +7,7 @@
 # 不读真实家目录、不写真实 keyring（客户端用 LUMEN_TOKEN 兜底）、不碰 OS 单例锁。
 # 末行输出 ok = 通过。
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/smoke-bin.sh" # LUMEN_PREBUILT：发行包验收时拷包里的二进制
 
 REPO="${1:?用法：bash hook-capture-smoke.sh <lumen 仓库目录> <工作目录>}"
 WORK="${2:?用法：bash hook-capture-smoke.sh <lumen 仓库目录> <工作目录>}"
@@ -18,8 +19,8 @@ NWORK="$(cygpath -m "$WORK" 2>/dev/null || echo "$WORK")" # 原生 curl 读不�
 rm -rf "$WORK"
 mkdir -p "$WORK/data" "$WORK/home" "$WORK/cfg"
 cd "$REPO"
-go build -o "$WORK/lumen-server.exe" ./cmd/lumen-server
-go build -o "$WORK/lumen.exe" ./cmd/lumen
+build_bin "$WORK/lumen-server.exe" ./cmd/lumen-server
+build_bin "$WORK/lumen.exe" ./cmd/lumen
 
 # ---- 起隔离服务端（users 空 → 预置的 alice 是站点 admin）----
 LUMEN_SECRET=hooksmoke LUMEN_DATA="$WORK/data" "$WORK/lumen-server.exe" -addr "127.0.0.1:$PORT" \

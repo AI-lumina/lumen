@@ -25,7 +25,7 @@
 | 采集架构 | **纯 watcher 守护进程**（无任何 agent hook） | Codex 沙盒击穿 hook 的教训；Claude Code 插件 hook 可选保留场景仅剩 commit 链接注入，MVP 不做 |
 | 权限模型 | **白名单式逐人分配**（user × repo ACL） | 管理诉求：默认不可见，admin 分配后才可见；自己上传的永远自己可见；admin 全可见 |
 | 认证 | **GitHub OAuth（主）+ admin 创建账号密码（辅）**，CLI 统一 device flow | 双模式并存；`GITHUB_*` 不配置则纯密码模式可独立运行 |
-| Admin 引导 | **第一个完成登录的用户自动成为 admin** | users 表为空时判定；启动日志明确提示 |
+| Admin 引导 | **第一个完成登录的用户自动成为 admin** | users 表为空时判定；启动日志明确提示。**2026-12-07 实现订正**：产品没有自助注册入口，密码登录只核对已有用户——空库必须先用 `-seed-admin user:pass` 创建首个管理员（此时才自动给 admin 角色），启动横幅已改为提示这一点 |
 | 前端 | React 19 + Vite 纯 SPA + TanStack Query + shadcn/ui | transcript 详情渲染复杂度需要 React 级前端；embed 进服务端二进制 |
 
 ## 3. 总体架构
