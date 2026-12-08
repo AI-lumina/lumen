@@ -1,1 +1,62 @@
 @import "tailwindcss";
+
+/* 深色是默认主题。亮色主题的实现是「变量翻转」：Tailwind v4 的每个工具类
+   （bg-zinc-950、text-zinc-300、border-emerald-700……）最终引用 @theme 里的
+   CSS 变量，所以在 html.light 下把这些变量按色相重定义，所有组件的类名一个
+   都不用改。映射规则：界面作底/卡片用的深色阶 ↔ 亮色阶互换；彩色族（状态
+   语义）同色相、-300/-400 的浅字 ↔ -700/-600 的深字、-900/-950 的深底 ↔
+   -100/-50 的浅底。深浅成对的类（如 bg-zinc-100 + text-zinc-900 的主按钮）
+   一起翻转后对比度保持不变。 */
+
+html {
+  color-scheme: dark;
+}
+html.light {
+  color-scheme: light;
+
+  /* 中性色：页面底 #fafafa、卡片 #fff、边框浅灰、正文深灰。 */
+  --color-zinc-950: #fafafa;
+  --color-zinc-900: #ffffff;
+  --color-zinc-800: #e4e4e7;
+  --color-zinc-700: #d4d4d8;
+  --color-zinc-600: #a1a1aa;
+  --color-zinc-500: #71717a;
+  --color-zinc-400: #52525b;
+  --color-zinc-300: #3f3f46;
+  --color-zinc-200: #27272a;
+  --color-zinc-100: #18181b;
+
+  /* red：错误 / 删除。 */
+  --color-red-300: #b91c1c;
+  --color-red-400: #dc2626;
+  --color-red-700: #fca5a5;
+  --color-red-800: #fca5a5;
+  --color-red-900: #fee2e2;
+  --color-red-950: #fef2f2;
+
+  /* amber：警告 / 归档 / 缺密钥。 */
+  --color-amber-300: #b45309;
+  --color-amber-400: #d97706;
+  --color-amber-800: #fcd34d;
+  --color-amber-900: #fef3c7;
+  --color-amber-950: #fffbeb;
+
+  /* emerald：成功 / 进行中。 */
+  --color-emerald-300: #047857;
+  --color-emerald-400: #059669;
+  --color-emerald-700: #a7f3d0;
+  --color-emerald-800: #d1fae5;
+  --color-emerald-900: #ecfdf5;
+  --color-emerald-950: #ecfdf5;
+
+  /* sky：链接 / claude-code 徽标。 */
+  --color-sky-300: #0369a1;
+  --color-sky-400: #0284c7;
+  --color-sky-800: #e0f2fe;
+  --color-sky-950: #f0f9ff;
+
+  /* violet：ZCode 徽标。 */
+  --color-violet-300: #6d28d9;
+  --color-violet-800: #ede9fe;
+  --color-violet-950: #f5f3ff;
+}

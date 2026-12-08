@@ -4,7 +4,7 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="theme-color" content="#09090b">
-<title>lumen 本机控制台</title>
+<title>lumen 精简控制台</title>
 <style>
   :root { color-scheme: dark; }
   * { box-sizing: border-box; }
@@ -87,8 +87,13 @@
 </head>
 <body>
 <header>
-  <h1>lumen 本机控制台</h1>
-  <p class="sub">只监听 127.0.0.1 · 每个请求校验本机令牌 · 与 lumen CLI 同一条实现链</p>
+  <h1>lumen 精简控制台</h1>
+  <p class="sub">只监听本机回环 · 每个请求校验本机 Cookie · 与 lumen CLI 同一条实现链</p>
+  <div class="err" id="notice">
+    这个二进制里没有打包完整界面（前端还没构建），所以显示的是精简控制台：<br>
+    登录、看板、任务、会话等请用 <code>lumen ui</code> 的完整形态——重新编译前先
+    <code>cd web &amp;&amp; bun run build</code>。
+  </div>
 </header>
 <main>
   <section class="card" id="card-status">
@@ -137,6 +142,6 @@
     <div id="hooks-list"><p class="empty">加载中…</p></div>
   </section>
 </main>
-<script src="/assets/app.js?token=__LUMEN_TOKEN__"></script>
+<script src="/assets/app.js"></script>
 </body>
 </html>

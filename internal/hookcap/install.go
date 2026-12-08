@@ -81,11 +81,14 @@ const (
 	HookUnknownTool  HookState = "unknown-tool"  // 未装（工具不存在）——cmd 层按 Get 失败判定
 )
 
-// hookCmdMarker 识别 lumen 写入的 hook 命令：二进制名（lumen / lumen.exe，后随
-// 任意引号与 bash -lc 的转义）紧跟 ` hook ` 子命令。设计 §5.2 的「条目前缀标记」：
-// 卸载只删匹配它的条目，他人条目一字不动。要求 InstallOpts.LumenPath 的文件名
-// 以 lumen / lumen.exe 结尾（发行包的固定命名）。
-var hookCmdMarker = regexp.MustCompile(`lumen(?:\.exe)?[\\"']*\s+hook\s`)
+// hookCmdMarker 识别 lumen 写入的 hook 命令：二进制名以 lumen 开头（可带 -后缀
+// 变体，如桌面窗口构建的 lumen-wails.exe；发行包固定命名 lumen / lumen.exe），
+// 后随任意引号与 bash -lc 的转义，紧跟 ` hook ` 子命令。设计 §5.2 的「条目前缀
+// 标记」：卸载只删匹配它的条目，他人条目一字不动。
+//
+// 历史教训（2026-12-06 桌面 GUI 冒烟抓到）：标记原本只认 lumen / lumen.exe，
+// wails 构建装出来的条目自己认不出——状态永远「未安装」，卸载也删不掉。
+var hookCmdMarker = regexp.MustCompile(`lumen(?:-[\w.]+)?(?:\.exe)?[\\"']*\s+hook\s`)
 
 func isLumenCommand(cmd string) bool {
 	return hookCmdMarker.MatchString(cmd)

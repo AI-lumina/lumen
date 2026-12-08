@@ -21,3 +21,16 @@ func hideWindow(cmd *exec.Cmd) {
 func detachSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{CreationFlags: detachCreationFlags}
 }
+
+var procGetConsoleProcessList = syscall.NewLazyDLL("kernel32.dll").NewProc("GetConsoleProcessList")
+
+// launchedByDoubleClick 报告本进程的控制台是不是资源管理器双击时新建的：那种
+// 控制台里只有本进程一个；从终端里启动时，控制台里至少还有那个 shell。没有
+// 控制台（已被分离启动）也算「是」。桌面壳的无参数入口据此决定要不要转成分离
+// 启动，免得窗口旁边一直挂着一个空终端。
+//
+// GetConsoleProcessList(NULL, 0) 返回挂在当前控制台上的进程数。
+func launchedByDoubleClick() bool {
+	n, _, _ := procGetConsoleProcessList.Call(0, 0)
+	return n <= 1
+}

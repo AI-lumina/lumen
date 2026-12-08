@@ -1023,6 +1023,10 @@ func TestHookCommandMarker(t *testing.T) {
 		plainCommand(`/opt/lumen/lumen`, "Stop", "dsh"),
 		`C:\tools\lumen.exe hook Stop --tool zcode`, // zcode command+args 拼接形
 		`/opt/lumen/lumen hook session-start --tool hermes >/dev/null 2>&1 || true`,
+		// 桌面窗口构建的二进制名：lumen-wails.exe / lumen-wails（2026-12-06 抓到的缺口）
+		posixCommand(`C:\Users\x\AppData\Local\Programs\lumen\lumen-wails.exe`, "Stop", "cursor"),
+		cmdCommand(`C:\tools\lumen-wails.exe`, "Stop", "codex"),
+		plainCommand(`/opt/lumen/lumen-wails`, "Stop", "dsh"),
 	}
 	no := []string{
 		"echo hello hook world",

@@ -85,7 +85,7 @@ function DeviceBody() {
           </p>
           <Link
             to={`/login?next=${encodeURIComponent(backPath)}`}
-            className="inline-block rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:bg-white"
+            className="inline-block rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:brightness-110"
           >
             去登录
           </Link>
@@ -137,7 +137,7 @@ function DeviceBody() {
           <button
             onClick={() => act("approve")}
             disabled={!codeValid || busy}
-            className="flex-1 rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:bg-white disabled:opacity-40"
+            className="flex-1 rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:brightness-110 disabled:opacity-40"
           >
             批准
           </button>

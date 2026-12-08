@@ -59,6 +59,15 @@ func (s *LocalStore) preloadCommits() error {
 // Close 关闭底层连接。
 func (s *LocalStore) Close() error { return s.db.Close() }
 
+// Clear 清空采集状态（kv 表的全部行：文件指纹与 commit 去重）。同一个库里的其它
+// 表（安装账本）不动。
+func (s *LocalStore) Clear() error {
+	_, err := s.db.Exec(`DELETE FROM kv`)
+	// 进程内的 commit 缓存也要跟着清，否则同一个 LocalStore 还会把旧 sha 当成已上报。
+	s.commits = make(map[string]bool)
+	return err
+}
+
 // SetFingerprint 记录文件最近一次成功上传的指纹（upsert）。
 func (s *LocalStore) SetFingerprint(path, fp string) error {
 	_, err := s.db.Exec(`INSERT INTO kv (k, v) VALUES (?,?)

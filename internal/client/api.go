@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 	"time"
 )
@@ -111,6 +112,54 @@ func Logout(ctx context.Context, host, token string) error {
 	return doJSON(ctx, http.MethodPost, host, "/api/auth/logout", nil, token, &res)
 }
 
+// PasswordLogin 用用户名密码换取会话 token——网页登录走的同一个端点
+// （POST /api/auth/password/login），供桌面壳（lumen ui）的登录页使用：壳里
+// 登录成功后由调用方 SaveToken，与 `lumen login` 的设备码流程落到同一份凭据。
+// 凭据错误返回 *apiError{401, "invalid_credentials"}。
+func PasswordLogin(ctx context.Context, host, username, password string) (string, *UserInfo, error) {
+	var res struct {
+		Token string   `json:"token"`
+		User  UserInfo `json:"user"`
+	}
+	body := map[string]string{"username": username, "password": password}
+	if err := postJSON(ctx, host, "/api/auth/password/login", body, &res); err != nil {
+		return "", nil, err
+	}
+	if res.Token == "" {
+		return "", nil, fmt.Errorf("auth/password/login: empty token in response")
+	}
+	return res.Token, &res.User, nil
+}
+
+// ValidateHost 归一化并校验服务器地址：scheme 只能是 http / https（缺省补
+// http://），必须有主机名，不能带路径、查询串或用户信息。桌面壳的登录页把用户
+// 手填的地址交给它——密码会发往这个地址，形态不对要在发出去之前说清楚。
+func ValidateHost(host string) (string, error) {
+	raw := strings.TrimSpace(host)
+	if raw == "" {
+		return "", errors.New("服务器地址不能为空")
+	}
+	if i := strings.Index(raw, "://"); i >= 0 {
+		if scheme := strings.ToLower(raw[:i]); scheme != "http" && scheme != "https" {
+			return "", fmt.Errorf("服务器地址只支持 http / https，得到 %q", raw)
+		}
+		host = strings.ToLower(raw[:i]) + "://" + strings.TrimRight(raw[i+3:], "/")
+	} else {
+		host = "http://" + strings.TrimRight(raw, "/")
+	}
+	u, err := url.Parse(host)
+	if err != nil {
+		return "", fmt.Errorf("服务器地址无法解析：%q", raw)
+	}
+	if u.Hostname() == "" {
+		return "", fmt.Errorf("服务器地址缺少主机名：%q", raw)
+	}
+	if u.User != nil || (u.Path != "" && u.Path != "/") || u.RawQuery != "" || u.Fragment != "" {
+		return "", fmt.Errorf("服务器地址只能到主机与端口，不要带路径或其它部分，得到 %q", raw)
+	}
+	return host, nil
+}
+
 // apiError 是服务器返回的 {"error":"code"} 形态。
 type apiError struct {
 	Status int
@@ -122,6 +171,17 @@ func (e *apiError) Error() string {
 		return fmt.Sprintf("server: %d %s", e.Status, e.Code)
 	}
 	return fmt.Sprintf("server: status %d", e.Status)
+}
+
+// APIErrorStatus 把 doJSON 一族返回的错误还原成服务端的状态码与 error 码；不是
+// 服务端的 JSON 应答（网络错误、解码失败等）时 ok=false。桌面壳的登录入口靠它
+// 区分「凭据错了」与「连不上」。
+func APIErrorStatus(err error) (status int, code string, ok bool) {
+	var e *apiError
+	if errors.As(err, &e) {
+		return e.Status, e.Code, true
+	}
+	return 0, "", false
 }
 
 // postJSON 发送 JSON POST（无认证）并把响应解码到 out；非 2xx 返回 *apiError。

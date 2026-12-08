@@ -92,7 +92,9 @@ export default function Projects() {
       {pq.isLoading && <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>}
       {pq.error && (
         <p className="rounded-lg border border-red-900 bg-red-950/50 px-4 py-3 text-sm text-red-300">
-          项目列表加载失败，请刷新重试。
+          {pq.error instanceof ApiError && pq.error.code === "endpoint_missing"
+            ? "服务端版本过旧：缺少项目接口（/api/projects）。请先升级 lumen-server，再刷新。"
+            : "项目列表加载失败，请刷新重试。"}
         </p>
       )}
 

@@ -4,17 +4,95 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"lumen/internal/transcript"
 	"lumen/internal/transcript/zcode"
 	"lumen/internal/transcript/zcode/zcodetest"
 )
+
+// freeSingletonPort 占一个空闲端口后立刻释放，返回端口号：测试用它换掉真实的
+// 49731，绝不碰本机在跑的 watcher。
+func freeSingletonPort(t *testing.T) string {
+	t.Helper()
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	port := ln.Addr().(*net.TCPAddr).Port
+	_ = ln.Close()
+	return strconv.Itoa(port)
+}
+
+// 停止请求：watcher 跑起来后写状态目录里的 watch.stop，看门狗应在几百毫秒内让它
+// 退出（不必等 10s 的主循环间隔），退出时文件被清掉。
+func TestStopRequestExitsRun(t *testing.T) {
+	dir := t.TempDir()
+	t.Setenv("LUMEN_CONFIG_DIR", dir)
+	t.Setenv("LUMEN_SINGLETON_PORT", freeSingletonPort(t))
+	for _, d := range []string{"codex", "claude", "zcode"} {
+		if err := os.MkdirAll(filepath.Join(dir, d), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	done := make(chan error, 1)
+	go func() {
+		done <- Run(context.Background(), Config{
+			ServerURL: "http://127.0.0.1:1", // 不会真的联网：目录里没有会话文件
+			Token:     "tok",
+			CodexDir:  filepath.Join(dir, "codex"),
+			ClaudeDir: filepath.Join(dir, "claude"),
+			ZcodeDir:  filepath.Join(dir, "zcode"),
+			Interval:  time.Hour,
+			Quiet:     true,
+		})
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !Running() {
+		if time.Now().After(deadline) {
+			t.Fatal("watcher 没有在 5 秒内起来")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	if err := RequestStop(); err != nil {
+		t.Fatalf("RequestStop: %v", err)
+	}
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Fatalf("Run 返回错误：%v", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("停止请求后 watcher 3 秒内没有退出")
+	}
+	if Running() {
+		t.Fatal("watcher 退出后单例锁端口仍可连")
+	}
+	if _, err := os.Stat(filepath.Join(dir, stopFileName)); !os.IsNotExist(err) {
+		t.Fatalf("停止请求文件应被清掉，stat = %v", err)
+	}
+}
+
+// 没有 watcher 时 Stop 立即返回 nil（不写文件、不等待）。
+func TestStopWithoutWatcher(t *testing.T) {
+	t.Setenv("LUMEN_CONFIG_DIR", t.TempDir())
+	t.Setenv("LUMEN_SINGLETON_PORT", freeSingletonPort(t))
+	start := time.Now()
+	if err := Stop(time.Second); err != nil {
+		t.Fatalf("Stop: %v", err)
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("没有 watcher 时 Stop 不该等待，用了 %s", elapsed)
+	}
+}
 
 // commit-track 的 transcript_id 必须与上传体（/api/ingest）里的会话 id 一致：
 // 服务端按它回链 transcript 行。文件名推断的 f.SessionID 在 codex 无

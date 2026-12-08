@@ -1,20 +1,22 @@
-// cmdUi 实现 `lumen ui`：本机图形控制台（设计
-// docs/superpowers/specs/2026-12-04-lumen-ui-console-design.md）。
+// cmdUi 实现 `lumen ui`：完整的 lumen 客户端——登录与登录后的全部业务都在壳里
+// 完成，不走服务器网页（设计
+// docs/superpowers/specs/2026-12-05-lumen-desktop-shell-design.md）。
 //
 //	lumen ui [--addr 127.0.0.1:0] [--no-open] [--browser]
 //
-// 两种形态由构建标签决定（presentUI 按标签二选一）：
+// 壳 = 本机界面服务（internal/uiconsole：同一份 React 界面 + 设备侧端点 + 到服务器
+// 的代理）+ 一个呈现它的窗口。两种形态由构建标签决定（presentUI 按标签二选一）：
 //
-//   - 默认构建：浏览器模式——只绑回环的本地 HTTP 控制台（随机空闲端口），
-//     打印并自动打开带令牌的 URL（Edge/Chrome --app 独立窗口，否则系统默认
-//     浏览器），Ctrl+C 退出；
-//   - -tags wails：桌面窗口 + 系统托盘——控制台 Handler 直接挂进 Wails 的
-//     资产管线（不经 TCP、无令牌），窗口关闭即退出本进程（watcher 不受影响）；
-//     --browser 回到浏览器模式（调试与降级口）。
+//   - 默认构建：浏览器模式——本机界面服务（回环 + 随机令牌）就绪后，打印入口 URL
+//     并自动打开（Edge/Chrome --app 独立窗口，否则系统默认浏览器），Ctrl+C 退出；
+//   - -tags wails：桌面窗口 + 系统托盘——同一个本机界面服务，Wails 窗口直接导航
+//     到入口 URL；窗口关闭即退出本进程（watcher 不受影响）；--browser 回到浏览器
+//     模式（调试与降级口）。
 //
 // LUMEN_UI_ADDR / LUMEN_UI_NO_OPEN 环境变量是同一件事的覆盖口（冒烟与测试用）。
-// 它不新增写入口：hook 动作 = hookcap.Install/Remove、sync 动作 =
-// client.Settings + reconcile.Reconciler——与 CLI 完全同一实现链。
+// 壳不新增写入口：hook 动作 = hookcap.Install/Remove、sync 动作 =
+// client.Settings + reconcile.Reconciler、登录 / 注销 = client 的同一组函数——
+// 与 CLI 完全同一实现链。
 package main
 
 import (
@@ -29,6 +31,7 @@ import (
 	"runtime"
 	"strings"
 	"syscall"
+	"time"
 
 	"lumen/internal/agentcfg"
 	"lumen/internal/client"
@@ -36,6 +39,11 @@ import (
 	"lumen/internal/uiconsole"
 	"lumen/internal/watcher"
 )
+
+// uiDefaultHostEnv 是登录页「服务器地址」预填值的覆盖口：无参数入口带了 `--host`
+// （lumen.exe --host <服务器>）时写进环境，分离启动的子进程经环境继承（它是新
+// 进程，进程内变量带不过去）。快捷方式可以借此统一指定团队服务器，免得成员手填。
+const uiDefaultHostEnv = "LUMEN_UI_DEFAULT_HOST"
 
 func cmdUi(args []string) error {
 	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
@@ -95,38 +103,68 @@ func cmdUi(args []string) error {
 		SaveSettings: func(s *client.Settings) error { return s.Save() },
 		LoadAuth:     client.LoadAuth,
 		Me:           client.Me,
-		OpenBrowser: func(url string) {
-			fmt.Printf("lumen 控制台：%s（Ctrl+C 退出）\n", url)
+		// 壳内登录 / 注销：与 `lumen login` / `lumen logout` 同一组函数。
+		DefaultHost: func() string {
+			if v := strings.TrimSpace(os.Getenv(uiDefaultHostEnv)); v != "" {
+				return v
+			}
+			return client.DefaultServerURL()
+		},
+		Login:           client.PasswordLogin,
+		SaveAuth:        client.SaveToken,
+		Logout:          client.Logout,
+		ClearAuth:       client.ClearAuth,
+		ClearLocalState: watcher.ClearLocalState,
+		// 注销前先停后台采集：它内存里握着凭据，停稳后才能清本机登录态。
+		StopWatcher: func() error { return watcher.Stop(20 * time.Second) },
+		// 壳内登录成功后拉起后台采集（打开界面时下面还会试一次）。
+		StartWatcher: func() error {
+			_, err := ensureWatcher()
+			return err
+		},
+		OnReady: func(url string) {
+			fmt.Printf("lumen：%s（Ctrl+C 退出）\n", url)
 			if !*noOpen {
 				openBrowserConsole(url)
 			}
 		},
-		URLFile: filepath.Join(stateDir, "ui", "url.txt"),
 	}
 
-	// 后台分离启动：派生独立子进程（无控制台）后本终端立即释放。
-	// wails 构建的子进程直接开桌面窗口；浏览器模式保持前台（--detach 不生效）。
+	// 后台分离启动：派生独立子进程（无控制台）后本进程立即退出。桌面窗口构建的
+	// 子进程直接开窗口 + 托盘；默认构建的子进程照样开浏览器。子进程的参数按解析后
+	// 的值重新拼（不能照搬 os.Args：无参数入口进来时命令行里根本没有 ui 子命令）。
 	if *detach && !*detachChild && !*browser {
 		exe, err := os.Executable()
 		if err != nil {
 			return err
 		}
-		child := exec.Command(exe, append(os.Args[1:], "--detach-child")...)
+		childArgs := []string{"ui", "--detach-child"}
+		if *addr != envDefault("LUMEN_UI_ADDR", "127.0.0.1:0") {
+			childArgs = append(childArgs, "--addr", *addr)
+		}
+		if *noOpen {
+			childArgs = append(childArgs, "--no-open")
+		}
+		child := exec.Command(exe, childArgs...)
 		child.SysProcAttr = detachSysProcAttr()
 		if err := child.Start(); err != nil {
 			return fmt.Errorf("后台启动失败：%v（改用 lumen ui --browser 前台运行）", err)
 		}
-		fmt.Printf("lumen 控制台已在后台启动；地址：%s\n", *addr)
+		fmt.Println("lumen 已在后台启动。")
 		return nil
 	}
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// 打开客户端就保证采集在跑（已登录时）；未登录时登录成功会再调一次。
+	if _, err := ensureWatcher(); err != nil {
+		fmt.Fprintln(os.Stderr, "lumen:", err)
+	}
 	return presentUI(ctx, opts, *browser, *detachChild)
 }
 
 // runBrowserConsole 是浏览器模式的共同路径（默认构建的唯一形态、wails 构建
-// 的 --browser 降级口）：回环 + 随机令牌 + OpenBrowser 钩子，阻塞到 ctx 取消
+// 的 --browser 降级口）：回环 + 随机令牌 + OnReady 钩子，阻塞到 ctx 取消
 // （Ctrl+C）。
 func runBrowserConsole(ctx context.Context, opts uiconsole.Opts) error {
 	_, err := uiconsole.New(opts).Run(ctx)

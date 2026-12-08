@@ -24,6 +24,17 @@ import (
 // 单例锁端口（status 命令也用它探测 watcher 是否在跑）。
 const SingletonAddr = "127.0.0.1:49731"
 
+// SingletonProbeAddr 返回单例锁的地址：LUMEN_SINGLETON_PORT 覆盖（127.0.0.1:<端口>），
+// 未设时是默认地址。锁的监听与「watcher 是否在跑」的探测必须用同一个函数——两侧
+// 各写一遍就会出现「锁换了端口、探测还在拨默认端口」的错位（2026-12-05 全链路
+// 冒烟抓到过：status 探测到了机器上真实 watcher 的 49731）。
+func SingletonProbeAddr() string {
+	if p := strings.TrimSpace(os.Getenv("LUMEN_SINGLETON_PORT")); p != "" {
+		return "127.0.0.1:" + p
+	}
+	return SingletonAddr
+}
+
 const (
 	defaultInterval = 10 * time.Second // 主循环轮询间隔（spec §5.1）
 	discoverLimit   = 200              // 每来源 mtime 倒序截断；--backfill 时不限
@@ -32,6 +43,10 @@ const (
 	backoffBase     = 10 * time.Second // 连续失败退避起点
 	backoffCap      = 60 * time.Second
 	stateDBName     = "state.db" // 指纹 + commit sha 本地状态库
+	// stopFileName 是「停止采集」的请求文件（放在状态目录）：注销登录前写入，
+	// watcher 的看门狗每 200ms 检查一次。用文件而不是信号 / 进程名：watcher 与
+	// 界面进程同名（都是 lumen.exe），Windows 上没法只杀它。
+	stopFileName = "watch.stop"
 )
 
 // Config 是 watcher 主循环的运行配置。Token 为空时拒绝启动（登录由 CLI 层保证）。
@@ -82,18 +97,31 @@ func Run(ctx context.Context, cfg Config) error {
 		return err
 	}
 
+	// 停止请求：状态目录里的一个小文件（见 stopFileName）。先清掉上一轮可能留下的
+	// 陈旧请求；拿到单例锁之后再启动看门狗——「探测到 watcher 在跑」与「能写停止
+	// 请求」于是处在同一个时刻之后，不会互相错过。
+	dir, err := stateDir()
+	if err != nil {
+		return err
+	}
+	stopPath := filepath.Join(dir, stopFileName)
+	_ = os.Remove(stopPath)
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	// 单例锁：同一台机器只允许一个 watcher。LUMEN_SINGLETON_PORT 可换端口——
 	// 冒烟与多实例测试的隔离手段（与 LUMEN_CONFIG_DIR 同一风格），生产不该设。
-	singletonAddr := SingletonAddr
-	if p := strings.TrimSpace(os.Getenv("LUMEN_SINGLETON_PORT")); p != "" {
-		singletonAddr = "127.0.0.1:" + p
-	}
+	singletonAddr := SingletonProbeAddr()
 	listener, err := net.Listen("tcp", singletonAddr)
 	if err != nil {
 		cfg.logf("lumen watcher already running (port %s busy), exiting", singletonAddr)
 		return nil
 	}
-	defer listener.Close()
+	defer func() {
+		_ = os.Remove(stopPath)
+		_ = listener.Close()
+	}()
+	go watchStopRequest(ctx, cancel, stopPath)
 
 	store, err := openStateStore()
 	if err != nil {
@@ -144,6 +172,71 @@ func Run(ctx context.Context, cfg Config) error {
 		case <-time.After(sleep):
 		}
 	}
+}
+
+// watchStopRequest 是停止请求的看门狗：文件出现即取消 watcher 的上下文。
+// 200ms 一次——注销登录最多等这么久，比主循环 10s 的轮询间隔快得多；代价只是
+// 一个很小的 stat。文件由 watcher 自己删（退出时 defer 再删一次，覆盖普通退出）。
+func watchStopRequest(ctx context.Context, cancel context.CancelFunc, path string) {
+	t := time.NewTicker(200 * time.Millisecond)
+	defer t.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-t.C:
+			if _, err := os.Stat(path); err == nil {
+				_ = os.Remove(path)
+				cancel()
+				return
+			}
+		}
+	}
+}
+
+// Running 报告是否有 watcher 在跑：单例锁端口能连上即是。与 probe 用同一个
+// SingletonProbeAddr（LUMEN_SINGLETON_PORT 可换，测试 / 多实例隔离）。
+func Running() bool {
+	conn, err := net.DialTimeout("tcp", SingletonProbeAddr(), 500*time.Millisecond)
+	if err != nil {
+		return false
+	}
+	_ = conn.Close()
+	return true
+}
+
+// RequestStop 请正在运行的 watcher 尽快退出：在状态目录写停止请求文件。
+// 不在运行时调用会留下一个文件，watcher 下次启动时在拿单例锁之前清掉，不会
+// 误停新进程；因此调用方应先确认 Running()（Stop 已做这个检查）。
+func RequestStop() error {
+	dir, err := stateDir()
+	if err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, stopFileName), []byte("stop\n"), 0o644)
+}
+
+// Stop 在 timeout 内停止正在运行的 watcher（先写请求文件，再轮询单例锁端口）。
+// 没有 watcher 在跑时立即返回 nil。超时说明对面是不认停止文件的旧版本——
+// 这种情况只能重装 / 重启客户端进程后重试。
+func Stop(timeout time.Duration) error {
+	if !Running() {
+		return nil
+	}
+	if err := RequestStop(); err != nil {
+		return fmt.Errorf("请求停止后台采集失败：%w", err)
+	}
+	deadline := time.Now().Add(timeout)
+	for Running() {
+		if time.Now().After(deadline) {
+			return errors.New("后台采集未在限定时间内停止（可能是旧版 watcher；重启客户端后再试）")
+		}
+		time.Sleep(200 * time.Millisecond)
+	}
+	return nil
 }
 
 // startShareLoop 在需要时启动分享循环。它跑在独立的 goroutine 里，只走 SQL 与
@@ -413,22 +506,29 @@ func openStateStore() (*LocalStore, error) {
 	return Open(filepath.Join(dir, stateDBName))
 }
 
-// ClearLocalState 删除本机采集状态库（指纹 + commit 去重，含 WAL 旁路文件）。
+// ClearLocalState 清空本机采集状态（kv 表：文件指纹 + commit 去重）。
 // 供 lumen logout 使用：登录身份变了，指纹属于旧身份，保留会让新账号
 // "看不到任何上传"；清掉后下一轮按新账号重新采集（全量历史用 --backfill）。
-// 幂等：文件不存在不报错。
+//
+// 只清 kv 表，不删文件：state.db 里还有安装账本（installed 表，skill / MCP 的
+// 记账）——「本机装了什么」与登录的是谁无关，删了会让卸载找不到记录；而且
+// lumen ui 自己就开着这个库（Windows 下删正在使用的文件会失败）。库不存在视为
+// 成功（幂等）。
 func ClearLocalState() error {
 	dir, err := stateDir()
 	if err != nil {
 		return err
 	}
-	var firstErr error
-	for _, name := range []string{stateDBName, stateDBName + "-wal", stateDBName + "-shm"} {
-		if err := os.Remove(filepath.Join(dir, name)); err != nil && !errors.Is(err, os.ErrNotExist) && firstErr == nil {
-			firstErr = err
-		}
+	path := filepath.Join(dir, stateDBName)
+	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) {
+		return nil
 	}
-	return firstErr
+	store, err := Open(path)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+	return store.Clear()
 }
 
 // StateDir 返回客户端状态目录（state.db 与 library/ 的父目录）。

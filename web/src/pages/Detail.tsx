@@ -12,7 +12,7 @@ import { formatCost, formatDateTime, formatTokens } from "../lib/format";
 
 function HeaderMeta({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div>
+    <div className="min-w-0">
       <p className="text-[10px] uppercase tracking-wider text-zinc-600">{label}</p>
       <div className="mt-0.5 text-xs text-zinc-300">{children}</div>
     </div>
@@ -79,7 +79,9 @@ export default function Detail() {
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <HeaderMeta label="仓库">
             {git?.repo ? (
-              <span className="truncate font-mono">
+              // truncate 必须落在块级元素上：行内 span 上 overflow 不生效，长仓库名会
+              // 直接压到右边的「Tokens」格上。
+              <span className="block truncate font-mono">
                 {git.repo}
                 {git.branch ? <span className="text-zinc-500">:{git.branch}</span> : null}
               </span>

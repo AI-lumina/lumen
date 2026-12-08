@@ -2,11 +2,17 @@
 // 登录态来自 useQuery(["me"])，与各页共用同一份缓存；未登录时只藏退出与管理。
 // children 允许页面把自己的筛选控件放进同一行右侧（例如 List 的搜索与仓库筛选）。
 // 「共享」与「设备」都落在 /shares（设备是它的 tab），高亮按 search 参数区分。
+// 桌面壳（lumen ui）里多一个「本机」入口（这台设备自己的状态与动作），退出改走壳的
+// 注销端点（= lumen logout，所以要点两下确认）。
 
+import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
-import { apiPost, fetchMe } from "../api";
+import { apiPost, ApiError, fetchMe } from "../api";
+import ConfirmButton from "./ConfirmButton";
+import { inShell, SHELL_LOGOUT_PATH } from "../shell";
+import { appliedTheme, loadTheme, setTheme, type Theme } from "../theme";
 
 const itemCls = (active: boolean) =>
   `rounded-md px-2.5 py-1.5 text-sm transition-colors ${
@@ -15,24 +21,59 @@ const itemCls = (active: boolean) =>
       : "border border-zinc-700 text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
   }`;
 
+const logoutCls =
+  "rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100";
+const logoutConfirmCls =
+  "rounded-md border border-red-700 bg-red-950/40 px-2.5 py-1.5 text-sm text-red-300 transition-colors hover:border-red-500";
+
 export default function TopNav({ children }: { children?: ReactNode }) {
   const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const location = useLocation();
+  const [logoutErr, setLogoutErr] = useState<string | null>(null);
+  const [loggingOut, setLoggingOut] = useState(false);
+
+  // 主题切换：按钮即时翻转 <html> 的 .light 类；桌面壳里同时写 settings.json
+  // （跨启动记忆，loadTheme 在应用启动时已应用过一次），网页形态只在标签页内记住。
+  const [theme, setThemeState] = useState<Theme>(appliedTheme());
+  useEffect(() => {
+    void loadTheme().then(setThemeState);
+  }, []);
+  function toggleTheme() {
+    const next: Theme = theme === "dark" ? "light" : "dark";
+    setTheme(next);
+    setThemeState(next);
+  }
 
   // /shares 页内按 ?tab= 区分「共享」与「设备」的选中态。
   const onShares = location.pathname === "/shares";
   const devicesActive = onShares && location.search.includes("tab=devices");
 
-  // 退出登录：服务端吊销会话 → 清空缓存（避免下一个用户看到残留渲染）→ 回登录页。
+  // 退出登录：先停后台采集（壳内），再吊销会话 → 清空缓存（避免下一个用户看到
+  // 残留渲染）→ 回登录页。停止采集可能要一两秒（最多 20s 超时），期间按钮禁用并
+  // 就地显示进度；409 只会在停止失败时出现，把原因显示出来、不动任何东西。
   async function onLogout() {
+    setLogoutErr(null);
+    setLoggingOut(true);
     try {
-      await apiPost("/api/auth/logout");
-    } catch {
+      await apiPost(inShell ? SHELL_LOGOUT_PATH : "/api/auth/logout");
+    } catch (err) {
+      if (inShell && err instanceof ApiError && err.code === "watcher_running") {
+        setLogoutErr(err.humanMessage || "后台采集未能停止，请稍后重试");
+        setLoggingOut(false);
+        return;
+      }
       // 会话已失效（401 会跳登录页）也继续清理本地状态
     }
+    setLoggingOut(false);
     queryClient.clear();
+    if (inShell) {
+      // 整页重载：壳的登录页要回到未登录形态（服务器地址、内置默认值的预填都在
+      // 页面加载时决定），模块里的状态一并清零。
+      window.location.replace("/login");
+      return;
+    }
     navigate("/login", { replace: true });
   }
 
@@ -56,6 +97,11 @@ export default function TopNav({ children }: { children?: ReactNode }) {
         <Link to="/shares?tab=devices" className={itemCls(devicesActive)}>
           设备
         </Link>
+        {inShell && (
+          <NavLink to="/local" className={({ isActive }) => itemCls(isActive)}>
+            本机
+          </NavLink>
+        )}
         {isAdmin && (
           <NavLink to="/admin" className={({ isActive }) => itemCls(isActive)}>
             管理
@@ -64,16 +110,44 @@ export default function TopNav({ children }: { children?: ReactNode }) {
       </nav>
       <div className="ml-auto flex flex-wrap items-center gap-2">
         {children}
-        {meQ.data?.user && (
-          <button
-            type="button"
-            onClick={onLogout}
-            title={`退出 ${meQ.data.user.username}`}
-            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-          >
-            退出
-          </button>
+        {loggingOut && (
+          <span className="text-xs text-zinc-400">正在停止后台采集并退出…</span>
         )}
+        {logoutErr && (
+          <span title={logoutErr} className="max-w-64 truncate text-xs text-red-400">
+            {logoutErr}
+          </span>
+        )}
+        <button
+          type="button"
+          onClick={toggleTheme}
+          title={theme === "dark" ? "切换到亮色主题" : "切换到深色主题"}
+          className="rounded-md border border-zinc-700 px-2 py-1.5 text-sm leading-none text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
+        >
+          {theme === "dark" ? "☀️" : "🌙"}
+        </button>
+        {meQ.data?.user &&
+          (inShell ? (
+            <ConfirmButton
+              onConfirm={onLogout}
+              confirmLabel="确认退出？"
+              confirmClassName={logoutConfirmCls}
+              className={logoutCls}
+              disabled={loggingOut}
+              title={`退出 ${meQ.data.user.username}（先停后台采集，再清这台设备的登录态与采集指纹）`}
+            >
+              退出
+            </ConfirmButton>
+          ) : (
+            <button
+              type="button"
+              onClick={onLogout}
+              title={`退出 ${meQ.data.user.username}`}
+              className={logoutCls}
+            >
+              退出
+            </button>
+          ))}
       </div>
     </div>
   );

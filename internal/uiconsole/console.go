@@ -1,17 +1,24 @@
-// Package uiconsole 是 `lumen ui` 的本机图形控制台（设计
-// docs/superpowers/specs/2026-12-04-lumen-ui-console-design.md）：一个只绑
-// 127.0.0.1 的本地 HTTP 控制台 + 自动打开系统浏览器，给设备侧常用功能
-// （状态总览、团队仓库对账、hook 采集）一张图形表皮。
+// Package uiconsole 是 `lumen ui` 背后的本机界面服务（设计
+// docs/superpowers/specs/2026-12-05-lumen-desktop-shell-design.md）：登录与登录后
+// 的全部业务都在桌面壳里完成，用户不需要打开服务器网页。
 //
-// 安全模型：只绑回环；启动生成 128-bit 随机令牌，页面与每个 /api/ 端点都校验
-// 令牌（查询参数 ?token= 或 X-Lumen-Token 头），失败一律 404——不给本机其它
-// 进程与浏览器跨源探测任何 oracle。桌面窗口模式（-tags wails，Run 换成
-// Handler）例外：页面经 Wails 的 webview 内部管线直达，不经 TCP，令牌校验按
-// Opts.AllowNoToken 整体跳过。
+//   - 页面：**同一份 React 界面**（internal/webdist，与服务端共用）；前端没构建进
+//     二进制时回退到包内的精简控制台（console.html / console.js）；
+//   - 本机端点：状态总览、团队仓库对账、hook 采集——与 CLI 同一条实现链；
+//   - 壳内登录 / 注销：与 `lumen login` / `lumen logout` 落到同一份凭据；
+//   - 其余 /api/…：代理到服务器，带上本机凭据——图片、附件下载这类「导航型」请求
+//     因此天然可用，React 的请求层不用改。
+//
+// 安全模型（设计 §4）：只绑回环；每次启动生成 128-bit 随机令牌与随机主机名
+// lumen-<hex>.localhost；入口 URL 带一次令牌，换成 HttpOnly + SameSite=Strict 的
+// Cookie；请求的 Host 必须恰好是本次的主机名；接口请求缺凭据一律 404。页面与静态
+// 资源不校验（它们本来就是在服务器上公开的东西，不含秘密）。随机主机名不是花活：
+// Cookie 不按端口隔离，绑在 127.0.0.1 上时本机任何端口上的网页都读得到这枚 Cookie。
 //
 // 控制台不新增写入口：hook 动作走 hookcap.Install/Remove（与 `lumen hooks`
 // 同一实现），sync 动作走 client.Settings 与 reconcile.Reconciler（与
-// `lumen sync` 同一实现），全部依赖经 Opts 注入，测试不碰真实环境。
+// `lumen sync` 同一实现），登录 / 注销走 client 的同一组函数，全部依赖经 Opts
+// 注入，测试不碰真实环境。
 package uiconsole
 
 import (
@@ -38,6 +45,7 @@ import (
 	"lumen/internal/library"
 	"lumen/internal/reconcile"
 	"lumen/internal/watcher"
+	"lumen/internal/webdist"
 )
 
 //go:embed console.html
@@ -45,6 +53,15 @@ var consoleHTML string
 
 //go:embed console.js
 var consoleJS string
+
+// cookieName 是入口令牌换来的 Cookie（HttpOnly，JS 读不到）。
+const cookieName = "lumen_ui"
+
+// shellSessionHeader 标记「这是壳的门卫掩蔽 404」：壳重启换令牌 / 主机名后，旧
+// 页面的接口请求会被掩蔽成 404，界面据此跳 /expired。上游（服务端）自己的 404
+// 不带这个头——否则「服务端缺接口（客户端与服务端版本不一致）」会被误判成壳会话
+// 失效（2026-12-08 真实踩过：旧服务端没有 /api/projects、/api/agents）。
+const shellSessionHeader = "X-Lumen-Shell-Session"
 
 // Opts 全部注入：生产由 cmd 层给真实值，测试给临时目录。
 type Opts struct {
@@ -69,39 +86,62 @@ type Opts struct {
 	LoadSettings func() (*client.Settings, error)
 	SaveSettings func(*client.Settings) error
 
-	// LoadAuth 读登录态；错误（含 ErrNoToken）按未登录处理。
+	// LoadAuth 读登录态（代理与本机端点都用它）；错误（含 ErrNoToken）按未登录处理。
 	LoadAuth func() (host, token string, err error)
 	// Me 用 token 查用户；失败按未登录显示（不阻塞状态页的其他区块）。
 	Me func(ctx context.Context, host, token string) (*client.UserInfo, error)
 
-	// OpenBrowser 在监听就绪后被调一次，参数是带令牌的完整 URL。cmd 层在此打印
-	// URL 并拉起系统浏览器；nil 表示什么都不做（测试）。
-	OpenBrowser func(url string)
+	// ── 壳内登录 / 注销（与 `lumen login` / `lumen logout` 同一组函数）──
+	// 这几项没有缺省值：碰凭据的路径必须由 cmd 层显式接上，测试里漏注入只会得到
+	// 「未配置」，绝不会落到真实 keyring 上。
 
-	// URLFile 非空时，监听就绪后把带令牌的完整 URL 写到该文件（后台分离启动时
-	// 父进程已退出，这是取回地址的通道）。写失败不影响服务。
-	URLFile string
+	// DefaultHost 是登录页「服务器地址」的预填值（全新机器还没配过服务器时用它）。
+	DefaultHost func() string
+	// Login 用用户名密码向服务器换 token（client.PasswordLogin）。
+	Login func(ctx context.Context, host, username, password string) (string, *client.UserInfo, error)
+	// SaveAuth 落盘登录态（client.SaveToken：token 进 keyring，地址进 server.json）。
+	SaveAuth func(host, token string) error
+	// Logout 吊销服务端会话（client.Logout）；尽力而为，失败不阻塞后续清理。
+	Logout func(ctx context.Context, host, token string) error
+	// ClearAuth 清本机凭据（client.ClearAuth）。
+	ClearAuth func(host string) error
+	// ClearLocalState 清采集指纹（watcher.ClearLocalState）。
+	ClearLocalState func() error
+	// WatcherRunning 报告后台 watcher 是否在跑（注销前据此决定是否先停采集）；
+	// nil 用单例锁端口探测。
+	WatcherRunning func() bool
+	// StopWatcher 请后台采集退出并等它停稳（注销前调用）；nil 表示没有停止通道，
+	// 此时 API 保持旧的「409 watcher_running」口径。
+	StopWatcher func() error
+	// StartWatcher 在壳内登录成功后拉起后台采集（已登录打开界面时 cmd 层也会调，
+	// 见 cmd/lumen 的 ensureWatcher）；失败只记日志，不影响登录本身。nil 表示不拉起。
+	StartWatcher func() error
 
-	// AllowNoToken 跳过令牌校验，只给桌面窗口模式用（-tags wails）：页面经
-	// Wails 的 webview 内部管线直达 Handler，不经 TCP 监听，窗口外的进程没有
-	// 这条通道，无跨源风险。浏览器模式必须保持 false（false 是零值，缺省即令牌
-	// 校验开着）。
-	AllowNoToken bool
+	// OnReady 在监听就绪后被调一次，参数是带一次性令牌的入口 URL。cmd 层在此打印
+	// URL、拉起浏览器，或让桌面窗口导航过去；nil 表示什么都不做（测试）。
+	OnReady func(url string)
 
 	// Now 当前时间；nil 用 time.Now（预留：结果展示的时间戳经 Result.At 落盘，
 	// 这里留给将来页面要的服务端时间）。
 	Now func() time.Time
 }
 
-// Console 是控制台实例。Run 一次；syncMu 串行化对账类动作（双击防抖，也让
-// 「立即对账」与「关闭并卸载」互斥）。
+// Console 是本机界面服务的实例。Start 一次；syncMu 串行化对账类动作（双击防抖，
+// 也让「立即对账」与「关闭并卸载」互斥）。
 type Console struct {
-	opts   Opts
-	token  string
-	syncMu sync.Mutex
+	opts     Opts
+	token    string
+	hostPort string // lumen-<hex>.localhost:<port>：请求的 Host 必须与它相等
+	local    map[string]localEndpoint
+	proxy    http.Handler
+	static   staticAssets
+	syncMu   sync.Mutex
+
+	srv  *http.Server
+	done chan error
 }
 
-// New 建控制台并补默认值（不绑定端口；绑定在 Run）。
+// New 建实例并补默认值（不绑定端口；绑定在 Start）。
 func New(opts Opts) *Console {
 	if opts.LookupEnv == nil {
 		opts.LookupEnv = os.Getenv
@@ -109,72 +149,134 @@ func New(opts Opts) *Console {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
-	return &Console{opts: opts}
+	c := &Console{opts: opts, done: make(chan error, 1)}
+	c.local = map[string]localEndpoint{
+		"/api/status":        {http.MethodGet, c.handleStatus},
+		"/api/hooks":         {http.MethodGet, c.handleHooks},
+		"/api/hooks/install": {http.MethodPost, c.handleHookInstall},
+		"/api/hooks/remove":  {http.MethodPost, c.handleHookRemove},
+		"/api/sync":          {http.MethodGet, c.handleSyncInfo},
+		"/api/sync/run":      {http.MethodPost, c.handleSyncRun},
+		"/api/sync/config":   {http.MethodPost, c.handleSyncConfig},
+		"/api/sync/off":      {http.MethodPost, c.handleSyncOff},
+		"/api/open-team-web": {http.MethodGet, c.handleOpenTeamWeb},
+		// 界面主题：GET 读，POST 写（同一端点按方法分流，见 handleUITheme）。
+		"/api/ui-theme": {"", c.handleUITheme},
+	}
+	c.proxy = newServerProxy(opts.LoadAuth)
+	c.static = staticAssets{fsys: webdist.FS(), built: webdist.Built()}
+	return c
 }
 
-// Run 绑定回环地址、生成令牌、注册路由并开始服务；调一次 OpenBrowser（带令牌
-// 的完整 URL），然后阻塞到 ctx 取消（Ctrl+C），优雅关停后返回 URL。
-func (c *Console) Run(ctx context.Context) (string, error) {
+// 壳的端点分三类，/api/ 下的分流顺序（设计 §2）：
+//
+//  1. local：本机端点表（精确路径，与 CLI 同链）；
+//  2. shell：壳自己的登录 / 注销 / 信息，外加两个别名（界面在非壳形态下发的那
+//     两条路径）——它们是服务端路由的**有意遮盖**，不进路由守护测试；
+//  3. 其余全部代理到服务器。
+type localEndpoint struct {
+	method string
+	h      func(http.ResponseWriter, *http.Request)
+}
+
+const (
+	shellInfoPath   = "/api/shell"
+	shellLoginPath  = "/api/shell/login"
+	shellLogoutPath = "/api/shell/logout"
+	authLoginPath   = "/api/auth/password/login"
+	authLogoutPath  = "/api/auth/logout"
+)
+
+// LocalAPIPaths 是壳在本机处理、不代理的全部路径（含有意遮盖的两个别名）。internal/api
+// 有一条守护测试拿它对照服务端路由表：除别名外撞名意味着壳里那个服务端功能被本机
+// 端点遮住了。
+func LocalAPIPaths() []string {
+	return append([]string{
+		"/api/status", "/api/hooks", "/api/hooks/install", "/api/hooks/remove",
+		"/api/sync", "/api/sync/run", "/api/sync/config", "/api/sync/off",
+		"/api/open-team-web", shellInfoPath, shellLoginPath, shellLogoutPath,
+		"/api/ui-theme",
+	}, ShadowedServerPaths()...)
+}
+
+// ShadowedServerPaths 是壳**有意**遮盖的服务端路由：界面在非壳形态下发的那两条
+// 路径（登录 / 注销），在壳里由本机的同名端点接住。守护测试只对它们放行——除此之外
+// 的撞名都是事故；反过来，别名必须是真实存在的服务端路由，否则这张表就该删行。
+func ShadowedServerPaths() []string {
+	return []string{authLoginPath, authLogoutPath}
+}
+
+// Start 绑定回环端口、生成令牌与主机名并开始服务（不阻塞），返回入口 URL。
+// ctx 取消或进程退出前调用 Stop 之后服务关停；关停结果经 Done 送出。
+func (c *Console) Start(ctx context.Context) (string, error) {
+	if c.srv != nil {
+		return "", errors.New("uiconsole: 已经启动过")
+	}
 	ln, err := c.listen()
 	if err != nil {
 		return "", err
 	}
-	token := make([]byte, 16)
-	if _, err := rand.Read(token); err != nil {
-		return "", fmt.Errorf("生成控制台令牌失败：%w", err)
+	var secret [24]byte // 前 16 字节是令牌，后 8 字节是主机名里的随机段
+	if _, err := rand.Read(secret[:]); err != nil {
+		_ = ln.Close()
+		return "", fmt.Errorf("生成本机界面令牌失败：%w", err)
 	}
-	c.token = hex.EncodeToString(token)
-
-	mux := c.mux()
-
-	srv := &http.Server{Handler: mux, BaseContext: func(net.Listener) context.Context { return ctx }}
-	url := fmt.Sprintf("http://%s/?token=%s", ln.Addr().String(), c.token)
-
-	errCh := make(chan error, 1)
-	go func() { errCh <- srv.Serve(ln) }()
-	// URLFile 非空时写盘：后台分离启动的父进程已退出，这是取回地址的通道。
-	if c.opts.URLFile != "" {
-		if dir := filepath.Dir(c.opts.URLFile); dir != "" {
-			_ = os.MkdirAll(dir, 0o755)
-		}
-		_ = os.WriteFile(c.opts.URLFile, []byte(url+"\n"), 0o600)
+	c.token = hex.EncodeToString(secret[:16])
+	_, port, err := net.SplitHostPort(ln.Addr().String())
+	if err != nil {
+		_ = ln.Close()
+		return "", err
 	}
-	if c.opts.OpenBrowser != nil {
-		c.opts.OpenBrowser(url)
-	}
-	select {
-	case <-ctx.Done():
-		shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-		defer cancel()
-		_ = srv.Shutdown(shCtx)
-		return url, nil
-	case err := <-errCh:
+	c.hostPort = net.JoinHostPort("lumen-"+hex.EncodeToString(secret[16:])+".localhost", port)
+
+	c.srv = &http.Server{Handler: c.mux(), BaseContext: func(net.Listener) context.Context { return ctx }}
+	go func() { <-ctx.Done(); c.Stop() }()
+	go func() {
+		err := c.srv.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
-			return url, nil
+			err = nil
 		}
+		c.done <- err
+	}()
+	url := "http://" + c.hostPort + "/?token=" + c.token
+	if c.opts.OnReady != nil {
+		c.opts.OnReady(url)
+	}
+	return url, nil
+}
+
+// Stop 优雅关停（2 秒上限）；之后 Done 送出结果。
+func (c *Console) Stop() {
+	if c.srv == nil {
+		return
+	}
+	shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = c.srv.Shutdown(shCtx)
+}
+
+// Done 在服务关停后送出错误（nil = 正常关停），只送一次。
+func (c *Console) Done() <-chan error { return c.done }
+
+// Run 是 Start + 阻塞到 ctx 取消（Ctrl+C），优雅关停后返回入口 URL。
+func (c *Console) Run(ctx context.Context) (string, error) {
+	url, err := c.Start(ctx)
+	if err != nil {
 		return url, err
 	}
+	return url, <-c.done
 }
 
-// Handler 返回与 Run 同一 mux（页面 + 资产 + /api/）的 http.Handler，给桌面
-// 窗口模式当 Wails 的 AssetOptions.Handler：请求由 webview 内部管线直达，不经
-// TCP。令牌语义由 AllowNoToken 决定（窗口模式 true：校验整体跳过）；false 时
-// Handler 里的令牌是空串、任何人都不匹配——要带令牌的服务请走 Run。
-func (c *Console) Handler() http.Handler {
-	return c.mux()
-}
-
-// mux 注册路由表。Run 与 Handler 共用同一张表，两个入口不该长出两种路由。
+// mux 注册路由表：/api/ 要凭据，页面与静态资源不要（入口换 Cookie 在页面路径上）。
 func (c *Console) mux() *http.ServeMux {
 	mux := http.NewServeMux()
-	mux.HandleFunc("/api/", c.handleAPI)
-	mux.HandleFunc("/assets/app.js", c.handleAsset)
-	mux.HandleFunc("/", c.handlePage)
+	mux.HandleFunc("/api/", c.guard(true, c.handleAPI))
+	mux.HandleFunc("/", c.guard(false, c.handleStatic))
 	return mux
 }
 
 // listen 解析并绑定监听地址：空按 127.0.0.1:0；localhost 归一成 127.0.0.1；
-// 非回环地址直接拒绝（安全模型：控制台永远不出本机）。
+// 非回环地址直接拒绝（安全模型：界面服务永远不出本机）。
 func (c *Console) listen() (net.Listener, error) {
 	addr := strings.TrimSpace(c.opts.Addr)
 	if addr == "" {
@@ -193,73 +295,125 @@ func (c *Console) listen() (net.Listener, error) {
 	return net.Listen("tcp", net.JoinHostPort(host, port))
 }
 
-// ─── 页面资产 ──────────────────────────────────────────────────────────────
+// ─── 门卫：Host、凭据、来源 ──────────────────────────────────────────────────
 
-// handlePage 出控制台页面；令牌经 __LUMEN_TOKEN__ 占位符注入 script src。
-func (c *Console) handlePage(w http.ResponseWriter, r *http.Request) {
-	if r.URL.Path != "/" || !c.authorized(r) {
-		http.NotFound(w, r)
-		return
+// pageCSP 是壳自己出的页面与静态资源的内容安全策略。壳的 origin 比服务器网页「权限
+// 更大」——本机端点能写用户的 agent 配置（hook 条目、团队仓库对账）——所以页面侧多
+// 一道防线：没有内联脚本、没有事件属性，将来即便哪处渲染被注入，脚本也执行不了。
+// 构建产物只有一个外链模块脚本；图片放行外部地址是与服务端网页保持同一口径
+// （Referer 已被 guard 的 no-referrer 挡掉）。只加在壳出的响应上，代理来的原样。
+const pageCSP = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " +
+	"img-src 'self' data: blob: https: http:; font-src 'self' data:; connect-src 'self'; " +
+	"manifest-src 'self'; worker-src 'self' blob:; object-src 'none'; base-uri 'self'; " +
+	"form-action 'self'; frame-ancestors 'none'"
+
+// guard 是每个请求的第一道：安全头、Host 校验；api=true 时再要凭据，写操作再看
+// Origin。任何一项不过都是同一个 404——不给探测留 oracle。
+func (c *Console) guard(api bool, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Content-Type-Options", "nosniff")
+		w.Header().Set("Referrer-Policy", "no-referrer")
+		if !api {
+			w.Header().Set("Content-Security-Policy", pageCSP)
+		}
+		if !c.hostOK(r) || (api && !c.authorized(r)) || (api && !c.originOK(r)) {
+			if api {
+				w.Header().Set(shellSessionHeader, "expired")
+			}
+			http.NotFound(w, r)
+			return
+		}
+		next(w, r)
 	}
-	w.Header().Set("Content-Type", "text/html; charset=utf-8")
-	_, _ = io.WriteString(w, strings.ReplaceAll(consoleHTML, "__LUMEN_TOKEN__", c.token))
 }
 
-func (c *Console) handleAsset(w http.ResponseWriter, r *http.Request) {
-	if !c.authorized(r) {
-		http.NotFound(w, r)
-		return
-	}
-	w.Header().Set("Content-Type", "text/javascript; charset=utf-8")
-	_, _ = io.WriteString(w, consoleJS)
+// hostOK：Host 必须恰好是本次启动的主机名。挡 DNS 重绑定，也挡「扫 127.0.0.1
+// 端口」——两者发的 Host 都不是那串随机名字。Start 之前 hostPort 为空，一律不通过。
+func (c *Console) hostOK(r *http.Request) bool {
+	return c.hostPort != "" && strings.EqualFold(r.Host, c.hostPort)
 }
 
-// authorized 校验令牌：查询参数 ?token= 或 X-Lumen-Token 头，常数时间比较。
-// 失败不解释（调用方一律 404）。AllowNoToken（窗口模式）整体跳过；令牌为空
-// （Handler 直用、没走 Run）时永远不通过——空串对空串的常数时间比较会相等，
-// 那等于对全网无令牌放行。
+// authorized 认凭据：入口换来的 Cookie，或 X-Lumen-Token 头（脚本与测试用）。
+// 查询参数里的 ?token= 只在入口那一次有效（见 exchangeToken）——令牌不该在接口
+// 地址里到处流。令牌为空（没走 Start）时永远不通过：空串对空串的常数时间比较会
+// 相等，那等于对全网无令牌放行。
 func (c *Console) authorized(r *http.Request) bool {
-	if c.opts.AllowNoToken {
-		return true
-	}
 	if c.token == "" {
 		return false
 	}
-	t := r.URL.Query().Get("token")
-	if t == "" {
-		t = r.Header.Get("X-Lumen-Token")
+	if ck, err := r.Cookie(cookieName); err == nil && subtle.ConstantTimeCompare([]byte(ck.Value), []byte(c.token)) == 1 {
+		return true
 	}
-	return subtle.ConstantTimeCompare([]byte(t), []byte(c.token)) == 1
+	t := r.Header.Get("X-Lumen-Token")
+	return t != "" && subtle.ConstantTimeCompare([]byte(t), []byte(c.token)) == 1
 }
 
-// ─── API ───────────────────────────────────────────────────────────────────
+// originOK：写操作若带了 Origin，必须是本机界面自己的来源。Cookie 已是
+// SameSite=Strict，这是第二道——跨站的页面带着（偷不走的）Cookie 也发不出写请求。
+func (c *Console) originOK(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead, http.MethodOptions:
+		return true
+	}
+	o := r.Header.Get("Origin")
+	return o == "" || o == "http://"+c.hostPort
+}
+
+// exchangeToken 是入口：GET /?token=<令牌> 校验通过后种 Cookie，302 到不带查询串
+// 的 /。令牌从此只活在 HttpOnly Cookie 里。
+func (c *Console) exchangeToken(w http.ResponseWriter, r *http.Request) {
+	t := r.URL.Query().Get("token")
+	if (r.Method != http.MethodGet && r.Method != http.MethodHead) ||
+		subtle.ConstantTimeCompare([]byte(t), []byte(c.token)) != 1 {
+		http.NotFound(w, r)
+		return
+	}
+	http.SetCookie(w, &http.Cookie{
+		Name:     cookieName,
+		Value:    c.token,
+		Path:     "/",
+		HttpOnly: true,
+		SameSite: http.SameSiteStrictMode,
+	})
+	w.Header().Set("Cache-Control", "no-store")
+	http.Redirect(w, r, "/", http.StatusFound)
+}
+
+// ─── /api 分流 ──────────────────────────────────────────────────────────────
 
 func (c *Console) handleAPI(w http.ResponseWriter, r *http.Request) {
-	if !c.authorized(r) {
-		http.NotFound(w, r)
+	if e, ok := c.local[r.URL.Path]; ok {
+		// method 为空 = GET / POST 都交给 handler 自己分流（目前只有 /api/ui-theme）。
+		if e.method != "" && r.Method != e.method {
+			http.NotFound(w, r)
+			return
+		}
+		e.h(w, r)
 		return
 	}
-	type endpoint struct {
-		method string
-		h      func(http.ResponseWriter, *http.Request)
+	switch r.URL.Path {
+	case shellInfoPath:
+		if r.Method == http.MethodGet {
+			c.handleShellInfo(w, r)
+			return
+		}
+	case shellLoginPath, authLoginPath:
+		if r.Method == http.MethodPost {
+			c.handleShellLogin(w, r)
+			return
+		}
+	case shellLogoutPath, authLogoutPath:
+		if r.Method == http.MethodPost {
+			c.handleShellLogout(w, r)
+			return
+		}
 	}
-	table := map[string]endpoint{
-		"/api/status":        {http.MethodGet, c.handleStatus},
-		"/api/hooks":         {http.MethodGet, c.handleHooks},
-		"/api/hooks/install": {http.MethodPost, c.handleHookInstall},
-		"/api/hooks/remove":  {http.MethodPost, c.handleHookRemove},
-		"/api/sync":          {http.MethodGet, c.handleSyncInfo},
-		"/api/sync/run":      {http.MethodPost, c.handleSyncRun},
-		"/api/sync/config":   {http.MethodPost, c.handleSyncConfig},
-		"/api/sync/off":      {http.MethodPost, c.handleSyncOff},
-		"/api/open-team-web": {http.MethodGet, c.handleOpenTeamWeb},
-	}
-	e, ok := table[r.URL.Path]
-	if !ok || r.Method != e.method {
-		http.NotFound(w, r)
+	if _, _, err := c.opts.LoadAuth(); err != nil {
+		// 没有可用的登录态：按服务端的口径回 401，界面的请求层会带用户去登录页。
+		writeErr(w, http.StatusUnauthorized, "not_logged_in")
 		return
 	}
-	e.h(w, r)
+	c.proxy.ServeHTTP(w, r)
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -270,9 +424,19 @@ func writeJSON(w http.ResponseWriter, v any) {
 }
 
 func writeErr(w http.ResponseWriter, code int, msg string) {
+	writeErrDetail(w, code, msg, "")
+}
+
+// writeErrDetail 是 writeErr 的带话版：{"error":码,"message":人话}。
+func writeErrDetail(w http.ResponseWriter, code int, msg, message string) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(map[string]string{"error": msg})
+	m := map[string]string{"error": msg}
+	if message != "" {
+		m["message"] = message
+	}
+	_ = json.NewEncoder(w).Encode(m)
 }
 
 // readBody 读 JSON 请求体（64KB 上限）。
@@ -357,10 +521,14 @@ func (c *Console) handleStatus(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, res)
 }
 
-// watcherRunning 用单例锁端口探测 watcher 是否在运行（cmd 层 watcherRunning 的
-// 同款逻辑：dial 127.0.0.1:49731，LUMEN_SINGLETON_PORT 覆盖）。
+// watcherRunning 报告后台 watcher 是否在运行：Opts.WatcherRunning 优先（测试注入），
+// 否则用单例锁端口探测（与 cmd 层同款：watcher.SingletonProbeAddr，认
+// LUMEN_SINGLETON_PORT 覆盖；LookupEnv 注入是给测试换端口的）。
 func (c *Console) watcherRunning() bool {
-	addr := watcher.SingletonAddr
+	if c.opts.WatcherRunning != nil {
+		return c.opts.WatcherRunning()
+	}
+	addr := watcher.SingletonProbeAddr()
 	if p := strings.TrimSpace(c.opts.LookupEnv("LUMEN_SINGLETON_PORT")); p != "" {
 		addr = "127.0.0.1:" + p
 	}

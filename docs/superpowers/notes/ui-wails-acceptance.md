@@ -1,5 +1,7 @@
 # `lumen ui` 桌面窗口（Wails v3）验收记录
 
+> **2026-12-05 注记**：本文记录的是「桌面窗口 + 原生 JS 精简控制台」那一版。此后 `lumen ui` 升级成完整的桌面客户端（同一份 React 界面 + 本机代理 + 壳内登录；窗口导航到本机界面服务的入口 URL，不再经 Wails 资产管线挂 Handler），现行验收见 `2026-12-05-desktop-shell-acceptance.md`。本文的双形态构建矩阵与托盘部分仍然有效。
+
 2026-12-04。任务：给 `lumen ui` 加真正的桌面窗口——Wails v3 做"壳"，加载
 `internal/uiconsole` 现有的本机控制台 Handler（真窗口 + 系统托盘）。参考实现
 magpie（`github.com/yetone/magpie`，同作者、同 Wails 版本、真实产品验证）；

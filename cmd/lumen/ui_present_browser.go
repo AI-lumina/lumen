@@ -17,3 +17,9 @@ import (
 func presentUI(ctx context.Context, opts uiconsole.Opts, _, _ bool) error {
 	return runBrowserConsole(ctx, opts)
 }
+
+// runNoArgs 是无参数（双击 exe）时的入口。这个构建没有桌面窗口，保留终端里的
+// 引导（设备码登录 + 下一步提示）；完整的图形界面要显式敲 `lumen ui`（浏览器）。
+func runNoArgs(hostFlag string) error {
+	return guidedSetup(hostFlag)
+}

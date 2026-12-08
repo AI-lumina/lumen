@@ -1,21 +1,23 @@
-// lumen 本机控制台的页面逻辑（原生 JS + fetch，无构建、无第三方资源）。
-// 令牌来自页面 URL（?token=…），所有 API 请求都带上（查询参数 + 头双保险）。
+// lumen 精简控制台的页面逻辑（原生 JS + fetch，无构建、无第三方资源）。
+// 这是前端没构建进二进制时的回退页面；完整界面见 web/（internal/webdist）。
+// 凭据靠入口 URL 换来的 HttpOnly Cookie，页面脚本里没有令牌。
 'use strict';
 
-const TOKEN = new URLSearchParams(location.search).get('token') || '';
 const $ = (id) => document.getElementById(id);
 
 async function api(path, opts = {}) {
-  const sep = path.includes('?') ? '&' : '?';
-  const res = await fetch(path + sep + 'token=' + encodeURIComponent(TOKEN), {
+  const res = await fetch(path, {
     method: opts.method || 'GET',
-    headers: { 'X-Lumen-Token': TOKEN, 'Content-Type': 'application/json' },
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
     body: opts.body !== undefined ? JSON.stringify(opts.body) : undefined,
   });
   let data = null;
   try { data = await res.json(); } catch (e) { /* 空响应体或非 JSON */ }
   if (!res.ok) {
-    throw new Error((data && data.error) || '请求失败：HTTP ' + res.status);
+    // 404 = 没带上本机 Cookie（lumen 重启过、这是上一次留下的标签页）
+    if (res.status === 404) throw new Error('界面会话已失效：请从 lumen 重新打开');
+    throw new Error((data && (data.message || data.error)) || '请求失败：HTTP ' + res.status);
   }
   return data;
 }

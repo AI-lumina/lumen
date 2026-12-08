@@ -14,3 +14,6 @@ func hideWindow(cmd *exec.Cmd) {}
 func detachSysProcAttr() *syscall.SysProcAttr {
 	return &syscall.SysProcAttr{Setsid: true}
 }
+
+// launchedByDoubleClick 非 Windows 平台没有「双击新建控制台」这回事。
+func launchedByDoubleClick() bool { return false }

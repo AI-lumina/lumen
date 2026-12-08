@@ -1,29 +1,24 @@
 package api
 
 import (
-	"embed"
 	"io/fs"
 	"net/http"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
-)
 
-// webdistFS 是前端构建产物（web/ → vite build → internal/api/webdist）。
-// 仓库里提交了占位 webdist/index.html 保证 go:embed 始终可编译；
-// 正式部署流程：cd web && bun run build（emptyOutDir 会替换占位文件）再 go build。
-//
-//go:embed all:webdist
-var webdistFS embed.FS
+	"lumen/internal/webdist"
+)
 
 // RegisterStatic 把嵌入的前端挂在根路由：真实文件直出；
 // 其余非 /api 路径 SPA fallback 到 index.html（前端路由接管）。
 // 需在 /api 路由注册之后调用（chi 按模式特异性匹配，/api/* 优先于 /*）。
+//
+// 前端产物在 internal/webdist（服务端与 lumen ui 共用的同一份界面）；仓库里
+// 提交了占位 index.html 保证 go:embed 始终可编译，正式部署流程：cd web &&
+// bun run build 再 go build。
 func RegisterStatic(r chi.Router) {
-	sub, err := fs.Sub(webdistFS, "webdist")
-	if err != nil {
-		panic("api: webdist embed broken: " + err.Error())
-	}
+	sub := webdist.FS()
 	fileServer := http.FileServer(http.FS(sub))
 	static := func(w http.ResponseWriter, r *http.Request) {
 		p := strings.TrimPrefix(chi.URLParam(r, "*"), "/")
