@@ -141,6 +141,7 @@ func printResult(res reconcile.Result) {
 	}
 	list("新增", res.Installed)
 	list("更新", res.Updated)
+	list("部分", res.Partial)
 	list("卸载", res.Removed)
 	list("阻断", res.Blocked)
 	list("失败", res.Failed)

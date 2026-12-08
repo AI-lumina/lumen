@@ -61,11 +61,7 @@ func scanSkills(c agentcfg.Config, detected []string) ([]share.CatalogItem, []st
 	var problems []string
 	byReal := map[string]*share.CatalogItem{}
 	for _, agent := range detected {
-		dirs := []string{c.SkillsDir(agent)}
-		if agentcfg.ReadsSharedSkills(agent) {
-			dirs = append(dirs, c.AgentsDir)
-		}
-		for _, dir := range dirs {
+		for _, dir := range c.SkillsDirs(agent) {
 			entries, err := agentcfg.ListSkillDirs(dir)
 			if err != nil {
 				problems = append(problems, fmt.Sprintf("列出 %s 失败：%v", dir, err))

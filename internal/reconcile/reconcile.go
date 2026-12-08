@@ -50,6 +50,7 @@ type Result struct {
 	Installed []string `json:"installed,omitempty"`
 	Updated   []string `json:"updated,omitempty"`
 	Removed   []string `json:"removed,omitempty"`
+	Partial   []string `json:"partial,omitempty"` // 装到了部分工具（冲突/单点失败）
 	Blocked   []string `json:"blocked,omitempty"`
 	Failed    []string `json:"failed,omitempty"`
 	Skipped   string   `json:"skipped,omitempty"`
@@ -223,10 +224,14 @@ func (r *Reconciler) reconcileSkill(syncer *library.Syncer, old library.InstallR
 		r.errorf("skill %s 安装失败（保留旧版，下轮重试）：%v", entry.Name, err)
 		return
 	}
-	if status != "ok" {
+	if status != "ok" && status != "partial" {
 		bucketAttemptFailure(res, entry.Name, status)
 		r.errorf("skill %s 未安装（%s%s），保留旧版", entry.Name, status, detailSuffix(detail))
 		return
+	}
+	if status == "partial" {
+		res.Partial = append(res.Partial, entry.Name)
+		r.errorf("skill %s 部分安装%s", entry.Name, detailSuffix(detail))
 	}
 	if hasOld {
 		res.Updated = append(res.Updated, entry.Name)
@@ -282,7 +287,7 @@ func (r *Reconciler) reconcileMCP(syncer *library.Syncer, old library.InstallRec
 		r.errorf("mcp %s 安装失败（保留旧版，下轮重试）：%v", entry.Name, err)
 		return
 	}
-	if status != "ok" {
+	if status != "ok" && status != "partial" {
 		bucketAttemptFailure(res, entry.Name, status)
 		if status == "needs_secret" {
 			r.errorf("mcp %s 缺密钥槽（%s），已记账、不写配置；本机录入后下轮自动重试"+
@@ -291,6 +296,10 @@ func (r *Reconciler) reconcileMCP(syncer *library.Syncer, old library.InstallRec
 			r.errorf("mcp %s 未安装（%s%s），保留旧版", entry.Name, status, detailSuffix(detail))
 		}
 		return
+	}
+	if status == "partial" {
+		res.Partial = append(res.Partial, entry.Name)
+		r.errorf("mcp %s 部分安装%s", entry.Name, detailSuffix(detail))
 	}
 	if hasOld {
 		res.Updated = append(res.Updated, entry.Name)
@@ -339,9 +348,16 @@ func mcpIntact(agents agentcfg.Config, rec *library.InstallRecord) bool {
 		if err != nil {
 			return false
 		}
+		want := ""
+		if rec.AgentEntries != nil {
+			want = rec.AgentEntries[a]
+		}
+		if want == "" {
+			want = rec.EntrySHA
+		}
 		found := false
 		for _, e := range current {
-			if e.Name == rec.Name && e.ContentSHA() == rec.EntrySHA {
+			if e.Name == rec.Name && e.ContentSHA() == want {
 				found = true
 				break
 			}

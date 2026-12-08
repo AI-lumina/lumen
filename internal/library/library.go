@@ -9,6 +9,7 @@ package library
 import (
 	"context"
 	"log"
+	"net/http"
 	"os"
 	"runtime"
 	"strconv"
@@ -205,7 +206,7 @@ func (s *Syncer) register(ctx context.Context, agents []string, catalogOn bool) 
 	if agents == nil {
 		agents = []string{}
 	}
-	_, err := client.RegisterDevice(ctx, s.cfg.ServerURL, s.cfg.Token, share.DeviceInfo{
+	info := share.DeviceInfo{
 		// Name 只在该 token 首次登记时生效；已有设备的名字由用户在网页上改，
 		// 登记不得覆盖（spec §15.1 I1）。主机名变化想改设备名，走网页。
 		Name:           hostname(),
@@ -213,8 +214,17 @@ func (s *Syncer) register(ctx context.Context, agents []string, catalogOn bool) 
 		Version:        version.Version,
 		Agents:         agents,
 		CatalogEnabled: catalogOn,
-	})
-	return err
+	}
+	if _, err := client.RegisterDevice(ctx, s.cfg.ServerURL, s.cfg.Token, info); err != nil {
+		// 旧服务端只认 claude/codex：降级成子集重试一次（本地仍装全量）。
+		if st, rejected := client.IsRejected(err); rejected && st == http.StatusBadRequest {
+			info.Agents = legacyAgents(agents)
+			_, retryErr := client.RegisterDevice(ctx, s.cfg.ServerURL, s.cfg.Token, info)
+			return retryErr
+		}
+		return err
+	}
+	return nil
 }
 
 // catalogEnabled 读清单上报的开关。settings.json 读不了时按开处理，与 watcher
@@ -253,4 +263,15 @@ func (s *Syncer) infof(format string, args ...any) {
 // errorf 输出错误日志，任何模式都输出。
 func (s *Syncer) errorf(format string, args ...any) {
 	log.Printf("[share] "+format, args...)
+}
+
+// legacyAgents 过滤出旧服务端认识的两个 agent。
+func legacyAgents(in []string) []string {
+	out := make([]string, 0, len(in))
+	for _, a := range in {
+		if a == share.AgentClaude || a == share.AgentCodex {
+			out = append(out, a)
+		}
+	}
+	return out
 }

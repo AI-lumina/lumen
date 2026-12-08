@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"strings"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -30,11 +31,15 @@ type InstallRecord struct {
 	Agents     []string
 	LinkPaths  []string // skill：各 agent skills 目录里的链接路径
 	EntityDir  string   // skill：实体目录
-	EntrySHA   string   // mcp：写入条目的 canonical sha
+	EntrySHA   string   // mcp：写入条目的 canonical sha（全部 agent 相同）
 	EntrySlots string   // mcp：槽引用版条目 JSON
-	State      string   // share.InstallStates 之一
-	Detail     string   // needs_secret：缺的槽名；conflict：冲突路径
-	UpdatedAt  int64
+	// AgentEntries 是 mcp 的逐 agent 记账：agent → 安装时读回定义的 canonical
+	// sha。部分成功时每个成功 agent 各记一份；升级/卸载用它判断「还是 lumen
+	// 写的那份」，不再用单一 EntrySHA 覆盖全部。
+	AgentEntries map[string]string
+	State        string // share.InstallStates 之一
+	Detail       string // needs_secret：缺的槽名；conflict：冲突路径
+	UpdatedAt    int64
 }
 
 // Ledger 是安装记账的持久层。
@@ -59,10 +64,18 @@ func OpenLedger(stateDBPath string) (*Ledger, error) {
 		entity_dir  TEXT NOT NULL DEFAULT '',
 		entry_sha   TEXT NOT NULL DEFAULT '',
 		entry_slots TEXT NOT NULL DEFAULT '',
+		agent_entries TEXT NOT NULL DEFAULT '',
 		state       TEXT NOT NULL,
 		detail      TEXT NOT NULL DEFAULT '',
 		updated_at  INTEGER NOT NULL
 	)`); err != nil {
+		db.Close()
+		return nil, err
+	}
+	// 0002 时代建的库没有 agent_entries：补列（SQLite 的 ADD COLUMN 幂等性靠
+	// 忽略 duplicate column 错误）。
+	if _, err := db.Exec(`ALTER TABLE installed ADD COLUMN agent_entries TEXT NOT NULL DEFAULT ''`); err != nil &&
+		!strings.Contains(err.Error(), "duplicate column") {
 		db.Close()
 		return nil, err
 	}
@@ -75,7 +88,7 @@ func (l *Ledger) Close() error { return l.db.Close() }
 // List 返回全部记账，按 share_id 排序。
 func (l *Ledger) List() ([]InstallRecord, error) {
 	rows, err := l.db.Query(`SELECT kind, share_id, name, version, content_sha, agents,
-		link_paths, entity_dir, entry_sha, entry_slots, state, detail, updated_at
+		link_paths, entity_dir, entry_sha, entry_slots, agent_entries, state, detail, updated_at
 		FROM installed ORDER BY share_id`)
 	if err != nil {
 		return nil, err
@@ -84,15 +97,18 @@ func (l *Ledger) List() ([]InstallRecord, error) {
 	out := []InstallRecord{}
 	for rows.Next() {
 		var r InstallRecord
-		var agents, links string
+		var agents, links, entries string
 		if err := rows.Scan(&r.Kind, &r.ShareID, &r.Name, &r.Version, &r.ContentSHA,
-			&agents, &links, &r.EntityDir, &r.EntrySHA, &r.EntrySlots, &r.State, &r.Detail, &r.UpdatedAt); err != nil {
+			&agents, &links, &r.EntityDir, &r.EntrySHA, &r.EntrySlots, &entries, &r.State, &r.Detail, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		if r.Agents, err = decodeJSONStrings(agents); err != nil {
 			return nil, err
 		}
 		if r.LinkPaths, err = decodeJSONStrings(links); err != nil {
+			return nil, err
+		}
+		if r.AgentEntries, err = decodeStringMap(entries); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -116,18 +132,23 @@ func (l *Ledger) Upsert(r InstallRecord) error {
 	if err != nil {
 		return err
 	}
+	entries, err := encodeStringMap(r.AgentEntries)
+	if err != nil {
+		return err
+	}
 	_, err = l.db.Exec(`INSERT INTO installed
 		(kind, share_id, name, version, content_sha, agents, link_paths, entity_dir,
-		 entry_sha, entry_slots, state, detail, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+		 entry_sha, entry_slots, agent_entries, state, detail, updated_at)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(share_id) DO UPDATE SET
 		  kind=excluded.kind, name=excluded.name, version=excluded.version,
 		  content_sha=excluded.content_sha, agents=excluded.agents,
 		  link_paths=excluded.link_paths, entity_dir=excluded.entity_dir,
 		  entry_sha=excluded.entry_sha, entry_slots=excluded.entry_slots,
+		  agent_entries=excluded.agent_entries,
 		  state=excluded.state, detail=excluded.detail, updated_at=excluded.updated_at`,
 		r.Kind, r.ShareID, r.Name, r.Version, r.ContentSHA, agents, links, r.EntityDir,
-		r.EntrySHA, r.EntrySlots, r.State, r.Detail, r.UpdatedAt)
+		r.EntrySHA, r.EntrySlots, entries, r.State, r.Detail, r.UpdatedAt)
 	return err
 }
 
@@ -166,6 +187,25 @@ func decodeJSONStrings(raw string) ([]string, error) {
 	}
 	if out == nil {
 		out = []string{}
+	}
+	return out, nil
+}
+
+func encodeStringMap(m map[string]string) (string, error) {
+	if len(m) == 0 {
+		return "", nil
+	}
+	b, err := json.Marshal(m)
+	return string(b), err
+}
+
+func decodeStringMap(raw string) (map[string]string, error) {
+	if raw == "" {
+		return nil, nil
+	}
+	var out map[string]string
+	if err := json.Unmarshal([]byte(raw), &out); err != nil {
+		return nil, err
 	}
 	return out, nil
 }

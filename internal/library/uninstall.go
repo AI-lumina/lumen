@@ -66,7 +66,8 @@ func (s *Syncer) uninstallRecord(rec InstallRecord) (string, error) {
 		for _, a := range rec.Agents {
 			current, err := s.cfg.Agents.ReadMCP(a)
 			if err != nil {
-				return "", fmt.Errorf("读 %s 配置失败: %w", a, err)
+				report = append(report, a+" 配置读不了，保留未删："+err.Error())
+				continue
 			}
 			var cur *share.MCPSpec
 			for i := range current {
@@ -78,7 +79,14 @@ func (s *Syncer) uninstallRecord(rec InstallRecord) (string, error) {
 			if cur == nil {
 				continue // 条目已经没了：算卸载成功（§7.5 幂等）
 			}
-			if specSHA(*cur) != rec.EntrySHA {
+			want := ""
+			if rec.AgentEntries != nil {
+				want = rec.AgentEntries[a]
+			}
+			if want == "" {
+				want = rec.EntrySHA
+			}
+			if want != "" && specSHA(*cur) != want {
 				// 用户改过：保留条目，只清记账
 				report = append(report, a+" 的条目已被修改，保留未删")
 				continue
@@ -86,7 +94,8 @@ func (s *Syncer) uninstallRecord(rec InstallRecord) (string, error) {
 			changed, err := agentcfg.DeleteMCP(s.cfg.Agents, a, rec.Name,
 				filepath.Join(s.cfg.LibraryDir, "backup"))
 			if err != nil {
-				return "", err
+				report = append(report, a+" 删除失败："+err.Error())
+				continue
 			}
 			if changed {
 				report = append(report, "已从 "+a+" 删除")

@@ -176,21 +176,22 @@ func TestInstallSkillConflictPreservesForeign(t *testing.T) {
 		t.Fatal(err)
 	}
 	status, detail, err := f.s.runInstall(context.Background(), installJob("sk2", 1, "skill"))
-	if err != nil || status != "conflict" {
+	if err != nil || status != "partial" {
 		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
 	}
-	if !strings.Contains(detail, "s3demo") {
+	if !strings.Contains(detail, "s3demo") || !strings.Contains(detail, "claude") {
 		t.Fatalf("detail = %s", detail)
 	}
-	// 用户内容原封未动；实体与链接不存在
+	// 用户内容原封未动；claude 没装，codex 照装（部分成功）
 	if b, _ := os.ReadFile(filepath.Join(foreign, "user.txt")); string(b) != "mine" {
 		t.Fatal("foreign content disturbed")
 	}
-	if _, err := os.Stat(filepath.Join(f.libDir, "skills", "sk2")); !os.IsNotExist(err) {
-		t.Fatal("entity should not exist on conflict")
+	if _, err := os.Lstat(filepath.Join(f.agents.SkillsDir("codex"), "s3demo")); err != nil {
+		t.Fatalf("codex 应已装：%v", err)
 	}
-	if rec, _ := f.s.cfg.Ledger.Get("sk2"); rec != nil {
-		t.Fatal("conflict must not write ledger")
+	rec, _ := f.s.cfg.Ledger.Get("sk2")
+	if rec == nil || rec.State != "partial" || len(rec.Agents) != 1 || rec.Agents[0] != "codex" {
+		t.Fatalf("rec = %+v", rec)
 	}
 }
 
@@ -299,18 +300,19 @@ func TestInstallMCPConflictPreservesForeign(t *testing.T) {
 	}
 	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
 	status, detail, err := f.s.runInstall(context.Background(), installJob("mcp2", 1, "mcp"))
-	if err != nil || status != "conflict" {
+	if err != nil || status != "partial" {
 		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
 	}
 	if !strings.Contains(detail, "codex/s3mcp") {
 		t.Fatalf("detail = %s", detail)
 	}
-	// 用户条目原样
+	// 用户条目原样；claude 照装
 	if b, _ := os.ReadFile(cfgPath); string(b) != orig {
 		t.Fatalf("foreign entry disturbed:\n%s", b)
 	}
-	if rec, _ := f.s.cfg.Ledger.Get("mcp2"); rec != nil {
-		t.Fatal("conflict must not write ledger")
+	rec, _ := f.s.cfg.Ledger.Get("mcp2")
+	if rec == nil || rec.State != "partial" || len(rec.Agents) != 1 || rec.Agents[0] != "claude" {
+		t.Fatalf("rec = %+v", rec)
 	}
 }
 

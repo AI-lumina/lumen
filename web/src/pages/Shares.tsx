@@ -44,6 +44,7 @@ function installBadges(row: ShareRow, cur: InstallStatus[] | undefined): string[
   const states = new Set(list.map((x) => x.state));
   if (states.has("needs_secret")) out.push("缺密钥");
   if (states.has("conflict")) out.push("冲突");
+  if (states.has("partial")) out.push("部分安装");
   if (states.has("modified")) out.push("本机已修改");
   if (states.has("missing")) out.push("已被移除");
   const ok = list.find((x) => x.state === "ok");
@@ -54,10 +55,38 @@ function installBadges(row: ShareRow, cur: InstallStatus[] | undefined): string[
 const BADGE_CLASS: Record<string, string> = {
   缺密钥: "border-amber-800 bg-amber-950/60 text-amber-300",
   冲突: "border-red-900 bg-red-950/60 text-red-300",
+  部分安装: "border-amber-800 bg-amber-950/60 text-amber-300",
   已被移除: "border-red-900 bg-red-950/60 text-red-300",
 };
 
-const AGENT_LABEL: Record<string, string> = { claude: "Claude Code", codex: "Codex" };
+// 25 家（与 internal/agentcfg/agents.go 的 ID/Name 同名）。未列出的 id 原样显示。
+const AGENT_LABEL: Record<string, string> = {
+  agy: "Antigravity",
+  claude: "Claude Code",
+  "claude-internal": "Claude Code (internal)",
+  codebuddy: "CodeBuddy",
+  codex: "Codex",
+  "codex-internal": "Codex (internal)",
+  copilot: "GitHub Copilot CLI",
+  cursor: "Cursor",
+  dsh: "DeepSeek Harness",
+  hermes: "Hermes",
+  joycode: "JoyCode",
+  kiro: "Kiro",
+  muse: "Muse",
+  omp: "Oh-My-Pi",
+  openclaw: "OpenClaw",
+  opencode: "OpenCode",
+  pi: "Pi",
+  qoder: "Qoder",
+  "qoder-cn": "Qoder (CN)",
+  tclaude: "tclaude",
+  tcodex: "tcodex",
+  trae: "Trae",
+  "trae-cn": "Trae (CN)",
+  workbuddy: "WorkBuddy",
+  zcode: "ZCode",
+};
 const TRANSPORT_LABEL: Record<string, string> = {
   stdio: "本地进程",
   http: "HTTP",
@@ -224,10 +253,28 @@ export default function Shares() {
   const [sharesFailed, setSharesFailed] = useState(false);
   const [drafts, setDrafts] = useState<DraftRow[]>([]);
   const [draftsFailed, setDraftsFailed] = useState(false);
+  // 任一查询报 endpoint_missing（服务端版本旧、缺接口）时置位：统一提示升级，
+  // 而不是各 tab 各自「刷新重试」。
+  const [oldServer, setOldServer] = useState(false);
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [installs, setInstalls] = useState<Record<string, InstallStatus[]>>({});
   const [importTarget, setImportTarget] = useState<ShareRow | null>(null);
+  // agent id → 证据级别（/api/agents 的 skillsTier/mcpTier）：assumed 的通道在
+  // 设备行上带一个「≈」，提示路径是推断的、未在真机验证。
+  const [agentTiers, setAgentTiers] = useState<Record<string, string>>({});
+
+  useEffect(() => {
+    api<{ agents: { id: string; skillsTier: string; mcpTier: string }[] }>("/api/agents")
+      .then((r) => {
+        const next: Record<string, string> = {};
+        for (const a of r.agents) {
+          if (a.skillsTier === "assumed" || a.mcpTier === "assumed") next[a.id] = "assumed";
+        }
+        setAgentTiers(next);
+      })
+      .catch(() => setAgentTiers({}));
+  }, []);
 
   useEffect(() => {
     fetchMe()
@@ -236,31 +283,35 @@ export default function Shares() {
   }, []);
 
   function reload() {
+    const fail = (set: (v: boolean) => void) => (err: unknown) => {
+      set(true);
+      if (err instanceof ApiError && err.code === "endpoint_missing") setOldServer(true);
+    };
     api<CatalogView>("/api/shares/catalog")
       .then((v) => {
         setView(v);
         setCatalogFailed(false);
       })
-      .catch(() => setCatalogFailed(true));
+      .catch(fail(setCatalogFailed));
     api<{ devices: Device[] }>("/api/devices")
       .then((r) => {
         setDevices(r.devices ?? []);
         setDevicesFailed(false);
       })
-      .catch(() => setDevicesFailed(true));
+      .catch(fail(setDevicesFailed));
     api<{ shares: ShareRow[]; installs?: Record<string, InstallStatus[]> }>("/api/shares")
       .then((r) => {
         setShares(r.shares ?? []);
         setInstalls(r.installs ?? {});
         setSharesFailed(false);
       })
-      .catch(() => setSharesFailed(true));
+      .catch(fail(setSharesFailed));
     api<{ drafts: DraftRow[] }>("/api/shares/drafts")
       .then((r) => {
         setDrafts(r.drafts ?? []);
         setDraftsFailed(false);
       })
-      .catch(() => setDraftsFailed(true));
+      .catch(fail(setDraftsFailed));
   }
   useEffect(reload, []);
 
@@ -421,6 +472,12 @@ export default function Shares() {
       {actionError && (
         <p className="mb-4 rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
           {actionError}
+        </p>
+      )}
+
+      {oldServer && (
+        <p className="mb-4 rounded-lg border border-red-900 bg-red-950/50 px-4 py-3 text-sm text-red-300">
+          服务端版本过旧：当前服务端缺少共享 / 设备所需的核心接口。请先升级 lumen-server，再刷新本页。
         </p>
       )}
 
@@ -612,7 +669,18 @@ export default function Shares() {
                 </div>
                 <div className="text-xs text-zinc-500">
                   {formatRelativeTime(d.lastSeenAt)} · {d.platform} ·{" "}
-                  {d.agents.map((a) => AGENT_LABEL[a] ?? a).join(" / ")} · 清单上报
+                  {d.agents.map((a) => (
+                    <span key={a}>
+                      {AGENT_LABEL[a] ?? a}
+                      {agentTiers[a] === "assumed" && (
+                        <span title="路径按约定推断，未在真机验证" className="text-amber-400">
+                          ≈
+                        </span>
+                      )}
+                      {a !== d.agents[d.agents.length - 1] && " / "}
+                    </span>
+                  ))}{" "}
+                  · 清单上报
                   {d.catalogEnabled ? "开" : "关"}
                 </div>
               </div>

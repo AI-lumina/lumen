@@ -19,13 +19,11 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"slices"
 	"sort"
 	"strings"
 
 	"lumen/internal/agentcfg"
 	"lumen/internal/client"
-	"lumen/internal/configedit"
 	"lumen/internal/share"
 )
 
@@ -142,21 +140,39 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 			return "", "", err
 		}
 	}
-	// 步骤 3：冲突检查——先全量检查再落盘（§10.2）。
-	conflicts, err := s.cfg.Agents.SkillConflicts(detected, ver.Name, s.cfg.LibraryDir)
-	if err != nil {
-		return "", "", err
+	// 步骤 3：逐落点冲突检查（共享目录只读，不参与）。同名条目不是 lumen 装的
+	// → 该落点跳过，其余落点照装（25 家后按部分成功处理）。
+	dirAgents := map[string][]string{}
+	for _, a := range detected {
+		for _, dir := range s.cfg.Agents.OwnSkillsDirs(a) {
+			dirAgents[dir] = appendUnique(dirAgents[dir], a)
+		}
 	}
-	if len(conflicts) > 0 {
-		return "conflict", "同名条目不是 lumen 装的：" + strings.Join(conflicts, "; "), nil
+	conflictDirs := map[string]bool{}
+	var conflicts []string
+	for dir := range dirAgents {
+		p := filepath.Join(dir, ver.Name)
+		_, err := os.Lstat(p)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return "", "", err
+		}
+		if agentcfg.IsOurSkillLink(p, s.cfg.LibraryDir) {
+			continue
+		}
+		conflictDirs[dir] = true
+		conflicts = append(conflicts, p)
 	}
-	// 幂等：同版本同内容已装且链接完好 → 直接成功（§7.5 指令可重放）。
+	sort.Strings(conflicts)
+	// 幂等：同版本同内容已装、所有 detected agent 的链接都完好 → 直接成功。
 	if old != nil && old.Version == ver.Version && old.ContentSHA == ver.ContentSHA &&
-		old.State == "ok" && s.skillIntact(old) {
+		old.State == "ok" && s.skillIntact(old) && sameAgentSet(old.Agents, detected) {
 		return "ok", "", nil
 	}
-	// 步骤 4：实体入库 + 各 agent 建链接。实体目录在 library/ 之内（§10.1
-	// 允许递归删除），同版本重装时直接重建。
+	// 步骤 4：实体入库 + 各落点建链接。单个落点失败只记该落点，不撤回其他
+	// （部分成功；下一轮对账按 content_sha 相同再试）。
 	entity := filepath.Join(s.cfg.LibraryDir, "skills", shareID, fmt.Sprint(ver.Version))
 	if err := os.RemoveAll(entity); err != nil {
 		return "", "", err
@@ -168,24 +184,35 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 	if err := os.Rename(tmpDir, entity); err != nil {
 		return "", "", err
 	}
-	var created []string // 本轮建出的链接；中途失败时回滚（§10.2 全有或全无）
-	for _, a := range detected {
-		if err := agentcfg.LinkSkill(s.cfg.Agents.SkillsDir(a), ver.Name, entity, s.cfg.LibraryDir); err != nil {
-			if errors.Is(err, agentcfg.ErrConflict) {
-				// 检查与落盘之间出现了新的同名内容：回滚已建部分
-				for _, p := range created {
-					os.Remove(p)
-				}
-				os.RemoveAll(entity)
-				return "conflict", "落盘时发现同名条目：" + err.Error(), nil
-			}
-			for _, p := range created {
-				os.Remove(p)
-			}
-			os.RemoveAll(entity)
-			return "", "", err // IO 类：环境级
+	var created []string
+	var okAgents []string
+	var failed []string
+	for dir, agents := range dirAgents {
+		if conflictDirs[dir] {
+			failed = append(failed, agents...)
+			continue
 		}
-		created = append(created, filepath.Join(s.cfg.Agents.SkillsDir(a), ver.Name))
+		if err := agentcfg.LinkSkill(dir, ver.Name, entity, s.cfg.LibraryDir); err != nil {
+			if errors.Is(err, agentcfg.ErrConflict) {
+				conflicts = append(conflicts, filepath.Join(dir, ver.Name))
+			}
+			failed = append(failed, agents...)
+			continue
+		}
+		created = append(created, filepath.Join(dir, ver.Name))
+		for _, a := range agents {
+			okAgents = appendUnique(okAgents, a)
+		}
+	}
+	sort.Strings(created)
+	sort.Strings(conflicts)
+	sort.Strings(failed)
+	if len(created) == 0 {
+		os.RemoveAll(entity)
+		if len(conflicts) > 0 {
+			return "conflict", "同名条目不是 lumen 装的：" + strings.Join(conflicts, "; "), nil
+		}
+		return "failed", "没有可写的 skills 落点", nil
 	}
 	// 旧版本实体清理（library 内的递归删除）。
 	shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", shareID)
@@ -196,17 +223,30 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 			}
 		}
 	}
-	// 步骤 5：记账。
+	// 步骤 5：记账。部分成功写 partial，并保留冲突/失败明细供网页展示。
+	state := "ok"
+	detail := ""
+	if len(conflicts) > 0 || len(failed) > 0 {
+		state = "partial"
+		var parts []string
+		if len(conflicts) > 0 {
+			parts = append(parts, "冲突："+strings.Join(conflicts, "; "))
+		}
+		if len(failed) > 0 {
+			parts = append(parts, "未装："+strings.Join(uniqueStrings(failed), ", "))
+		}
+		detail = strings.Join(parts, "；")
+	}
 	linkPaths := append([]string{}, created...)
 	sort.Strings(linkPaths)
 	if err := s.cfg.Ledger.Upsert(InstallRecord{
 		Kind: share.KindSkill, ShareID: shareID, Name: ver.Name,
 		Version: ver.Version, ContentSHA: ver.ContentSHA,
-		Agents: detected, LinkPaths: linkPaths, EntityDir: entity, State: "ok",
+		Agents: okAgents, LinkPaths: linkPaths, EntityDir: entity, State: state, Detail: detail,
 	}); err != nil {
 		return "", "", err
 	}
-	return "ok", "", nil
+	return state, detail, nil
 }
 
 // skillIntact 校验记账里的实体与链接都还在、链接仍指向 library（幂等判定）。
@@ -261,11 +301,16 @@ func (s *Syncer) InstallMCPFromContent(shareID string, ver *share.ShareVersion) 
 		return "failed", "定义不是合法的 MCP JSON", nil
 	}
 	spec.Name = ver.Name
-	// 按 transport 分流目标：sse 只有 Claude 支持（§7.6 能力差异）。
+	// 按 transport 与通道能力筛目标：没有 MCP 通道的、不支持该传输的都跳过。
 	var targets, skipped []string
 	for _, a := range detected {
-		if spec.Transport == share.TransportSSE && !agentcfg.SupportsSSE(a) {
-			skipped = append(skipped, a)
+		as, ok := agentcfg.Spec(a)
+		if !ok || !as.HasMCP() {
+			skipped = append(skipped, a+"（无 MCP 通道）")
+			continue
+		}
+		if !as.Supports(spec.Transport) {
+			skipped = append(skipped, a+"（不支持 "+spec.Transport+"）")
 			continue
 		}
 		targets = append(targets, a)
@@ -320,66 +365,84 @@ func (s *Syncer) InstallMCPFromContent(shareID string, ver *share.ShareVersion) 
 		resolved.URL = strings.ReplaceAll(resolved.URL, ref, v)
 	}
 	entrySHA := specSHA(resolved)
-	// 步骤 2：冲突检查，全有或全无。同名条目不是 lumen 装的 → conflict；
-	// 已是目标内容（幂等）或上一版 lumen 装的（升级）→ 允许覆盖。
+	// 步骤 2：逐 agent 冲突检查。同名条目不是 lumen 装的 → 该 agent 跳过，其余
+	// 照装（部分成功）；已是目标内容（幂等）或上一版 lumen 装的（升级）→ 允许。
+	conflictAgents := map[string]bool{}
 	var conflicts []string
 	for _, a := range targets {
 		current, err := s.cfg.Agents.ReadMCP(a)
 		if err != nil {
-			return "", "", fmt.Errorf("读 %s 配置失败: %w", a, err)
+			conflictAgents[a] = true
+			conflicts = append(conflicts, a+"（读配置失败："+err.Error()+"）")
+			continue
 		}
 		for _, e := range current {
 			if e.Name != ver.Name {
 				continue
 			}
-			if specSHA(e) == entrySHA || specSHA(e) == specSHA(spec) {
-				continue // 已是目标内容；无槽 MCP 且内容一致也走这里
+			oldSHA := ""
+			if old != nil {
+				oldSHA = old.AgentEntries[a]
+				if oldSHA == "" {
+					oldSHA = old.EntrySHA // 旧记录只有全局一份
+				}
 			}
-			if old != nil && old.EntrySHA != "" && specSHA(e) == old.EntrySHA {
-				continue // lumen 上一版装的：升级覆盖
+			if specSHA(e) == entrySHA || specSHA(e) == specSHA(spec) || (oldSHA != "" && specSHA(e) == oldSHA) {
+				continue
 			}
+			conflictAgents[a] = true
 			conflicts = append(conflicts, a+"/"+ver.Name)
 		}
 	}
-	if len(conflicts) > 0 {
-		return "conflict", "同名条目不是 lumen 装的：" + strings.Join(conflicts, "; "), nil
-	}
-	// 步骤 3：写入——每个 agent 一步，锁/备份/原子最小改动在 WriteMCP 内；
-	// 多个配置文件经 Atomically 同写同败（§10.2/§10.6）。
-	var paths []string
-	if slices.Contains(targets, share.AgentClaude) && s.cfg.Agents.ClaudeJSON != "" {
-		paths = append(paths, s.cfg.Agents.ClaudeJSON)
-	}
-	if slices.Contains(targets, share.AgentCodex) {
-		paths = append(paths, filepath.Join(s.cfg.Agents.CodexDir, "config.toml"))
-	}
-	var written []string
-	if err := configedit.Atomically(func() error {
-		for _, a := range targets {
-			if err := agentcfg.WriteMCP(s.cfg.Agents, a, ver.Name, resolved,
-				filepath.Join(s.cfg.LibraryDir, "backup")); err != nil {
-				return err
-			}
-			written = append(written, a)
+	// 步骤 3：逐 agent 写入（备份/锁/原子最小改动在 WriteMCP 内）。一个失败
+	// 不阻断其他；写成功的记进 agent_entries。
+	agentEntries := map[string]string{}
+	var written, failed []string
+	for _, a := range targets {
+		if conflictAgents[a] {
+			continue
 		}
-		return nil
-	}, paths...); err != nil {
-		// ErrHeld（Claude 正在保存自己的配置）与其他 IO 一样是环境级：下一轮重试
-		return "", "", err
+		if err := agentcfg.WriteMCP(s.cfg.Agents, a, ver.Name, resolved,
+			filepath.Join(s.cfg.LibraryDir, "backup")); err != nil {
+			failed = append(failed, a+"："+err.Error())
+			continue
+		}
+		written = append(written, a)
+		agentEntries[a] = entrySHA
+	}
+	sort.Strings(written)
+	sort.Strings(conflicts)
+	sort.Strings(failed)
+	if len(written) == 0 {
+		if len(conflicts) > 0 {
+			return "conflict", "同名条目不是 lumen 装的：" + strings.Join(conflicts, "; "), nil
+		}
+		return "failed", "没有可写的 MCP 目标：" + strings.Join(failed, "; "), nil
 	}
 	// 步骤 4：记账（记 lumen 写进去的那份：sha + 槽引用版条目，不存明文值）。
+	state := "ok"
+	detail := "装到 " + strings.Join(written, ", ")
+	if len(skipped) > 0 {
+		detail += "；跳过 " + strings.Join(skipped, ",")
+	}
+	if len(conflicts) > 0 || len(failed) > 0 {
+		state = "partial"
+		if len(conflicts) > 0 {
+			detail += "；冲突 " + strings.Join(conflicts, "; ")
+		}
+		if len(failed) > 0 {
+			detail += "；失败 " + strings.Join(failed, "; ")
+		}
+	}
 	if err := s.cfg.Ledger.Upsert(InstallRecord{
 		Kind: share.KindMCP, ShareID: shareID, Name: ver.Name,
 		Version: ver.Version, ContentSHA: ver.ContentSHA, Agents: written,
-		EntrySHA: entrySHA, EntrySlots: ver.Definition, State: "ok",
+		EntrySHA: entrySHA, EntrySlots: ver.Definition, AgentEntries: agentEntries,
+		State: state, Detail: detail,
 	}); err != nil {
 		return "", "", err
 	}
-	detail := "装到 " + strings.Join(written, ", ")
-	if len(skipped) > 0 {
-		detail += "；跳过 " + strings.Join(skipped, ",") + "（不支持该传输）"
-	}
-	return "ok", detail, nil
+	return state, detail, nil
 }
 
 // specSHA 是条目的 canonical sha（记账比对基准）。
@@ -390,4 +453,36 @@ func specSHA(s share.MCPSpec) string {
 	}
 	sum := sha256.Sum256(b)
 	return hex.EncodeToString(sum[:])
+}
+
+// uniqueStrings 去重并排序。
+func uniqueStrings(in []string) []string {
+	seen := map[string]bool{}
+	out := make([]string, 0, len(in))
+	for _, s := range in {
+		if seen[s] {
+			continue
+		}
+		seen[s] = true
+		out = append(out, s)
+	}
+	sort.Strings(out)
+	return out
+}
+
+// sameAgentSet 比较记账里的 agent 集与本轮检测集；用于「新装了 agent 时补链接」。
+func sameAgentSet(old, detected []string) bool {
+	if len(old) != len(detected) {
+		return false
+	}
+	want := map[string]bool{}
+	for _, a := range old {
+		want[a] = true
+	}
+	for _, a := range detected {
+		if !want[a] {
+			return false
+		}
+	}
+	return true
 }

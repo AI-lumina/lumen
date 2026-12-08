@@ -100,12 +100,13 @@ func TestSkillConflicts(t *testing.T) {
 	if err != nil || len(conf) != 0 {
 		t.Fatalf("our link flagged: conf=%v err=%v", conf, err)
 	}
-	// AgentsDir 里的同名（无论哪个 agent 检测到）→ 冲突
+	// 共享目录（~/.agents/skills）只读：里面的同名条目不算安装冲突——安装
+	// 不往共享目录建链接，拿它做冲突检查会误伤别家。
 	os.Remove(filepath.Join(c.SkillsDir("codex"), "demo"))
 	os.MkdirAll(filepath.Join(c.AgentsDir, "demo"), 0o755)
-	conf, err = c.SkillConflicts([]string{"claude"}, "demo", lib)
-	if err != nil || len(conf) != 1 {
-		t.Fatalf("agentsdir conf=%v err=%v", conf, err)
+	conf, err = c.SkillConflicts([]string{"claude", "codex"}, "demo", lib)
+	if err != nil || len(conf) != 0 {
+		t.Fatalf("shared dir should not conflict: conf=%v err=%v", conf, err)
 	}
 }
 

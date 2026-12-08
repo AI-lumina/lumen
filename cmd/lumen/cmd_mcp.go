@@ -119,14 +119,20 @@ func newMCPInstallOpts() (mcpInstallOpts, error) {
 	}, nil
 }
 
-// detectAgents 返回本机在用的 agent（目录存在才算——lumen 不创建 agent 目录）。
+// detectAgents 返回本机在用的、有 MCP 通道的 agent（目录存在才算——lumen 不
+// 创建 agent 目录）。
 func detectAgents(cfg agentcfg.Config) ([]string, error) {
-	detected := cfg.Detected()
-	if len(detected) == 0 {
-		return nil, errors.New("本机没有检测到 Claude Code 或 Codex；" +
-			"可用 lumen mcp install --print 查看条目，手工粘贴进其他支持 MCP 的 agent")
+	var out []string
+	for _, a := range cfg.Detected() {
+		if spec, ok := agentcfg.Spec(a); ok && spec.HasMCP() {
+			out = append(out, a)
+		}
 	}
-	return detected, nil
+	if len(out) == 0 {
+		return nil, errors.New("本机没有检测到支持 MCP 的 agent；" +
+			"可用 lumen mcp install --print 查看条目形状")
+	}
+	return out, nil
 }
 
 // findForeign 查一个 agent 配置里同名的非 lumen 条目，返回它的描述。
@@ -155,20 +161,18 @@ func entryDesc(e share.MCPSpec) string {
 	}
 }
 
-// mcpPaths 是 detected 各家的配置文件路径（Atomically 的回滚清单）。
+// mcpPaths 是 detected 各家的配置文件路径（预留：需要整体回滚时用）。
 func mcpPaths(cfg agentcfg.Config, detected []string) []string {
 	var paths []string
 	for _, a := range detected {
-		if a == share.AgentClaude {
-			paths = append(paths, cfg.ClaudeJSON)
-		} else {
-			paths = append(paths, filepath.Join(cfg.CodexDir, "config.toml"))
+		if p := cfg.MCMPaths(a); len(p) > 0 {
+			paths = append(paths, p[0])
 		}
 	}
 	return paths
 }
 
-// runMCPInstall 写入（或更新）两家的 lumen 条目；--print 只打印不落盘。
+// runMCPInstall 写入（或更新）所有已检测 agent 的 lumen 条目；--print 只打印。
 func runMCPInstall(args []string, opts mcpInstallOpts) error {
 	printOnly := false
 	for _, a := range args {
@@ -187,7 +191,7 @@ func runMCPInstall(args []string, opts mcpInstallOpts) error {
 	if err != nil {
 		return err
 	}
-	// 所有权检查在全量写入之前：任一家有外来的同名条目就整体拒绝，两份都不动。
+	// 所有权检查先全量做：任一家有外来的同名条目就拒绝，不半写。
 	var conflicts []string
 	for _, a := range detected {
 		f, err := findForeign(opts.Config, a)
@@ -202,24 +206,29 @@ func runMCPInstall(args []string, opts mcpInstallOpts) error {
 		return fmt.Errorf("已有同名条目 %q 不是 lumen 写入的，拒绝覆盖；请改名后重试：%s",
 			mcpName, strings.Join(conflicts, "；"))
 	}
-	if err := configedit.Atomically(func() error {
-		for _, a := range detected {
-			if err := agentcfg.WriteMCP(opts.Config, a, mcpName, spec, opts.BackupDir); err != nil {
-				return err
-			}
+	var written []string
+	var failed []string
+	for _, a := range detected {
+		if err := agentcfg.WriteMCP(opts.Config, a, mcpName, spec, opts.BackupDir); err != nil {
+			failed = append(failed, a+"："+err.Error())
+			continue
 		}
-		return nil
-	}, mcpPaths(opts.Config, detected)...); err != nil {
-		return fmt.Errorf("写入失败（已整体回滚）：%w", err)
+		written = append(written, a)
+	}
+	if len(written) == 0 {
+		return fmt.Errorf("写入失败：%s", strings.Join(failed, "；"))
 	}
 	fmt.Fprintf(opts.Stdout, "已把 %s MCP 条目写进 %s（命令 %s mcp）。\n重启对应 agent 后生效。\n",
-		mcpName, strings.Join(detected, " 与 "), opts.ExePath)
+		mcpName, strings.Join(written, "、"), opts.ExePath)
+	if len(failed) > 0 {
+		fmt.Fprintf(opts.Stdout, "未写入：%s\n", strings.Join(failed, "；"))
+	}
 	return nil
 }
 
-// printMCPEntries 打印两家的条目文本，不落任何盘（D23：任何支持 MCP 的 agent
-// 都能手工粘贴）。打印的是 WriteMCP 实际会写的形状：stdio 在 Claude 的条目里
-// 不写 type（它的缺省就是 stdio）。
+// printMCPEntries 打印参考条目，不落任何盘（D23）。25 家里 22 家有 MCP 通道，
+// `lumen mcp install` 会按各家格式自动写入；这里给出 Claude 形状（mcpServers）
+// 与 Codex 的 TOML 两种最常见的参考。
 func printMCPEntries(opts mcpInstallOpts, spec share.MCPSpec) error {
 	entry := map[string]any{"command": spec.Command, "args": spec.Args}
 	b, err := json.MarshalIndent(map[string]any{"mcpServers": map[string]any{mcpName: entry}}, "", "  ")
@@ -227,12 +236,12 @@ func printMCPEntries(opts mcpInstallOpts, spec share.MCPSpec) error {
 		return err
 	}
 	table := configedit.TOMLTableKey([]string{"mcp_servers", mcpName})
-	fmt.Fprintf(opts.Stdout, `lumen 作为 MCP server（stdio）。两家的条目如下；其他支持 MCP 的 agent 按同形粘贴。
+	fmt.Fprintf(opts.Stdout, `lumen 作为 MCP server（stdio）。有 MCP 通道的 22 家工具由 lumen mcp install 按各自格式写入；下面是两种参考形状。
 
-Claude Code（%%USERPROFILE%%\.claude.json 的 mcpServers）：
+Claude 族（mcpServers，如 ~/.claude.json、~/.cursor/mcp.json）：
 %s
 
-Codex（%%USERPROFILE%%\.codex\config.toml）：
+Codex 族（config.toml）：
 [%s]
 command = %s
 args = ["mcp"]
@@ -263,43 +272,45 @@ func runMCPUninstall(opts mcpInstallOpts) error {
 			mcpName, strings.Join(conflicts, "；"))
 	}
 	var removed []string
-	if err := configedit.Atomically(func() error {
-		for _, a := range detected {
-			changed, err := agentcfg.DeleteMCP(opts.Config, a, mcpName, opts.BackupDir)
-			if err != nil {
-				return err
-			}
-			if changed {
-				removed = append(removed, a)
-			}
+	var failed []string
+	for _, a := range detected {
+		changed, err := agentcfg.DeleteMCP(opts.Config, a, mcpName, opts.BackupDir)
+		if err != nil {
+			failed = append(failed, a+"："+err.Error())
+			continue
 		}
-		return nil
-	}, mcpPaths(opts.Config, detected)...); err != nil {
-		return fmt.Errorf("删除失败（已整体回滚）：%w", err)
+		if changed {
+			removed = append(removed, a)
+		}
 	}
-	if len(removed) == 0 {
-		fmt.Fprintln(opts.Stdout, "两家里都没有 lumen 的 MCP 条目，无需卸载。")
+	if len(removed) == 0 && len(failed) == 0 {
+		fmt.Fprintln(opts.Stdout, "已检测的 agent 里都没有 lumen 的 MCP 条目，无需卸载。")
 		return nil
 	}
-	fmt.Fprintf(opts.Stdout, "已从 %s 移除 lumen MCP 条目。重启对应 agent 后生效。\n",
-		strings.Join(removed, " 与 "))
+	if len(removed) > 0 {
+		fmt.Fprintf(opts.Stdout, "已从 %s 移除 lumen MCP 条目。重启对应 agent 后生效。\n",
+			strings.Join(removed, "、"))
+	}
+	if len(failed) > 0 {
+		return fmt.Errorf("部分删除失败：%s", strings.Join(failed, "；"))
+	}
 	return nil
 }
 
-// runMCPStatus 从两份配置读状态，不写任何东西。
+// runMCPStatus 从各家配置读状态，不写任何东西。
 func runMCPStatus(opts mcpInstallOpts) error {
-	for _, a := range share.SupportedAgents {
-		dir := opts.Config.CodexDir
-		if a == share.AgentClaude {
-			dir = opts.Config.ClaudeDir
-		}
-		if !dirExists(dir) {
-			fmt.Fprintf(opts.Stdout, "%-8s 本机未安装\n", a)
+	for _, a := range agentcfg.Agents {
+		if !a.HasMCP() {
 			continue
 		}
-		entries, err := opts.Config.ReadMCP(a)
+		if !dirExists(opts.Config.Home(a.ID)) {
+			fmt.Fprintf(opts.Stdout, "%-16s 本机未安装\n", a.ID)
+			continue
+		}
+		entries, err := opts.Config.ReadMCP(a.ID)
 		if err != nil {
-			return fmt.Errorf("读 %s 配置失败：%w", a, err)
+			fmt.Fprintf(opts.Stdout, "%-16s 配置读不了：%v\n", a.ID, err)
+			continue
 		}
 		var found *share.MCPSpec
 		for i := range entries {
@@ -310,11 +321,11 @@ func runMCPStatus(opts mcpInstallOpts) error {
 		}
 		switch {
 		case found == nil:
-			fmt.Fprintf(opts.Stdout, "%-8s 未安装\n", a)
+			fmt.Fprintf(opts.Stdout, "%-16s 未安装\n", a.ID)
 		case isOwnLumenEntry(*found):
-			fmt.Fprintf(opts.Stdout, "%-8s 已安装（命令 %s mcp）\n", a, found.Command)
+			fmt.Fprintf(opts.Stdout, "%-16s 已安装（命令 %s mcp）\n", a.ID, found.Command)
 		default:
-			fmt.Fprintf(opts.Stdout, "%-8s 有同名条目，但不是 lumen 写入的（%s）\n", a, entryDesc(*found))
+			fmt.Fprintf(opts.Stdout, "%-16s 有同名条目，但不是 lumen 写入的（%s）\n", a.ID, entryDesc(*found))
 		}
 	}
 	return nil

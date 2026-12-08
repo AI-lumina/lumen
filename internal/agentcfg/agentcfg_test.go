@@ -18,6 +18,12 @@ func setUpHome(t *testing.T) (home string, cfg Config) {
 	home = t.TempDir()
 	t.Setenv("USERPROFILE", home) // os.UserHomeDir 在 Windows 上读它
 	t.Setenv("HOME", home)
+	// 25 家里的 HomeEnv 全部清空：测试世界不能因为本机装过某个工具而漂移。
+	for _, a := range Agents {
+		if a.HomeEnv != "" {
+			t.Setenv(a.HomeEnv, "")
+		}
+	}
 	cfg = Config{}
 	if err := cfg.Fill(); err != nil {
 		t.Fatal(err)
@@ -67,6 +73,20 @@ func TestFillAndDetect(t *testing.T) {
 	}
 }
 
+func TestSkipEnvHidesAgent(t *testing.T) {
+	home, cfg := setUpHome(t)
+	mkdir(t, cfg.ClaudeDir)
+	mkdir(t, cfg.CodexDir)
+	t.Setenv("LUMEN_AGENTS_SKIP", "claude")
+	skipped := cfg
+	if err := skipped.Fill(); err != nil {
+		t.Fatal(err)
+	}
+	if got, want := skipped.Detected(), []string{"codex"}; strings.Join(got, ",") != strings.Join(want, ",") {
+		t.Fatalf("Detected = %v，want %v（home=%s）", got, want, home)
+	}
+}
+
 func TestAgentCapabilities(t *testing.T) {
 	if !ReadsSharedSkills("codex") || ReadsSharedSkills("claude") {
 		t.Error("只有 Codex 直接读 ~/.agents/skills")
@@ -78,8 +98,8 @@ func TestAgentCapabilities(t *testing.T) {
 
 func TestReadMCPEdgeCases(t *testing.T) {
 	_, cfg := setUpHome(t)
-	if _, err := cfg.ReadMCP("cursor"); err != ErrUnsupported {
-		t.Errorf("ReadMCP(cursor) = %v, want ErrUnsupported", err)
+	if _, err := cfg.ReadMCP("nope"); err != ErrUnsupported {
+		t.Errorf("ReadMCP(nope) = %v, want ErrUnsupported", err)
 	}
 	// 文件不存在：这台机器没配过，返回空切片，不是错误。
 	for _, agent := range Supported {

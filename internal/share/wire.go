@@ -119,7 +119,7 @@ func ValidJobStatus(s string) bool { return slices.Contains(JobStatuses, s) }
 
 // InstallStates 是设备能上报的安装状态（device_installs.state 的 CHECK 白名单，
 // 迁移 0002）。上报与记账都以它为准。
-var InstallStates = []string{"ok", "modified", "missing", "needs_secret", "conflict", "source_revoked"}
+var InstallStates = []string{"ok", "partial", "modified", "missing", "needs_secret", "conflict", "source_revoked"}
 
 // ValidInstallState 报告 state 是否合法。
 func ValidInstallState(s string) bool { return slices.Contains(InstallStates, s) }

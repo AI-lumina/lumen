@@ -73,6 +73,8 @@ skill 和 MCP 的配置散落在每个人的机器上（`~/.claude/skills`、`~/
 
 ### 3.2 两家 agent 的官方位置与语法
 
+> 2026-12-07 起资源分发扩到 25 家：唯一事实源是 `internal/agentcfg/agents.go` 的描述表，格式族与取舍见 `plans/2026-12-07-lumen-all-agent-distribution.md`。本节两家内容仍是最初真机验证的基线，新增工具不要往这里抄。
+
 | | Claude Code | Codex |
 |---|---|---|
 | 用户级 skill 目录 | `~/.claude/skills/<name>/SKILL.md` | `~/.codex/skills/`，也读 `~/.agents/skills/` |

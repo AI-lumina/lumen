@@ -106,15 +106,17 @@ func isUnder(root, path string) bool {
 	return rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
 }
 
-// SkillConflicts 做 §7.6 步骤 3 的冲突检查：对 detected 里每个 agent 的 skills
-// 目录、以及两个 agent 都要查的 AgentsDir，已有同名条目且不是我们的链接 → 冲突。
-// 返回冲突目录的路径列表（空 = 全部干净，可以落盘）。调用方先全量检查再落盘。
+// SkillConflicts 做 §7.6 步骤 3 的冲突检查：对 detected 里每个 agent 的自有
+// skills 目录，已有同名条目且不是我们的链接 → 冲突。共享目录只读，不往里建
+// 链接，所以不参与冲突检查（否则会拿别家的条目误伤）。返回冲突路径列表
+// （空 = 全部干净，可以落盘）。调用方先全量检查再落盘。
 func (c Config) SkillConflicts(detected []string, name, libraryRoot string) ([]string, error) {
 	dirs := map[string]bool{}
 	for _, a := range detected {
-		dirs[c.SkillsDir(a)] = true
+		for _, dir := range c.OwnSkillsDirs(a) {
+			dirs[dir] = true
+		}
 	}
-	dirs[c.AgentsDir] = true
 	var conflicts []string
 	for dir := range dirs {
 		p := filepath.Join(dir, name)

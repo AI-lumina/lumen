@@ -119,6 +119,17 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 		})
 	}
 	if err := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, reports); err != nil {
+		// 旧服务端只认 claude/codex：整批 400 时把 agents 过滤成子集重试一次。
+		if st, rejected := client.IsRejected(err); rejected && st == http.StatusBadRequest {
+			legacy := make([]share.InstallReport, 0, len(reports))
+			for _, r := range reports {
+				r.Agents = legacyAgents(r.Agents)
+				legacy = append(legacy, r)
+			}
+			if retryErr := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, legacy); retryErr == nil {
+				return
+			}
+		}
 		s.errorf("put installs: %v", err)
 	}
 }
