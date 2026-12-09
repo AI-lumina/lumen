@@ -26,14 +26,19 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleListTranscripts 分页列出当前用户可见的 transcripts。
-// query: repo（repo id，可选）、cursor（keyset 游标）、limit（1..100，默认 20）。
-// mine（可选，值为 1 时只列本人上传的）。
+// query: repo（repo id，可选）、folder（cwd，可选；空值 = 未归类）、mine（1 = 只列本人）、
+// cursor（keyset 游标）、limit（1..100，默认 20）。
 func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
 	q := r.URL.Query()
 	var repoID *string
 	if repo := q.Get("repo"); repo != "" {
 		repoID = &repo
+	}
+	var folder *string
+	if q.Has("folder") {
+		v := q.Get("folder")
+		folder = &v
 	}
 	limit := 20
 	if v := q.Get("limit"); v != "" {
@@ -47,7 +52,7 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, q.Get("mine") == "1", q.Get("cursor"), limit)
+	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, folder, q.Get("mine") == "1", q.Get("cursor"), limit)
 	if errors.Is(err, db.ErrBadCursor) {
 		writeErr(w, 400, "bad_request")
 		return
@@ -61,6 +66,17 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		next = db.TranscriptCursor(&rows[len(rows)-1])
 	}
 	writeJSON(w, 200, map[string]any{"transcripts": rows, "nextCursor": next})
+}
+
+// handleListFolders 列出当前用户可见会话的工作目录分组（会话页左侧项目栏）。
+// 按最后活动倒序；NULL/” cwd 合并为未归类（key 为空串）。
+func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
+	folders, err := s.DB.ListVisibleFolders(UserFrom(r).ID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"folders": folders})
 }
 
 // commitJSON 是详情页侧栏的 commit 视图。

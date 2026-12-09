@@ -48,7 +48,7 @@ func ptrBool(b bool) *bool { return &b }
 
 func ptrString(s string) *string { return &s }
 
-// 迁移 0002 建了七张表；之后每加一个迁移，这里的版本号都要跟着改（现在是 0005）。
+// 迁移 0002 建了七张表；之后每加一个迁移，这里的版本号都要跟着改（现在是 0008）。
 func TestShareMigrationCreatesTables(t *testing.T) {
 	d := openShareTestDB(t)
 	for _, table := range []string{"devices", "device_catalog", "shares", "share_versions", "drafts", "jobs", "device_installs"} {
@@ -58,8 +58,8 @@ func TestShareMigrationCreatesTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err := d.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 6 {
-		t.Errorf("schema 版本 = %d, %v；want 6", version, err)
+	if err := d.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 8 {
+		t.Errorf("schema 版本 = %d, %v；want 8", version, err)
 	}
 }
 

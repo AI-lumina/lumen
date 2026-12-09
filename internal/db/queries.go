@@ -78,10 +78,10 @@ func decodeTranscriptCursor(cursor string) (ms int64, id string, err error) {
 }
 
 // ListVisibleTranscripts 按 CanSee 谓词列出 transcripts，(created_at,id) DESC keyset 分页。
-// repoID 非 nil 时按 repo 过滤；mine 为 true 时只列本人上传的（手工关联的挑选列表用）；
-// cursor 为上一页返回的 TranscriptCursor（空串 = 第一页）；limit<=0 视为 20。
-// 谓词与 CanSeeTranscript 同构（acl.go 片段）。
-func (d *DB) ListVisibleTranscripts(userID string, repoID *string, mine bool, cursor string, limit int) ([]TranscriptRow, error) {
+// repoID 非 nil 时按 repo 过滤；folder 非 nil 时按 cwd 过滤（空串 = 未归类，即 NULL 或 ”）；
+// mine 为 true 时只列本人上传的；cursor 为上一页返回的 TranscriptCursor（空串 = 第一页）；
+// limit<=0 视为 20。谓词与 CanSeeTranscript 同构（acl.go 片段）。
+func (d *DB) ListVisibleTranscripts(userID string, repoID *string, folder *string, mine bool, cursor string, limit int) ([]TranscriptRow, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -97,6 +97,14 @@ func (d *DB) ListVisibleTranscripts(userID string, repoID *string, mine bool, cu
 	if repoID != nil {
 		q += ` AND t.repo_id = ?`
 		args = append(args, *repoID)
+	}
+	if folder != nil {
+		if *folder == "" {
+			q += ` AND (t.cwd IS NULL OR t.cwd = '')`
+		} else {
+			q += ` AND t.cwd = ?`
+			args = append(args, *folder)
+		}
 	}
 	if cursor != "" {
 		ms, id, err := decodeTranscriptCursor(cursor)

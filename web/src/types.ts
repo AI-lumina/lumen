@@ -98,6 +98,15 @@ export interface RepoRow {
   createdAt: number;
 }
 
+// GET /api/transcripts/folders → handleListFolders（db.FolderGroup）
+export interface FolderGroup {
+  key: string;
+  path: string;
+  sessions: number;
+  tokens: number;
+  lastActivity: number;
+}
+
 // 详情响应 = TranscriptRow 平铺字段 + 落盘 UnifiedTranscript JSON + commits
 // （read_handlers.go handleGetTranscript）。
 export interface TranscriptDetail extends TranscriptRow {

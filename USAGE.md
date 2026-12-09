@@ -75,6 +75,8 @@ lumen status                              # 查看登录态、watcher 是否在�
 
 装好后守护进程每 10 秒扫一次本机会话（`~/.codex/sessions`、`~/.claude/projects`、`~/.zcode/cli/db/db.sqlite`），脱敏后上传。**哪些仓库会上传默认是 denylist**：显式 `lumen deny` 过的目录不上传，其余都上；想反过来用白名单模式见 §11 的 `allow`。
 
+Codex 会话按**线程**计，与 Codex 客户端的项目视图对得上：一个线程就是一个会话——它被续接后拆成的多个 rollout 段（含压缩成 `.zst` 的归档）会拼成一份完整会话，「开始」时间取最早一段；agent 派生的 subagent 线程不是你的会话，不采集。老版本会把 subagent 线程当成会话传上去（项目里的会话数因此虚高），升级后跑一次 `lumen prune-codex` 清掉这些历史行。
+
 只想手动传一个会话文件：`lumen upload <会话文件路径>`。
 
 ## 4. 桌面客户端全功能导览
@@ -111,12 +113,13 @@ lumen status                              # 查看登录态、watcher 是否在�
 
 ### 4.3 会话：仪表盘、列表与详情
 
-登录后第一眼是**会话仪表盘**：个人维度的会话数 / Tokens / 费用 / Top 模型四张卡 + 每日 tokens 柱图（近 7 天 / 30 天切换）+ 按仓库过滤的会话列表。admin 另有「团队」tab 看全队汇总。
+登录后第一眼是**会话仪表盘**：个人维度的会话数 / Tokens / 费用 / Top 模型四张卡 + 每日 tokens 柱图（近 7 天 / 30 天切换）+ 按项目文件夹归类的会话列表。左侧栏按工作目录（`cwd`）列出项目文件夹，点选后右侧列表与统计卡片跟随；「全部会话」回到全局时间线。admin 另有「团队」tab 看全队汇总。
 
 ![会话仪表盘与列表（桌面客户端）](docs/images/usage-gui-sessions.png)
 
-- **列表行**：来源徽标（codex / claude-code / ZCode / hook-工具名）、模型、仓库与分支、消息数与工具调用数、增删行数、tokens 与费用、时间、@上传者。
-- **筛选**：右上角搜索框（模型 / 用户）+ 仓库下拉；个人 / 团队切换只对 admin 有意义（成员只有个人维度）。
+- **列表行**：来源徽标（codex / claude-code / ZCode / hook-工具名）、模型、目录名（全部视图显示）、仓库与分支、消息数与工具调用数、增删行数、tokens 与费用、时间、@上传者。
+- **筛选**：左侧项目文件夹栏（窄屏变成顶栏下拉）+ 搜索框（模型 / 用户 / 目录）+ 仓库下拉（次级筛选，可与文件夹叠加）；个人 / 团队切换只对 admin 有意义（成员只有个人维度）。
+- 选中文件夹会写进地址栏 `?folder=<cwd>`，刷新 / 分享 / 前进后退都保持；空 cwd 的会话归到「未归类」。
 - 点任意一行进入**会话详情**：头部是完整元信息（来源、模型、作者、仓库 / 分支、Tokens 与混合计费、消息数与工具次数、开始与最后活动时间），下面是消息流（工具调用折叠成步骤条、图片内嵌预览、代码 word-diff），右侧是关联的 **commits** 侧栏。
 
 ![会话详情（桌面客户端）](docs/images/usage-gui-transcript.png)
@@ -396,7 +399,8 @@ lumen library uninstall <name>    # 本地卸载（服务端状态由守护进�
 | `lumen status` | 登录态 + watcher 运行状态 |
 | `lumen watch` | 前台启动采集循环 `[--once] [--backfill] [--interval 10s] [--quiet] [--detach]`（`install` 之后通常不用手敲；`--detach` 后台分离，登录自启不弹终端） |
 | `lumen install` | 复制到稳定路径 + 注册开机自启 + 立即拉起 |
-| `lumen upload <file>` | 手动上传单个会话文件（按路径识别来源：`.claude/projects/` 或 `.codex/sessions/` 之下） |
+| `lumen upload <file>` | 手动上传单个会话文件（按路径识别来源：`.claude/projects/` 或 `.codex/sessions/` 之下；Codex 给任一段的路径即可，会按整线程上传） |
+| `lumen prune-codex` | 清掉老版本误传的 Codex subagent 线程（只删当前登录用户自己的行；升级后跑一次即可） |
 | `lumen allow` / `deny` | 允许/禁止当前目录对应仓库的上传 |
 | `lumen share on\|off` | 打开/关闭 skill 与 MCP **清单**的上报 |
 | `lumen hooks install\|remove\|status [--tool <id>]` | hook 采集条目的安装/卸载/查看（§7；GUI 见 §4.8） |
