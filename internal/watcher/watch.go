@@ -448,15 +448,19 @@ func skippedBySettings(cfg Config, f DiscoveredFile, deniedSeen map[string]bool)
 }
 
 // convert 按来源加载并转换（含图片 blob 提取）。文件来源读文件；zcode 查库。
+// Codex 读线程的全部 rollout 段（.zst 归档流式解压），按时间拼成一份再转换。
 func convert(cfg Config, f DiscoveredFile) (*transcript.ConversionResult, error) {
 	switch f.Source {
-	case transcript.SourceClaudeCode, transcript.SourceCodex:
+	case transcript.SourceClaudeCode:
 		data, err := os.ReadFile(f.Path)
 		if err != nil {
 			return nil, fmt.Errorf("read: %w", err)
 		}
-		if f.Source == transcript.SourceClaudeCode {
-			return claudecode.Convert(data, claudecode.Options{})
+		return claudecode.Convert(data, claudecode.Options{})
+	case transcript.SourceCodex:
+		data, err := ReadCodexSegments(f.Paths())
+		if err != nil {
+			return nil, fmt.Errorf("read: %w", err)
 		}
 		return codex.Convert(data, codex.Options{})
 	case transcript.SourceZcode:
@@ -478,7 +482,7 @@ func scanAndReportCommits(ctx context.Context, cfg Config, store *LocalStore, f 
 	case transcript.SourceClaudeCode:
 		commits, err = ScanClaudeCommits(f.Path)
 	case transcript.SourceCodex:
-		commits, err = ScanCodexCommits(f.Path)
+		commits, err = ScanCodexCommits(f.Paths()...)
 	case transcript.SourceZcode:
 		commits, err = scanZcodeCommits(cfg.ZcodeDir, f.SessionID)
 	}

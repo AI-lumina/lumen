@@ -33,7 +33,7 @@ func cmdUpload(args []string) error {
 		return err
 	}
 
-	data, err := os.ReadFile(path)
+	data, err := readForUpload(src, path)
 	if err != nil {
 		return err
 	}
@@ -54,6 +54,19 @@ func cmdUpload(args []string) error {
 	fmt.Printf("上传成功：id=%s status=%s\n查看：%s/t/%s\n",
 		res.ID, res.Status, strings.TrimRight(host, "/"), res.ID)
 	return nil
+}
+
+// readForUpload 读出要上传的原文。Codex 的会话可能分散在多个 rollout 段（含 .zst
+// 归档）：按整线程读，只传一段会把服务端那条完整记录覆盖成残缺的。
+func readForUpload(src transcript.Source, path string) ([]byte, error) {
+	if src == transcript.SourceCodex {
+		segs, err := watcher.CodexThreadFiles(path)
+		if err != nil {
+			return nil, err
+		}
+		return watcher.ReadCodexSegments(segs)
+	}
+	return os.ReadFile(path)
 }
 
 // convertBySource 按来源分发到对应解析器（含图片 blob 提取）。

@@ -170,11 +170,17 @@ func recordTime(ts string) string {
 // ScanCodexCommits 从 Codex rollout JSONL 回读成功的 git commit：
 // function_call（arguments 的 cmd/command 含 git commit）与同 call_id 的
 // function_call_output 配对解析。失败输出（fatal 等）不匹配即忽略。
-func ScanCodexCommits(path string) ([]Commit, error) {
-	data, err := os.ReadFile(path)
+// 传入一个线程的全部 rollout 段（.jsonl / .jsonl.zst）时按顺序合并后再扫描：
+// 一次调用与它的输出可能分落在相邻两段里。
+func ScanCodexCommits(paths ...string) ([]Commit, error) {
+	data, err := ReadCodexSegments(paths)
 	if err != nil {
 		return nil, err
 	}
+	return scanCodexCommits(data), nil
+}
+
+func scanCodexCommits(data []byte) []Commit {
 	var commits []Commit
 	pending := make(map[string]bool) // call_id → 等待结果
 
@@ -209,7 +215,7 @@ func ScanCodexCommits(path string) ([]Commit, error) {
 			}
 		}
 	}
-	return commits, nil
+	return commits
 }
 
 // execCommandText 从 function_call arguments JSON 取 cmd/command 字符串。
