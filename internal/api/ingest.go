@@ -49,7 +49,21 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	now := time.Now().UnixMilli()
+	// 会话的开始/最后活动取内容里的时间戳，而不是入库时刻：历史会话补传时
+	// 「开始」不应显示成今天，「最后活动」也不应随着重传漂移。
+	now := time.Now()
+	start, last := tr.SessionTimes()
+	if start.IsZero() {
+		start = now
+	}
+	if last.IsZero() {
+		last = now
+	}
+	if last.Before(start) {
+		last = start
+	}
+	startMs, lastMs := start.UnixMilli(), last.UnixMilli()
+
 	tx, err := s.DB.Begin()
 	if err != nil {
 		writeErr(w, 500, "internal")
@@ -58,7 +72,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	defer tx.Rollback()
 
 	// repo upsert 与 transcript 写入同一事务：无 TOCTOU，回滚不残留孤儿 repo
-	repoID, err := upsertRepo(tx, tr.Git)
+	repoID, err := upsertRepo(tx, tr.Git, lastMs, now.UnixMilli())
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -92,6 +106,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			writeErr(w, 500, "internal")
 			return
 		}
+		// 重传同样的内容也顺手修正行时间：历史行的 created_at/updated_at 是
+		// 入库时刻（见本函数上方），靠这次 UPDATE 收敛到内容时间。
+		if err := updateTranscriptTimes(tx, existingID, startMs, lastMs); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
 		if err := tx.Commit(); err != nil {
 			writeErr(w, 500, "internal")
 			return
@@ -117,12 +137,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			lines_added=excluded.lines_added, lines_removed=excluded.lines_removed,
 			input_tokens=excluded.input_tokens, cached_input_tokens=excluded.cached_input_tokens,
 			output_tokens=excluded.output_tokens, reasoning_tokens=excluded.reasoning_tokens,
-			total_tokens=excluded.total_tokens, updated_at=excluded.updated_at`,
+			total_tokens=excluded.total_tokens,
+			created_at=MIN(transcripts.created_at, excluded.created_at), updated_at=excluded.updated_at`,
 		id, repoID, user.ID, tr.ID, string(tr.Source), declared,
 		tr.Model, tr.Cwd, tr.BlendedTokens, tr.CostUSD, tr.MessageCount, tr.ToolCount,
 		tr.UserMsgCount, tr.FilesChanged, tr.LinesAdded, tr.LinesRemoved,
 		tr.TokenUsage.InputTokens, tr.TokenUsage.CachedInputTokens, tr.TokenUsage.OutputTokens,
-		tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, now, now)
+		tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, startMs, lastMs)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -149,14 +170,16 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 // upsertRepo 在事务内 upsert repo 并返回其 id（git 无 repo 信息时返回 nil）。
 // INSERT..ON CONFLICT 消除并发首写同一 repo 的 TOCTOU，再 SELECT 取实际行 id。
-func upsertRepo(tx *sql.Tx, git *transcript.GitContext) (*string, error) {
+// last_activity 取会话的最后活动时间并只增不减：补传历史会话不该把仓库的
+// 「最后活动」拉回过去。
+func upsertRepo(tx *sql.Tx, git *transcript.GitContext, lastActivity, now int64) (*string, error) {
 	if git == nil || git.Repo == nil || *git.Repo == "" {
 		return nil, nil
 	}
-	now := time.Now().UnixMilli()
 	if _, err := tx.Exec(`INSERT INTO repos (id, repo, last_activity, created_at) VALUES (?,?,?,?)
-		ON CONFLICT(repo) DO UPDATE SET last_activity=excluded.last_activity`,
-		db.NewID(), *git.Repo, now, now); err != nil {
+		ON CONFLICT(repo) DO UPDATE SET
+			last_activity=MAX(COALESCE(repos.last_activity, 0), excluded.last_activity)`,
+		db.NewID(), *git.Repo, lastActivity, now); err != nil {
 		return nil, err
 	}
 	var id string
@@ -164,6 +187,17 @@ func upsertRepo(tx *sql.Tx, git *transcript.GitContext) (*string, error) {
 		return nil, err
 	}
 	return &id, nil
+}
+
+// updateTranscriptTimes 把行时间收敛到本次上传内容的时间边界。created_at 取
+// MIN：历史行存的是入库时刻（晚于真实开始），本次开始更早时正好修正；之后的
+// 重传不会把开始时间往后推。updated_at 直接对齐内容，否则历史行的入库时刻
+// 永远比真实最后活动晚。
+func updateTranscriptTimes(tx *sql.Tx, id string, startMs, lastMs int64) error {
+	_, err := tx.Exec(`UPDATE transcripts
+		SET created_at=MIN(created_at, ?), updated_at=?
+		WHERE id=?`, startMs, lastMs, id)
+	return err
 }
 
 // blobRefRe 匹配 transcript JSON 中全部内容寻址 blob 引用（如 ImageRef.Sha256）。

@@ -58,6 +58,13 @@ func main() {
 
 	s := api.New(d, secret)
 	s.BlobDir = *dataDir
+	// 历史会话时间回填：早期 ingest 把 created_at/updated_at 写成了入库时刻。
+	// 要逐份读 transcript JSON，放后台跑，不阻塞监听；app_meta 标记保证只跑一次。
+	go func() {
+		if _, err := s.RepairTranscriptTimes(); err != nil {
+			log.Printf("transcript times repair: %v", err)
+		}
+	}()
 	router := s.Router()
 	api.RegisterStatic(router) // 嵌入的前端（/ 非 /api 路径；webdist 未构建时为占位页）
 	log.Printf("lumen-server %s listening on %s (data: %s)", version.String(), *addr, *dataDir)

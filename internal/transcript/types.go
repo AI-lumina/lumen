@@ -134,6 +134,36 @@ type UnifiedTranscript struct {
 	Messages      []Message   `json:"messages"`
 }
 
+// SessionTimes 返回会话内容的开始时间与最后活动时间：消息时间戳的最小/最大值，
+// 再与顶层 Timestamp 取包络。
+//
+// 顶层 Timestamp 在各来源里的语义并不一致：claude-code / codex 取的是最后一条
+// 记录（收尾），zcode / hook 取的是会话创建时间（起点）。取包络后，两种语义
+// 都能得到正确的起止边界；消息完全没有时间戳时退化为顶层时间。
+func (t *UnifiedTranscript) SessionTimes() (start, last time.Time) {
+	for i := range t.Messages {
+		ts := t.Messages[i].Timestamp
+		if ts == nil || ts.IsZero() {
+			continue
+		}
+		if start.IsZero() || ts.Before(start) {
+			start = *ts
+		}
+		if last.IsZero() || ts.After(last) {
+			last = *ts
+		}
+	}
+	if !t.Timestamp.IsZero() {
+		if start.IsZero() || t.Timestamp.Before(start) {
+			start = t.Timestamp
+		}
+		if last.IsZero() || t.Timestamp.After(last) {
+			last = t.Timestamp
+		}
+	}
+	return start, last
+}
+
 // ConversionResult 是转换器的完整输出：统一 transcript 与其引用的内容寻址 blob。
 // Blobs 键为小写 hex sha256（对应解码后的图片字节），值是原始图片字节；
 // transcript 内 Message.Images 的 Sha256 与键一一对应（同一图片内容只存一份）。

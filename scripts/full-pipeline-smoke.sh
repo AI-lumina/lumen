@@ -169,15 +169,32 @@ printf -- '---\nname: greet\ndescription: 全链路冒烟 skill\n---\nsay hi\n' 
 printf -- '---\nname: codex-only\ndescription: 只在 Codex 目录\n---\nhi\n' > "$WORK/home/.codex/skills/codex-only/SKILL.md"
 
 # craft_session <输出文件> <会话id> [标记]：拿 testdata 的 codex 会话改 cwd / id / 首条用户消息。
-# cwd 传 Windows 形态（解析器只认真实文件系统路径）；session_meta 与 turn_context 里
-# 的 cwd 都要改——turn_context 每次出现都会覆盖（convert.go 的既有语义）。
+# cwd 传 Windows 形态（解析器只认真实文件系统路径）；session_meta 与 turn_context
+# 里的 cwd 都要改——turn_context 每次出现都会覆盖（convert.go 的既有语义）。
+# 时间戳也要改成「刚刚」：ingest 现在按会话内容时间落 created_at（2026-12-08 起），
+# 夹具里的 1 月时间会正确地落到统计窗口（默认 7 天）之外，统计断言就对不上了。
 craft_session() {
   python - "$REPO/internal/transcript/testdata/codex-crud.jsonl" "$1" "$2" "$NWORK/repo" "${3:-}" <<'PY'
 import json, pathlib, sys
+from datetime import datetime, timedelta, timezone
 src, dst, sess_id, cwd, marker = sys.argv[1], sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5]
+lines = pathlib.Path(src).read_text(encoding="utf-8").splitlines()
+now = datetime.now(timezone.utc)
+def retimes(v, offset_seconds):
+    if isinstance(v, dict):
+        for k, item in v.items():
+            if k == "timestamp" and isinstance(item, str):
+                v[k] = (now - timedelta(seconds=offset_seconds)).isoformat().replace("+00:00", "Z")
+            else:
+                retimes(item, offset_seconds)
+    elif isinstance(v, list):
+        for item in v:
+            retimes(item, offset_seconds)
 out = []
-for i, line in enumerate(pathlib.Path(src).read_text(encoding="utf-8").splitlines()):
+for i, line in enumerate(lines):
     d = json.loads(line)
+    # 先后的记录保持先后：整体落在过去一分钟内，越靠后的行越新。
+    retimes(d, len(lines) - i)
     p = d.get("payload", {})
     if p.get("cwd"):
         p["cwd"] = cwd
