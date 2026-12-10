@@ -89,16 +89,24 @@ printf '{"host":"%s"}' "$BASE" > "$WORK/config/server.json"
   echo "隔离没有生效，不启动 watcher（USERPROFILE=$USERPROFILE，LUMEN_CONFIG_DIR=$LUMEN_CONFIG_DIR）"
   exit 2
 }
-# 分享循环启动后立刻跑第一轮，等它几秒就够。
+# 分享循环启动后立刻跑第一轮；轮询等设备登记（最多 30 秒）——发行包验收里各冒烟
+# 背靠背跑，机器忙时固定 sleep 8 秒会偶发不够（2026-12-09 验收踩过：设备数 0）。
 LUMEN_TOKEN="$CLI_TOKEN" "$WORK/lumen.exe" watch --quiet > "$WORK/watch.log" 2>&1 &
 WATCH_PID=$!
-sleep 8
+REGISTERED=""
+for _ in $(seq 1 60); do
+  REGISTERED=$(curl -sf -H "Authorization: Bearer $WEB_TOKEN" "$BASE/api/shares/catalog" 2>/dev/null |
+    python -c 'import json,sys; print(len(json.load(sys.stdin).get("devices", [])))' 2>/dev/null || echo 0)
+  [ "$REGISTERED" = "1" ] && break
+  sleep 0.5
+done
 kill "$WATCH_PID" 2>/dev/null || true
 wait "$WATCH_PID" 2>/dev/null || true
 WATCH_PID=""
 
 curl -sf -H "Authorization: Bearer $WEB_TOKEN" "$BASE/api/shares/catalog" > "$WORK/catalog.json"
 if [ -s "$WORK/watch.log" ]; then echo "--- watcher 日志 ---"; cat "$WORK/watch.log"; fi
+[ "$REGISTERED" = "1" ] || echo "注意：等待期内设备没有登记上来（watcher 可能没起来）"
 
 CATALOG="$WORK/catalog.json" "$BUN" -e '
 const v = JSON.parse(require("fs").readFileSync(process.env.CATALOG, "utf8"));
