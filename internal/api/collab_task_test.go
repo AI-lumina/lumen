@@ -139,13 +139,17 @@ func TestTaskEndpoints(t *testing.T) {
 
 func TestTaskBriefEndpoint(t *testing.T) {
 	f := newCollabFixture(t)
-	tk := f.mustCreateTask(t, "实现登录页 [lumen-task:T-9]")
+	tk := f.mustCreateTask(t, "实现登录页")
 	var out struct {
 		Brief string `json:"brief"`
 	}
 	f.ok(t, "peer", "GET", "/api/tasks/"+tk.ID+"/brief", nil, &out)
-	if !strings.HasPrefix(out.Brief, "[lumen-task:T-1] 实现登录页 [lumen task:T-9]\n") {
+	// 首行是任务号加标题；会话挂到任务上改为手工关联，简报里不再带任务标记。
+	if !strings.HasPrefix(out.Brief, "T-1 实现登录页\n") {
 		t.Errorf("brief = %q", out.Brief)
+	}
+	if strings.Contains(out.Brief, "lumen-task") {
+		t.Errorf("brief must not carry task markers: %q", out.Brief)
 	}
 	if !strings.Contains(out.Brief, "## 完成后") {
 		t.Errorf("brief is truncated: %q", out.Brief)

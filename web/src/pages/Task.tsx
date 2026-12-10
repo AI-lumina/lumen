@@ -304,7 +304,7 @@ export default function TaskPage() {
         }
       >
         <p className="text-xs text-zinc-500">
-          给 agent 的任务简报（含任务标记 {t.id}，agent 复述标记即可关联会话）。
+          给 agent 的任务简报：贴进任何 agent 即可开始。会话挂到任务上由你手工完成（见下方「关联会话」）。
         </p>
         {briefOpen && (
           <div className="mt-2">
@@ -423,7 +423,7 @@ export default function TaskPage() {
         />
       )}
 
-      {/* 关联自己的会话弹层 */}
+      {/* 关联会话弹层 */}
       {linkOpen && (
         <LinkSessionDialog
           task={t}
@@ -589,14 +589,14 @@ function SessionsSection({
       right={
         !readOnly && (
           <button onClick={onLinkOpen} className={btnCls}>
-            关联自己的会话
+            关联会话
           </button>
         )
       }
     >
       {task.sessions.length === 0 && (
         <p className="text-xs text-zinc-600">
-          还没有关联会话。agent 回复里的任务标记被采集后自动关联；也可以在上方手工关联自己上传的会话。
+          还没有关联会话。点「关联会话」从归属本项目的会话里挑。
         </p>
       )}
       <div className="space-y-1.5">
@@ -688,14 +688,18 @@ function SessionRow({
   );
 }
 
-// 关联自己的会话：GET /api/transcripts?mine=1 挑选（过滤已在任务上的），POST 关联。
+// 关联会话（任务侧）：从归属本项目、本人上传的会话里挑（GET /api/transcripts?project=&mine=1），
+// 过滤已在任务上的，POST 关联。会话要先归属项目——成员在项目「会话」页把自己的文件夹关联上去。
 function LinkSessionDialog({ task, onClose }: { task: TaskDetail; onClose: () => void }) {
   const [filter, setFilter] = useState("");
   const [busyId, setBusyId] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
   const q = useQuery({
-    queryKey: ["transcripts", "mine"],
-    queryFn: () => api<{ transcripts: TranscriptRow[] }>(`/api/transcripts?mine=1&limit=50`),
+    queryKey: ["transcripts", "project-link", task.projectId],
+    queryFn: () =>
+      api<{ transcripts: TranscriptRow[] }>(
+        `/api/transcripts?project=${encodeURIComponent(task.projectId)}&mine=1&limit=100`,
+      ),
   });
 
   const linked = new Set(task.sessions.map((s) => s.transcriptId));
@@ -727,7 +731,7 @@ function LinkSessionDialog({ task, onClose }: { task: TaskDetail; onClose: () =>
     >
       <div className="max-h-[80vh] w-full max-w-xl overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950 p-5">
         <div className="mb-3 flex items-center justify-between">
-          <h3 className="text-base font-medium text-zinc-100">关联自己的会话</h3>
+          <h3 className="text-base font-medium text-zinc-100">关联会话</h3>
           <button
             onClick={onClose}
             disabled={!!busyId}
@@ -737,7 +741,7 @@ function LinkSessionDialog({ task, onClose }: { task: TaskDetail; onClose: () =>
           </button>
         </div>
         <p className="mb-3 text-xs text-zinc-500">
-          只能关联你本人上传的会话（同意只来自会话的主人）；最近 50 条。
+          候选是归属本项目、由你上传的会话（最近 100 条）；只能挂自己的会话。
         </p>
         {error && (
           <p className="mb-3 rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
@@ -753,9 +757,26 @@ function LinkSessionDialog({ task, onClose }: { task: TaskDetail; onClose: () =>
         />
         {q.isLoading && <p className="py-8 text-center text-sm text-zinc-500">加载中…</p>}
         {!q.isLoading && rows.length === 0 && (
-          <p className="py-8 text-center text-sm text-zinc-500">
-            {q.error ? "会话列表加载失败。" : "没有可关联的会话（都已在任务上，或还没有上传过会话）。"}
-          </p>
+          <div className="py-8 text-center text-sm text-zinc-500">
+            {q.error ? (
+              "会话列表加载失败。"
+            ) : (
+              <>
+                <p>
+                  {q.data && q.data.transcripts.length > 0
+                    ? "项目里的会话都已挂在这个任务上。"
+                    : "还没有归属本项目、由你上传的会话。"}
+                </p>
+                <Link
+                  to={`/projects/${task.projectId}?tab=sessions`}
+                  onClick={onClose}
+                  className="mt-2 inline-block text-xs text-sky-400 hover:underline"
+                >
+                  去项目的「会话」页关联文件夹 →
+                </Link>
+              </>
+            )}
+          </div>
         )}
         <div className="space-y-1">
           {rows.map((r) => (

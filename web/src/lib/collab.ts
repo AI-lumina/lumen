@@ -79,7 +79,7 @@ export function compareTasks(
   return d !== 0 ? d : a.createdAt - b.createdAt;
 }
 
-// 会话关联方式（task.SessionLink.How）的展示。
+// 会话关联方式（task.SessionLink.How）的展示。marker 是升级前由任务标记自动挂上的历史关联。
 export const HOW_LABEL: Record<string, string> = {
   marker: "标记",
   manual: "手工",
@@ -183,6 +183,10 @@ export function describeEvent(
       return `关联了仓库 ${evStr(d, "repo")}`;
     case "project_repo_removed":
       return `移除了仓库 ${evStr(d, "repo")}`;
+    case "project_folder_added":
+      return `关联了文件夹 ${evStr(d, "folder") || "未归类"}`;
+    case "project_folder_removed":
+      return `解除了文件夹 ${evStr(d, "folder") || "未归类"} 的关联`;
     case "project_updated": {
       const fields = evStrList(d, "fields");
       return fields.length > 0 ? `更新了项目 ${fields.join("、")}` : "更新了项目";

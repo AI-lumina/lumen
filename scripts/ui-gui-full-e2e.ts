@@ -441,8 +441,72 @@ try {
     await waitFor(cdp, `(() => { const b = Array.from(document.querySelectorAll("button")).find((x) => x.textContent.trim() === "进行中"); return b && b.className.includes("emerald"); })()`, "状态翻正");
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "展开预览")`), "点不到展开预览");
     await waitFor(cdp, `document.body.innerText.includes("项目：GUI 冒烟项目")`, "简报渲染");
-    assert(await cdp.eval<boolean>(`document.body.innerText.includes("[lumen-task:")`), "简报应带任务标记");
+    // 会话挂到任务上改为手工关联：简报首行是任务号加标题，不再带任务标记。
+    const brief = await cdp.eval<string>(`document.body.innerText`);
+    assert(brief.includes("T-1 GUI 建的任务"), "简报首行应是任务号加标题");
+    assert(!brief.includes("lumen-task"), "简报不应再带任务标记");
     await cdp.shot("09-task-detail");
+  }, cdp);
+
+  // 9b) 项目「会话」页：关联文件夹 → 会话归属项目 → 关联任务 → 任务页出现关联会话。
+  await step("项目会话（关联文件夹与关联任务）", async () => {
+    // 详情页没有顶栏：点面包屑回项目。
+    assert(
+      await cdp.eval<boolean>(`window.__e2e.clickContaining("a", "GUI 冒烟项目")`),
+      "点不到面包屑里的项目",
+    );
+    await waitFor(
+      cdp,
+      `${READY} && location.pathname.startsWith("/projects/") && !document.body.innerText.includes("加载中")`,
+      "项目页",
+    );
+    await injectHelpers(cdp);
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "会话")`), "点不到会话 tab");
+    await waitFor(cdp, `document.body.innerText.includes("关联文件夹（0）")`, "会话页");
+    assert(
+      await cdp.eval<boolean>(`window.__e2e.clickText("button", "＋ 关联文件夹")`),
+      "点不到关联文件夹",
+    );
+    await waitFor(
+      cdp,
+      `!!Array.from(document.querySelectorAll("button")).find((b) => b.textContent.trim() === "关联")`,
+      "目录候选",
+    );
+    await cdp.shot("09b-folder-picker");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "关联")`), "点不到关联按钮");
+    await waitFor(cdp, `document.body.innerText.includes("关联文件夹（1）")`, "文件夹已关联");
+    // 关联之后，这个目录下上传的会话归属项目：出现在下面的项目会话里。
+    await waitFor(cdp, `document.body.innerText.includes("gpt-5.2-codex")`, "项目会话出现");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "关联任务")`), "点不到关联任务");
+    await waitFor(cdp, `document.body.innerText.includes("可关联的任务")`, "关联任务弹层");
+    const checked = await cdp.eval<boolean>(`(() => {
+      const label = Array.from(document.querySelectorAll("label")).find((l) => l.textContent.includes("GUI 建的任务"));
+      if (!label) return false;
+      const box = label.querySelector('input[type=checkbox]');
+      if (!box) return false;
+      box.click();
+      return true;
+    })()`);
+    assert(checked, "点不到任务的勾选框");
+    // 勾选即时生效：弹层里出现「已关联」，行上出现「已挂」的任务徽标。
+    await waitFor(cdp, `document.body.innerText.includes("已挂")`, "行上出现已挂的任务");
+    await cdp.shot("09b-link-task");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "完成")`), "点不到完成");
+    assert(
+      await cdp.eval<boolean>(`(() => {
+        const a = Array.from(document.querySelectorAll('a')).find((x) => x.getAttribute("href") === "/tasks/T-1");
+        if (!a) return false;
+        a.click();
+        return true;
+      })()`),
+      "点不到行上的任务徽标",
+    );
+    await waitFor(
+      cdp,
+      `${READY} && location.pathname === "/tasks/T-1" && document.body.innerText.includes("关联会话（1）")`,
+      "任务页的关联会话",
+    );
+    await cdp.shot("09b-task-with-session");
   }, cdp);
 
   // 10) 共享库：我的（清单 + 开启分享）→ 草稿 → 发布 → 共享 → 设备。

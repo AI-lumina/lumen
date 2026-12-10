@@ -74,6 +74,9 @@ func (d *DB) GetProjectForUser(userID, projectID string) (*task.Project, error) 
 	if pr.Repos, err = d.listProjectRepos(projectID); err != nil {
 		return nil, err
 	}
+	if pr.Folders, err = d.listProjectFolders(projectID); err != nil {
+		return nil, err
+	}
 	if pr.Counts, err = d.taskCounts(projectID); err != nil {
 		return nil, err
 	}

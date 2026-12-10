@@ -186,7 +186,7 @@ func gateOne(cwd, f string, idx int, total *int64) (fileResult, gatedFile, bool)
 	return res, gf, true
 }
 
-// renderAttach 汇总逐文件结果为返回文本；首行带任务标记。
+// renderAttach 汇总逐文件结果为返回文本；首行带任务号。
 func renderAttach(taskID string, results []fileResult, anyOK bool) string {
 	var b strings.Builder
 	if anyOK {
@@ -196,10 +196,10 @@ func renderAttach(taskID string, results []fileResult, anyOK bool) string {
 				ok++
 			}
 		}
-		b.WriteString(fmt.Sprintf("已上传 [lumen-task:%s]：%d 个成功，%d 个被拒。\n",
+		b.WriteString(fmt.Sprintf("已上传 %s：%d 个成功，%d 个被拒。\n",
 			taskID, ok, len(results)-ok))
 	} else {
-		b.WriteString(fmt.Sprintf("全部 %d 个文件都被拒绝，没有上传任何附件 [lumen-task:%s]。\n",
+		b.WriteString(fmt.Sprintf("全部 %d 个文件都被拒绝，没有上传任何附件到 %s。\n",
 			len(results), taskID))
 	}
 	for _, r := range results {

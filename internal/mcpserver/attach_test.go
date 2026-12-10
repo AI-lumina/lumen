@@ -94,7 +94,7 @@ func TestTaskAttachGates(t *testing.T) {
 		"missing.txt",   // 读不到
 	}}
 	out := errText(t, h.call(t, "task_attach", args))
-	if !strings.Contains(out, "全部 4 个文件都被拒绝") || !strings.Contains(out, "[lumen-task:T-5]") {
+	if !strings.Contains(out, "全部 4 个文件都被拒绝") || !strings.Contains(out, "T-5") {
 		t.Fatalf("全拒文本不对：\n%s", out)
 	}
 	if !strings.Contains(out, "notes.env：已拒绝：第 1 行命中密钥规则（第 1 行）") {
@@ -121,7 +121,7 @@ func TestTaskAttachGates(t *testing.T) {
 
 	// 混合批次：一个成功一个被拒，其余照常。
 	out = okText(t, h.call(t, "task_attach", map[string]any{"task": "T-5", "files": []string{"report.md", "notes.env"}}))
-	if !strings.Contains(out, "已上传 [lumen-task:T-5]：1 个成功，1 个被拒") ||
+	if !strings.Contains(out, "已上传 T-5：1 个成功，1 个被拒") ||
 		!strings.Contains(out, "report.md：已上传") {
 		t.Fatalf("混合批次文本不对：\n%s", out)
 	}
@@ -155,7 +155,7 @@ func TestTaskAttachUnauthorizedMidBatch(t *testing.T) {
 		"task": "T-5", "files": []string{"a.txt", "b.txt"},
 	}))
 	// 首传 401 → 失效重读重试 → 成功（failFirst 只拦第一次请求）。
-	if !strings.Contains(out, "已上传 [lumen-task:T-5]：2 个成功") {
+	if !strings.Contains(out, "已上传 T-5：2 个成功") {
 		t.Fatalf("401 重试后应全部成功：\n%s", out)
 	}
 	if api.reqs != 3 { // a 两次（401+成功）、b 一次

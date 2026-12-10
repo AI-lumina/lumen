@@ -1,5 +1,5 @@
 // /projects/:id 项目工作台（协作设计 §12.2，工作台增量见 2026-12-08 逆向分析）。
-//   ?tab=todos|tasks|assets|experts|skills|activity|settings（缺省 todos）；
+//   ?tab=todos|tasks|sessions|assets|experts|skills|activity|settings（缺省 todos）；
 //   旧链接 ?tab=plan 映射到 tasks；?view=board|table 只作用于任务的双视图。
 //   计划：独立的 Todo 状态机，支持负责人、优先级、截止时间和来源任务；
 //   任务：四列看板（原生 HTML5 拖放换列，不引库）+ 同数据的表格视图 + 回收站入口；
@@ -7,6 +7,7 @@
 //         工具栏（双视图共用）：筛选（状态/优先级/标签/处理人，纯客户端）+ 标题搜索；
 //         表格支持多选批量移入回收站、末行「+」内联快建；看板列头「+」列内快建。
 //   资产 / 专家 / 技能：项目工作台资源面；
+//   会话：成员的文件夹关联（目录下的会话归属项目）+ 归属本项目的会话，自己的会话可在此关联任务；
 //   动态：只读时间线（全部 / 与我有关，15s 轮询，cursor 加载更多）；
 //   配置：管理员可改（基本信息 / 关联即同意 / 成员 / 仓库 / ACL 缺口 / 归档与删除），
 //         普通成员看到只读概览。已归档项目禁用全部写控件并显示「已归档，只读」。
@@ -33,6 +34,7 @@ import ProjectTodos from "../components/ProjectTodos";
 import ProjectAssets from "../components/ProjectAssets";
 import ProjectExperts from "../components/ProjectExperts";
 import ProjectSkills from "../components/ProjectSkills";
+import ProjectSessions from "../components/ProjectSessions";
 import { Avatar, LabelPill, PriorityPill, StatusIcon, StatusPill } from "../components/Pill";
 import { Markdown } from "../components/renderers/markdown";
 import {
@@ -124,8 +126,9 @@ export default function ProjectPage() {
   const { id } = useParams<{ id: string }>();
   const [params, setParams] = useSearchParams();
   const rawTab = params.get("tab");
-  const tab: "todos" | "tasks" | "assets" | "experts" | "skills" | "activity" | "settings" =
+  const tab: "todos" | "tasks" | "sessions" | "assets" | "experts" | "skills" | "activity" | "settings" =
     rawTab === "tasks" ||
+    rawTab === "sessions" ||
     rawTab === "assets" ||
     rawTab === "experts" ||
     rawTab === "skills" ||
@@ -324,6 +327,9 @@ export default function ProjectPage() {
         <TabButton active={tab === "tasks"} onClick={() => setTab("tasks")}>
           任务
         </TabButton>
+        <TabButton active={tab === "sessions"} onClick={() => setTab("sessions")}>
+          会话
+        </TabButton>
         <TabButton active={tab === "assets"} onClick={() => setTab("assets")}>
           资产
         </TabButton>
@@ -393,6 +399,10 @@ export default function ProjectPage() {
             />
           )}
         </>
+      )}
+
+      {tab === "sessions" && (
+        <ProjectSessions project={project} readOnly={readOnly} onChanged={invalidate} />
       )}
 
       {tab === "assets" && (

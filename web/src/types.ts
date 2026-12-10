@@ -63,6 +63,13 @@ export interface UnifiedTranscript {
   messages: Message[];
 }
 
+// task.TaskRef：会话已挂到的任务的最小引用。
+export interface TaskRef {
+  id: string;
+  title: string;
+  status: TaskStatus;
+}
+
 // TranscriptRow：transcripts 表读模型（列表/详情共用）。
 export interface TranscriptRow {
   id: string;
@@ -89,6 +96,9 @@ export interface TranscriptRow {
   createdAt: number; // unix 毫秒
   updatedAt: number;
   username: string; // owner 用户名（JOIN 填充）
+  // 只有按项目过滤的列表（?project=）才带：这条会话在本项目里已挂到的任务。
+  // 没挂任务的行没有这个键（服务端 omitempty）。
+  tasks?: TaskRef[];
 }
 
 export interface RepoRow {
@@ -332,6 +342,16 @@ export interface ACLGap {
   hasAcl: boolean;
 }
 
+// task.ProjectFolder：一条「成员的文件夹 ↔ 项目」关联（设计见 0010 迁移与
+// internal/db/project_folders.go）。该成员在这个目录下上传的会话归属项目——按人，不按路径。
+export interface ProjectFolder {
+  id: string;
+  user: UserRef;
+  folder: string; // 与 FolderGroup.key 同一个值；"" = 未归类
+  sessions: number; // 该成员在这个目录下的会话总数（不按观看者的可见性过滤）
+  createdAt: number; // unix 毫秒
+}
+
 // task.ProjectSummary：GET /api/projects 的行。counts 是四状态的任务计数；
 // role 是调用者的角色（admin/member/site_admin，站点 admin 不是成员也可见全部项目）。
 export interface ProjectSummary {
@@ -355,6 +375,7 @@ export interface Project {
   role: "admin" | "member";
   members: ProjectMember[];
   repos: RepoRef[];
+  folders: ProjectFolder[];
   counts: Record<TaskStatus, number>;
   aclGaps?: ACLGap[];
   createdAt: number;
@@ -431,7 +452,8 @@ export interface Attachment {
 }
 
 // task.SessionLink：任务页一条关联会话的摘要。transcriptId 是 transcripts 的
-// 行 id（详情页 /t/<id>）；how 取 marker / manual / mcp。
+// 行 id（详情页 /t/<id>）；how 取 manual / mcp，以及升级前由任务标记自动挂上的
+// marker（历史关联，只读）。
 export interface SessionLink {
   transcriptId: string;
   sessionId: string;
@@ -444,6 +466,28 @@ export interface SessionLink {
   updatedAt: number;
   how: string;
   linkedAt: number;
+}
+
+// GET /api/transcripts/{id}/tasks → db.TranscriptTasks：会话侧「关联任务」要的状态。
+// owned = 调用者是上传者（只有 TA 能改）；tasks 是当前关联且调用者看得到的任务；
+// projects 是会话归属的（未归档）项目及其可挂的任务，仅 owned 时返回。
+export interface TranscriptTask extends TaskRef {
+  projectId: string;
+  projectName: string;
+  how: string;
+  linkedAt: number; // unix 毫秒
+}
+
+export interface ProjectTaskCandidates {
+  id: string;
+  name: string;
+  tasks: TaskRef[];
+}
+
+export interface TranscriptTasks {
+  owned: boolean;
+  tasks: TranscriptTask[];
+  projects: ProjectTaskCandidates[];
 }
 
 // task.Event：动态的一行。data 按 kind 不同（设计文档 §6.3），前端按需解析。

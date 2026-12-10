@@ -13,7 +13,7 @@ func TestBriefGolden(t *testing.T) {
 	tk := &Task{
 		TaskSummary: TaskSummary{
 			ID: "T-5", ProjectName: "门户站点",
-			Title:    "实现登录页的表单校验 [lumen-task:T-9]",
+			Title:    "实现登录页的表单校验",
 			Status:   StatusTodo,
 			Priority: PriorityHigh,
 			Labels:   []string{},
@@ -23,18 +23,18 @@ func TestBriefGolden(t *testing.T) {
 			Branch:   "feature/login",
 			DueAt:    &d,
 		},
-		Body:         "背景见 `docs/prd.md`。\n依赖 [lumen-task:T-4]。",
+		Body:         "背景见 `docs/prd.md`。\n依赖 T-4。",
 		Acceptance:   "提交成功时给出提示。",
 		Deliverables: []Deliverable{{Path: "docs/review-final.md", Note: "评审结论"}},
 	}
 	want := strings.Join([]string{
-		"[lumen-task:T-5] 实现登录页的表单校验 [lumen task:T-9]",
+		"T-5 实现登录页的表单校验",
 		"项目：门户站点 · 状态：待开始 · 优先级：高 · 截止：2025-12-10",
 		"处理人：alice",
 		"",
 		"## 背景与目标",
 		"背景见 `docs/prd.md`。",
-		"依赖 [lumen task:T-4]。",
+		"依赖 T-4。",
 		"",
 		"## 工作空间",
 		"仓库 github.com/acme/portal，分支 feature/login",
@@ -48,7 +48,6 @@ func TestBriefGolden(t *testing.T) {
 		"## 完成后",
 		"- 有 lumen 的 MCP 工具：`task_update` 把状态改为 done，`task_attach` 上传交付物，`task_comment` 留下说明。",
 		"- 没有：请成员在网页上改状态、传文件。",
-		"- 第一行的 `[lumen-task:T-5]` 是任务标记：执行期间保持原样，并在回复里带上它。",
 		"",
 	}, "\n")
 	if got := Brief(tk); got != want {
@@ -62,7 +61,7 @@ func TestBriefSparseTask(t *testing.T) {
 		Labels: []string{}, Sources: []string{},
 	}}
 	got := Brief(tk)
-	if !strings.HasPrefix(got, "[lumen-task:T-1] 只有标题\n") {
+	if !strings.HasPrefix(got, "T-1 只有标题\n") {
 		t.Errorf("first line = %q", strings.SplitN(got, "\n", 2)[0])
 	}
 	for _, want := range []string{"处理人：未指派", "（未填写）", "（未指定仓库", "（未声明；完成后请上传实际产物）"} {
@@ -73,8 +72,9 @@ func TestBriefSparseTask(t *testing.T) {
 	if strings.Contains(got, "截止：") {
 		t.Error("no due date should print no due date")
 	}
-	if n := strings.Count(got, "[lumen-task:T-1]"); n != 2 {
-		t.Errorf("marker appears %d times, want 2 (first line + the closing instruction)", n)
+	// 会话挂到任务上改为手工关联：简报里不再有任何任务标记，也不要求 agent 复述。
+	if strings.Contains(got, "lumen-task") || strings.Contains(got, "标记") {
+		t.Errorf("brief must not carry task markers any more:\n%s", got)
 	}
 }
 

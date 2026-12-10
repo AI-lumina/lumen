@@ -47,22 +47,32 @@ func (d *DB) ListTaskSessionsForUser(userID, taskID string) ([]task.SessionLink,
 }
 
 // linkable 判断调用者能不能把会话关联到任务：任务是项目成员可见范围内未删除的、项目未归档，
-// 且会话是这个人的。调用方已经另外确认过调用者是项目成员（见各调用点）。
+// 会话是这个人的，而且会话归属这个项目——上传者把会话所在的目录关联到了项目
+// （projectFolderSQL）。不满足时与「不存在」不加区分（ErrNotFound）。
+// 调用方已经另外确认过调用者是项目成员（见各调用点）。
 func linkable(q rowQuerier, userID, taskID, transcriptRowID string) (projectID string, err error) {
-	args := []any{userID, taskID, transcriptRowID, userID}
 	err = q.QueryRow(`SELECT k.project_id FROM tasks k
 		JOIN project_members pm ON pm.project_id = k.project_id AND pm.user_id = ?
 		JOIN projects p ON p.id = k.project_id AND p.archived_at IS NULL
-		WHERE k.id = ? AND k.deleted_at IS NULL
-		  AND EXISTS (SELECT 1 FROM transcripts t WHERE t.id = ? AND t.user_id = ?)`, args...).Scan(&projectID)
+		WHERE k.id = ? AND k.deleted_at IS NULL`, userID, taskID).Scan(&projectID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	if err != nil {
+		return "", err
+	}
+	var one int
+	err = q.QueryRow(`SELECT 1 FROM transcripts t
+		WHERE t.id = ? AND t.user_id = ? AND `+projectFolderSQL, transcriptRowID, userID, projectID).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
 	}
 	return projectID, err
 }
 
-// LinkSessionForUser 是网页手工关联：只有会话的上传者本人能做，且必须是任务所在项目的成员。
-// 重新关联会清掉墓碑并把 how 记为 manual。返回是否产生了新的关联（已关联的再次调用是空操作）。
+// LinkSessionForUser 是手工关联：只有会话的上传者本人能做，且必须是任务所在项目的成员、
+// 会话归属该项目（见 linkable）。重新关联会清掉墓碑并把 how 记为 manual。
+// 返回是否产生了新的关联（已关联的再次调用是空操作）。
 func (d *DB) LinkSessionForUser(userID, taskID, transcriptRowID string) (bool, error) {
 	tx, err := d.Begin()
 	if err != nil {
@@ -102,7 +112,7 @@ func (d *DB) LinkSessionForUser(userID, taskID, transcriptRowID string) (bool, e
 	return true, nil
 }
 
-// UnlinkSessionForUser 解除关联：写墓碑而不是删行，标记不会把解除掉的关联再加回来（D25）。
+// UnlinkSessionForUser 解除关联：写墓碑而不是删行，留下「谁在什么时候关联、解除过」的记录。
 // 会话的上传者、或对该任务有管理权的人可以。不存在、已解除、或无权时返回 ErrNotFound。
 func (d *DB) UnlinkSessionForUser(userID, taskID, transcriptRowID string) error {
 	tx, err := d.Begin()
@@ -131,46 +141,4 @@ func (d *DB) UnlinkSessionForUser(userID, taskID, transcriptRowID string) error 
 		return err
 	}
 	return tx.Commit()
-}
-
-// LinkTaskMarkers 把会话里的标记落成关联（ingest 提交之后调用，协作设计 §8.3）。
-//
-// 条件：任务存在、未删除、项目未归档，且上传者是该项目的成员。这里刻意不看站点 admin——
-// 「关联即同意」的同意只能来自成员。已有的关联（含墓碑）不动。返回新建关联对应的任务 id。
-func (d *DB) LinkTaskMarkers(userID, transcriptRowID string, ids []string) ([]string, error) {
-	tx, err := d.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	var linked []string
-	for _, id := range ids {
-		if !task.ValidID(id) {
-			continue
-		}
-		res, err := tx.Exec(`INSERT INTO task_sessions (task_id, transcript_id, how, linked_by, created_at)
-			SELECT k.id, ?, 'marker', ?, ? FROM tasks k
-			JOIN project_members pm ON pm.project_id = k.project_id AND pm.user_id = ?
-			JOIN projects p ON p.id = k.project_id AND p.archived_at IS NULL
-			WHERE k.id = ? AND k.deleted_at IS NULL
-			ON CONFLICT DO NOTHING`, transcriptRowID, userID, time.Now().UnixMilli(), userID, id)
-		if err != nil {
-			return nil, err
-		}
-		if n, _ := res.RowsAffected(); n == 1 {
-			var projectID string
-			if err := tx.QueryRow(`SELECT project_id FROM tasks WHERE id = ?`, id).Scan(&projectID); err != nil {
-				return nil, err
-			}
-			if err := insertEvent(tx, projectID, &id, userID, "task_session_linked",
-				map[string]any{"transcript_id": transcriptRowID, "how": "marker"}); err != nil {
-				return nil, err
-			}
-			linked = append(linked, id)
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return linked, nil
 }

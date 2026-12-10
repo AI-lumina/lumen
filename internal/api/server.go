@@ -40,6 +40,8 @@ func New(d *db.DB, secret string) *Server {
 			prot.Get("/transcripts/folders", s.handleListFolders)
 			prot.Post("/transcripts/prune", s.handlePruneTranscripts)
 			prot.Get("/transcripts/{id}", s.handleGetTranscript)
+			// 会话侧「关联任务」：已挂的任务 + 可挑选的项目与任务。
+			prot.Get("/transcripts/{id}/tasks", s.handleTranscriptTasks)
 			// 普通成员分享自己的会话：单会话/整文件夹，指定成员/全体成员。
 			// 与技能/MCP 的 /api/shares 分开命名，避免两套「分享」混淆。
 			prot.Get("/users/directory", s.handleUserDirectory)
@@ -65,6 +67,9 @@ func New(d *db.DB, secret string) *Server {
 			prot.Delete("/projects/{id}/members/{userId}", s.handleMemberRemove)
 			prot.Post("/projects/{id}/repos", s.handleProjectRepoAdd)
 			prot.Delete("/projects/{id}/repos/{repoId}", s.handleProjectRepoRemove)
+			// 项目的目录关联：成员把自己的工作目录关联到项目，目录下的会话归属项目。
+			prot.Post("/projects/{id}/folders", s.handleProjectFolderAdd)
+			prot.Delete("/projects/{id}/folders/{folderId}", s.handleProjectFolderRemove)
 			// 团队工作台：计划、资产、专家、技能。
 			prot.Get("/projects/{id}/todos", s.handleTodosList)
 			prot.Post("/projects/{id}/todos", s.handleTodoCreate)

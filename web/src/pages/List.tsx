@@ -1,5 +1,6 @@
 // 会话列表：左侧项目文件夹栏（按 cwd 归类）+ 仓库次级筛选 + 防抖搜索 + 无限滚动。
 // folder 选择存 URL（?folder=<cwd>），统计卡片跟随；名称/父目录由 lib/folder 派生。
+// 本人会话的行上有「分享」与「关联任务」两个入口。
 
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
@@ -11,29 +12,15 @@ import { folderName } from "../lib/folder";
 import StatsCards from "../components/StatsCards";
 import TopNav from "../components/TopNav";
 import FolderSidebar from "../components/FolderSidebar";
+import SourceBadge from "../components/SourceBadge";
 import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
+import LinkTaskDialog from "../components/LinkTaskDialog";
 
 const PAGE_SIZE = 20;
 
 interface TranscriptsPage {
   transcripts: TranscriptRow[];
   nextCursor: string; // 空串 = 没有下一页（read_handlers.go）
-}
-
-function SourceBadge({ source }: { source: string }) {
-  const cls =
-    source === "claude-code"
-      ? "border-sky-800 bg-sky-950/60 text-sky-300"
-      : source === "codex"
-        ? "border-emerald-800 bg-emerald-950/60 text-emerald-300"
-        : source === "zcode"
-          ? "border-violet-800 bg-violet-950/60 text-violet-300"
-          : "border-zinc-700 bg-zinc-800 text-zinc-400";
-  return (
-    <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${cls}`}>
-      {source === "zcode" ? "ZCode" : source}
-    </span>
-  );
 }
 
 export default function List() {
@@ -43,6 +30,7 @@ export default function List() {
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const [linkTarget, setLinkTarget] = useState<{ id: string; label: string } | null>(null);
   // 分享入口只对本人会话显示；wire 上没有 userId（Go json:"-"），按唯一的用户名判断。
   const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
   const meName = meQ.data?.user.username ?? "";
@@ -341,23 +329,40 @@ export default function List() {
                   </div>
                 </Link>
                 {meName !== "" && t.username === meName && (
-                  <button
-                    type="button"
-                    onClick={() =>
-                      setShareTarget({
-                        scope: "session",
-                        transcriptId: t.id,
-                        folder: t.cwd ?? "",
-                        label: `${t.model ?? "未知模型"} · ${
-                          folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")
-                        }`,
-                      })
-                    }
-                    title="分享这个会话（可只分享这一个，或整个文件夹）"
-                    className="shrink-0 rounded-r-lg border-l border-zinc-800 px-3 text-xs text-sky-400 transition-colors hover:bg-zinc-800/60 hover:text-sky-300"
-                  >
-                    分享
-                  </button>
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShareTarget({
+                          scope: "session",
+                          transcriptId: t.id,
+                          folder: t.cwd ?? "",
+                          label: `${t.model ?? "未知模型"} · ${
+                            folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")
+                          }`,
+                        })
+                      }
+                      title="分享这个会话（可只分享这一个，或整个文件夹）"
+                      className="shrink-0 border-l border-zinc-800 px-3 text-xs text-sky-400 transition-colors hover:bg-zinc-800/60 hover:text-sky-300"
+                    >
+                      分享
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLinkTarget({
+                          id: t.id,
+                          label: `${t.model ?? "未知模型"} · ${
+                            folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")
+                          }`,
+                        })
+                      }
+                      title="把这条会话挂到任务上（会话需先归属某个项目）"
+                      className="shrink-0 rounded-r-lg border-l border-zinc-800 px-3 text-xs text-emerald-400 transition-colors hover:bg-zinc-800/60 hover:text-emerald-300"
+                    >
+                      关联任务
+                    </button>
+                  </>
                 )}
               </div>
             ))}
@@ -376,6 +381,13 @@ export default function List() {
 
       {shareTarget && (
         <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
+      )}
+      {linkTarget && (
+        <LinkTaskDialog
+          transcriptId={linkTarget.id}
+          label={linkTarget.label}
+          onClose={() => setLinkTarget(null)}
+        />
       )}
     </div>
   );

@@ -308,7 +308,7 @@ func TestTaskListFiltersAndText(t *testing.T) {
 	if query != "assignee=me&limit=30&project=P1&status=doing" {
 		t.Fatalf("过滤参数 = %q", query)
 	}
-	if !strings.Contains(out, "[lumen-task:T-5] 实现登录页") ||
+	if !strings.Contains(out, "T-5 实现登录页") ||
 		!strings.Contains(out, "状态 进行中") {
 		t.Fatalf("列表文本不对：\n%s", out)
 	}
@@ -346,7 +346,7 @@ func TestTaskGetFramingAndSections(t *testing.T) {
 		t.Fatalf("缺框定语：\n%s", out)
 	}
 	for _, want := range []string{
-		"[lumen-task:T-5] 实现登录页",          // 简报（含标记）
+		"T-5 实现登录页",                       // 简报
 		"背景见 docs/prd.md",                 // 正文经简报进来
 		"## 评论（最近 2 条，最新在前）",              // 评论
 		"alice：prd 在 wiki 也有",             //
@@ -408,7 +408,7 @@ func TestTaskUpdateMeAndStatus(t *testing.T) {
 	out := okText(t, h.call(t, "task_update", map[string]any{
 		"task": "T-5", "status": "doing", "assignee": "me",
 	}))
-	if !strings.Contains(out, "已更新 [lumen-task:T-5]：状态 待开始 → 进行中；处理人 未指派 → carol") {
+	if !strings.Contains(out, "已更新 T-5：状态 待开始 → 进行中；处理人 未指派 → carol") {
 		t.Fatalf("更新文本不对：\n%s", out)
 	}
 }
@@ -472,7 +472,7 @@ func TestTaskUpdateDueBranchPriority(t *testing.T) {
 	serveDetail(t, mux4, task.StatusTodo, task.TaskUpdate{Status: ptrStatus(task.StatusTodo)}, fixtureDetail().Task)
 	h4 := newHarness(t, mux4)
 	out = okText(t, h4.call(t, "task_update", map[string]any{"task": "T-5", "status": "todo"}))
-	if !strings.Contains(out, "没有字段变化 [lumen-task:T-5]") {
+	if !strings.Contains(out, "没有字段变化 T-5") {
 		t.Fatalf("无变化文本不对：\n%s", out)
 	}
 }
@@ -497,7 +497,7 @@ func TestTaskComment(t *testing.T) {
 	})
 	h := newHarness(t, mux)
 	out := okText(t, h.call(t, "task_comment", map[string]any{"task": "T-5", "body": "完成了登录页，待评审"}))
-	if !strings.Contains(out, "已评论 [lumen-task:T-5]") {
+	if !strings.Contains(out, "已评论 T-5") {
 		t.Fatalf("评论返回文本不对：\n%s", out)
 	}
 	if s := errText(t, h.call(t, "task_comment", map[string]any{"task": "T-5", "body": " "})); !strings.Contains(s, "body 不能为空") {
@@ -541,7 +541,7 @@ func TestAuth401RetriesOnceThenGuides(t *testing.T) {
 	})
 	h := newHarness(t, mux)
 	out := okText(t, h.call(t, "task_list", nil))
-	if !strings.Contains(out, "[lumen-task:T-5]") {
+	if !strings.Contains(out, "T-5") {
 		t.Fatalf("401 后重试应成功：\n%s", out)
 	}
 	if calls.Load() != 2 || h.authCalls.Load() != 2 {

@@ -27,6 +27,7 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 
 // handleListTranscripts 分页列出当前用户可见的 transcripts。
 // query: repo（repo id，可选）、folder（cwd，可选；空值 = 未归类）、mine（1 = 只列本人）、
+// project（项目 id，可选：只列归属该项目的会话，行上带在本项目里已挂到的任务）、
 // cursor（keyset 游标）、limit（1..100，默认 20）。
 func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
@@ -40,6 +41,20 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		v := q.Get("folder")
 		folder = &v
 	}
+	var projectID *string
+	if project := q.Get("project"); project != "" {
+		// 归属项目的会话只给看得到项目的人：行上还带着项目里的任务，不能让圈外人按项目 id 枚举。
+		seen, err := s.DB.CanSeeProject(user.ID, project)
+		if err != nil {
+			writeCollabErr(w, err)
+			return
+		}
+		if !seen {
+			writeErr(w, 404, "not_found")
+			return
+		}
+		projectID = &project
+	}
 	limit := 20
 	if v := q.Get("limit"); v != "" {
 		n, err := strconv.Atoi(v)
@@ -52,7 +67,7 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, folder, q.Get("mine") == "1", q.Get("cursor"), limit)
+	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, folder, projectID, q.Get("mine") == "1", q.Get("cursor"), limit)
 	if errors.Is(err, db.ErrBadCursor) {
 		writeErr(w, 400, "bad_request")
 		return
@@ -61,11 +76,37 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
+	if projectID != nil && len(rows) > 0 {
+		ids := make([]string, 0, len(rows))
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		links, err := s.DB.TaskLinksInProject(*projectID, ids)
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		for i := range rows {
+			rows[i].Tasks = links[rows[i].ID]
+		}
+	}
 	next := ""
 	if len(rows) == limit {
 		next = db.TranscriptCursor(&rows[len(rows)-1])
 	}
 	writeJSON(w, 200, map[string]any{"transcripts": rows, "nextCursor": next})
+}
+
+// handleTranscriptTasks 返回会话「关联任务」要的状态：调用者是不是上传者、当前关联且看得见的
+// 任务、可挑选的「项目 → 任务」。不可见与不存在统一 404。
+func (s *Server) handleTranscriptTasks(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	out, err := s.DB.TranscriptTasks(user.ID, chi.URLParam(r, "id"))
+	if err != nil {
+		writeCollabErr(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
 }
 
 // handleListFolders 列出当前用户可见会话的工作目录分组（会话页左侧项目栏）。

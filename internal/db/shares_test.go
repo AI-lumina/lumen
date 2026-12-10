@@ -58,8 +58,8 @@ func TestShareMigrationCreatesTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err := d.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 9 {
-		t.Errorf("schema 版本 = %d, %v；want 9", version, err)
+	if err := d.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 10 {
+		t.Errorf("schema 版本 = %d, %v；want 10", version, err)
 	}
 }
 

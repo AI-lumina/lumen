@@ -270,22 +270,42 @@ api "$ADMIN_TOKEN" PUT /api/admin/acl "{\"grants\":[[\"$UID_\",\"$RID_\"]]}" > /
 expect "grant 记进矩阵" "$(api "$ADMIN_TOKEN" GET /api/admin/acl)" "[[\"$UID_\",\"$RID_\"]]"
 echo "PASS admin ACL（成员 × 仓库授权进矩阵）"
 
-# ---- J) 协作闭环：项目 / 任务 / 评论 / 会话按标记自动关联 / 动态 ----
+# ---- J) 协作闭环：项目 / 任务 / 评论 / 文件夹关联 / 手工把会话挂到任务 / 动态 ----
 PID_=$(api "$MEMBER_TOKEN" POST /api/projects "$(utf8_body '{"name":"全链路冒烟项目","goal":"跑通一条链"}')" | hex_id)
 [ -n "$PID_" ] || { echo "FAIL 建项目"; exit 1; }
 expect "项目挂仓库（归一化）" "$(api "$MEMBER_TOKEN" POST "/api/projects/$PID_/repos" '{"repo":"https://github.com/team/repo.git"}')" '"repo":"github.com/team/repo"'
-TASK=$(api "$MEMBER_TOKEN" POST "/api/projects/$PID_/tasks" "$(utf8_body '{"title":"冒烟任务","acceptance":"会话自动挂上来"}')" | grep -o '"id":"T-[0-9]*"' | head -n1 | cut -d'"' -f4)
+TASK=$(api "$MEMBER_TOKEN" POST "/api/projects/$PID_/tasks" "$(utf8_body '{"title":"冒烟任务","acceptance":"成员手工把会话挂上来"}')" | grep -o '"id":"T-[0-9]*"' | head -n1 | cut -d'"' -f4)
 expect "任务号" "$TASK" "T-1"
-expect "简报能渲染" "$(api "$MEMBER_TOKEN" GET "/api/tasks/$TASK/brief")" "项目：全链路冒烟项目"
+BRIEF=$(api "$MEMBER_TOKEN" GET "/api/tasks/$TASK/brief")
+expect "简报能渲染" "$BRIEF" "项目：全链路冒烟项目"
+expect "简报首行是任务号加标题" "$BRIEF" "T-1 冒烟任务"
+case "$BRIEF" in *lumen-task*) echo "FAIL 简报不应再带任务标记：$BRIEF"; exit 1;; esac
 expect "评论" "$(api "$MEMBER_TOKEN" POST "/api/tasks/$TASK/comments" "$(utf8_body '{"body":"采集链路就绪，等会话挂上来"}')" | grep -o '"body":"[^"]*"')" '"body":"采集链路就绪，等会话挂上来"'
+
+# 会话归属项目：成员把自己会话所在的目录关联到项目（按人关联；之后该目录下上传的会话都算）。
+api "$MEMBER_TOKEN" GET /api/transcripts > "$WORK/proj-list.json"
+CWD_J=$(python -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print(d["transcripts"][0]["cwd"] or "")' "$WORK/proj-list.json")
+[ -n "$CWD_J" ] || { echo "FAIL 拿不到会话的 cwd"; exit 1; }
+FOLDER_BODY=$(python -c 'import json,sys; print(json.dumps({"folder":sys.argv[1]}))' "$CWD_J")
+expect "成员把自己的目录关联到项目" "$(api "$MEMBER_TOKEN" POST "/api/projects/$PID_/folders" "$(utf8_body "$FOLDER_BODY")")" '"sessions":3'
+
+# 消息里带着任务标记的会话照常采集，但不再自动挂到任务上——挂任务只认手工。
 craft_session "$SESS_DIR/rollout-4.jsonl" "fp-session-4" "[lumen-task:$TASK]"
-await_count "$MEMBER_TOKEN" 4 "带标记的会话采集上来"
-expect "会话自动关联到任务" "$(api "$MEMBER_TOKEN" GET "/api/tasks/$TASK/sessions")" '"how":"marker"'
+await_count "$MEMBER_TOKEN" 4 "带任务标记的会话照常采集上来"
+expect "任务标记不再自动关联" "$(api "$MEMBER_TOKEN" GET "/api/tasks/$TASK/sessions")" '"sessions":[]'
+PROJ=$(api "$MEMBER_TOKEN" GET "/api/transcripts?project=$PID_")
+expect "目录下的会话归属项目" "$(printf '%s' "$PROJ" | python -c 'import json,sys; print(len(json.load(sys.stdin).get("transcripts",[])))')" "4"
+SID_J=$(printf '%s' "$PROJ" | python -c 'import json,sys; d=json.load(sys.stdin); print(next((t["id"] for t in d["transcripts"] if t["transcriptId"]=="fp-session-4"), ""))')
+[ -n "$SID_J" ] || { echo "FAIL 项目会话里找不到 fp-session-4：$PROJ"; exit 1; }
+LINK_BODY=$(python -c 'import json,sys; print(json.dumps({"transcriptId":sys.argv[1]}))' "$SID_J")
+expect "手工把会话挂到任务" "$(api "$MEMBER_TOKEN" POST "/api/tasks/$TASK/sessions" "$(utf8_body "$LINK_BODY")")" '"how":"manual"'
+expect "项目会话行上带着已挂的任务" "$(api "$MEMBER_TOKEN" GET "/api/transcripts?project=$PID_")" "\"id\":\"$TASK\""
 EVENTS=$(api "$MEMBER_TOKEN" GET "/api/events?project=$PID_")
-expect "动态：标记关联" "$EVENTS" "task_session_linked"
+expect "动态：文件夹关联" "$EVENTS" "project_folder_added"
+expect "动态：手工关联" "$EVENTS" "task_session_linked"
 expect "动态：评论" "$EVENTS" "task_commented"
 expect "动态：建任务" "$EVENTS" "task_created"
-echo "PASS 协作闭环（项目 / 仓库 / 任务 / 简报 / 评论 / 标记关联 / 动态）"
+echo "PASS 协作闭环（项目 / 仓库 / 任务 / 简报 / 评论 / 文件夹关联 / 手工挂任务 / 动态）"
 
 # ---- J2) 普通成员分享会话：单会话 / 整个文件夹（含以后新增）/ 撤销 ----
 api "$ADMIN_TOKEN" POST /api/admin/users "$(utf8_body '{"username":"member2","password":"Member123"}')" > /dev/null

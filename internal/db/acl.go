@@ -60,6 +60,18 @@ func (d *DB) CanSeeTranscript(userID, transcriptRowID string) bool {
 	return err == nil
 }
 
+// CanSeeProject 按 ProjectCanSeeSQL 判断 userID 能否看到项目（成员，或站点 admin）。
+func (d *DB) CanSeeProject(userID, projectID string) (bool, error) {
+	var one int
+	args := append([]any{projectID}, ProjectCanSeeArgs(userID)...)
+	err := d.QueryRow(`SELECT 1 FROM projects p
+		WHERE p.id = ? AND `+ProjectCanSeeSQL+` LIMIT 1`, args...).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	return err == nil, err
+}
+
 // ProjectCanSeeSQL 是项目维度的唯一可见性谓词（协作设计 §7.1），作用于别名为 p 的 projects 表。
 // 项目成员 || 站点 admin（D22）。新增查询不得另写条件。
 const ProjectCanSeeSQL = `(EXISTS (SELECT 1 FROM project_members pm

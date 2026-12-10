@@ -162,9 +162,6 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	// 关联任务标记放在提交之后、尽力而为：采集是底座，新子系统的问题不能让会话传不上来
-	// （协作设计 §8.3）。unchanged 分支在前面已经返回，不走到这里。
-	s.linkTaskMarkers(user.ID, id, tr.Messages)
 	writeJSON(w, 200, map[string]any{"id": id, "status": status})
 }
 

@@ -17,9 +17,14 @@ func TestSessionLinkEndpoints(t *testing.T) {
 	tk := f.mustCreateTask(t, "关联会话")
 	path := "/api/tasks/" + tk.ID + "/sessions"
 	repo := mustCreateRepo(t, f.s, "github.com/o/r")
-	peerTr := mustCreateTranscript(t, f.s, repo, f.peer.ID)
+	folder := `~\code\a`
+	peerTr := mustCreateTranscriptInFolder(t, f.s, f.peer.ID, &folder, 1000, &repo)
 	outsiderTr := mustCreateTranscript(t, f.s, repo, f.outsider.ID)
 	mustStoreTranscriptJSON(t, f.s, peerTr, f.peer.ID, sampleTranscript)
+
+	// 手工关联的前提是会话归属项目：peer 得先把自己会话所在的目录关联到项目。
+	f.want(t, "peer", "POST", path, map[string]any{"transcriptId": peerTr}, 404, "not_found")
+	f.ok(t, "peer", "POST", "/api/projects/"+id+"/folders", map[string]any{"folder": folder}, nil)
 
 	// 手工关联：只能关联本人上传的会话，且必须是项目成员。不满足时与「不存在」同一个 404。
 	f.want(t, "owner", "POST", path, map[string]any{"transcriptId": peerTr}, 404, "not_found")
@@ -96,6 +101,16 @@ func TestSessionLinkEndpoints(t *testing.T) {
 	f.ok(t, "owner", "GET", "/api/transcripts?mine=1", nil, &transcripts)
 	if len(transcripts.Transcripts) != 0 {
 		t.Errorf("owner mine=1 = %+v", transcripts.Transcripts)
+	}
+	// project 过滤：归属项目的会话（peer 关联了目录，owner 没有）；行上带着本项目里已挂的任务
+	f.ok(t, "peer", "GET", "/api/transcripts?project="+id+"&mine=1", nil, &transcripts)
+	if len(transcripts.Transcripts) != 1 || transcripts.Transcripts[0].ID != peerTr ||
+		len(transcripts.Transcripts[0].Tasks) != 1 || transcripts.Transcripts[0].Tasks[0].ID != tk.ID {
+		t.Errorf("peer project sessions = %+v", transcripts.Transcripts)
+	}
+	f.ok(t, "owner", "GET", "/api/transcripts?project="+id+"&mine=1", nil, &transcripts)
+	if len(transcripts.Transcripts) != 0 {
+		t.Errorf("owner associated no folder: %+v", transcripts.Transcripts)
 	}
 	// 不带 mine：站点 admin 照旧看到全部
 	f.ok(t, "root", "GET", "/api/transcripts", nil, &transcripts)

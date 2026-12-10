@@ -5,8 +5,8 @@
 // 可选入参用 *string：nil = 调用者没传（不改）；指向 "" = 显式传了空值
 // （对可清空字段是清除语义）。这与 task.TaskUpdate 的指针语义对齐。
 //
-// 返回一律是给 agent 看的中文文本；所有写工具的文本都带任务标记
-// [lumen-task:T-<n>]，agent 复述它，会话就关联上了（§8.2）。
+// 返回一律是给 agent 看的中文文本；写到哪个任务，文本里就用任务号（T-<n>）指明。
+// 会话挂到任务上由成员在客户端里手工完成，agent 不需要复述任何标记。
 package mcpserver
 
 import (
@@ -106,7 +106,7 @@ func (sv *server) handleTaskList(ctx context.Context, req *mcp.CallToolRequest, 
 	return textResult(text), nil, nil
 }
 
-// renderTaskList 一行一个任务，首列是标记（agent 复述即关联）。
+// renderTaskList 一行一个任务，首列是任务号（task_get / task_update 用它指代任务）。
 func renderTaskList(rows []task.TaskSummary, limit int) string {
 	if len(rows) == 0 {
 		return "没有符合条件的任务。"
@@ -114,7 +114,7 @@ func renderTaskList(rows []task.TaskSummary, limit int) string {
 	var b strings.Builder
 	fmt.Fprintf(&b, "找到 %d 个任务（按更新时间排序，最多 %d 条）：\n", len(rows), limit)
 	for _, t := range rows {
-		line := task.Marker(t.ID) + " " + t.Title
+		line := t.ID + " " + t.Title
 		meta := []string{"项目 " + t.ProjectName, "状态 " + statusCN[t.Status], "优先级 " + priorityCN[t.Priority]}
 		if t.Assignee != nil {
 			meta = append(meta, "处理人 "+t.Assignee.Username)
@@ -300,9 +300,9 @@ func renderTaskUpdate(old, new *task.Task) string {
 		changes = append(changes, "分支 "+displayOrNone(old.Branch)+" → "+displayOrNone(new.Branch))
 	}
 	if len(changes) == 0 {
-		return "没有字段变化 [lumen-task:" + new.ID + "]（任务已是请求的状态）。"
+		return "没有字段变化 " + new.ID + "（任务已是请求的状态）。"
 	}
-	return "已更新 [lumen-task:" + new.ID + "]：" + strings.Join(changes, "；") + "。"
+	return "已更新 " + new.ID + "：" + strings.Join(changes, "；") + "。"
 }
 
 // handleTaskComment 实现 task_comment。
@@ -319,7 +319,7 @@ func (sv *server) handleTaskComment(ctx context.Context, req *mcp.CallToolReques
 		if err != nil {
 			return err
 		}
-		text = "已评论 [lumen-task:" + c.TaskID + "]（评论 " + c.ID + "）。"
+		text = "已评论 " + c.TaskID + "（评论 " + c.ID + "）。"
 		return nil
 	})
 	if err != nil {

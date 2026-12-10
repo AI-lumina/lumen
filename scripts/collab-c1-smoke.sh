@@ -75,15 +75,22 @@ expect "上传附件" "$(curl -s -X POST "$BASE/api/tasks/$TASK/attachments" \
 expect "带密钥的附件被拒" "$(curl -s -X POST "$BASE/api/tasks/$TASK/attachments" \
   -H "Authorization: Bearer $TOKEN" -F "file=@$NWORK/secret.txt")" 'attachment_rejected'
 
-# 带标记的会话经 ingest 自动挂上任务。
+# 带任务标记的会话经 ingest 入库，但不再自动挂上任务；成员把会话所在的目录关联到项目后
+# （会话归属项目），再手工挂上去。
 printf '%s' '{"v":1,"id":"smoke-session","source":"claude-code","timestamp":"2026-12-03T10:00:00Z",'\
+'"cwd":"~/code/smoke",'\
 '"messageCount":1,"userMessageCount":1,"tokenUsage":{"inputTokens":0,"cachedInputTokens":0,'\
 '"outputTokens":0,"reasoningOutputTokens":0,"totalTokens":0},'\
 '"messages":[{"type":"user","text":"[lumen-task:T-1] do the smoke task"}]}' > "$WORK/transcript.json"
 SHA=$(sha256sum "$WORK/transcript.json" | cut -d' ' -f1)
 curl -s -o /dev/null -X POST "$BASE/api/ingest" -H "Authorization: Bearer $TOKEN" \
   -F "sha256=$SHA" -F "unifiedTranscript=<$NWORK/transcript.json"
-expect "会话自动关联到任务" "$(api GET "/api/tasks/$TASK/sessions")" '"how":"marker"'
+expect "任务标记不再自动关联" "$(api GET "/api/tasks/$TASK/sessions")" '"sessions":[]'
+expect "目录关联到项目" "$(api POST "/api/projects/$PID_/folders" '{"folder":"~/code/smoke"}')" '"folder":"~/code/smoke"'
+SID_=$(api GET "/api/transcripts?project=$PID_" | hex_id)
+[ -n "$SID_" ] || { echo "会话没有归属项目"; cat "$WORK/server.log"; exit 1; }
+expect "手工挂到任务" "$(api POST "/api/tasks/$TASK/sessions" "{\"transcriptId\":\"$SID_\"}")" '"how":"manual"'
 expect "动态" "$(api GET "/api/events?project=$PID_")" 'task_session_linked'
+expect "简报首行是任务号" "$(api GET "/api/tasks/$TASK/brief")" 'T-1 smoke task'
 
 echo ok

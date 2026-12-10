@@ -12,7 +12,7 @@ import (
 func TestCollabMigrationCreatesTables(t *testing.T) {
 	d := newTestDB(t)
 	for _, table := range []string{"counters", "projects", "project_members", "project_repos",
-		"tasks", "task_sessions", "task_comments", "task_attachments", "project_events"} {
+		"project_folders", "tasks", "task_sessions", "task_comments", "task_attachments", "project_events"} {
 		var name string
 		err := d.QueryRow(`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, table).Scan(&name)
 		if err != nil {

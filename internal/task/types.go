@@ -1,7 +1,7 @@
 // Package task 是协作子系统 wire 类型的唯一来源（设计文档 2026-12-03-lumen-collaboration-design.md
-// §5.2），并承载不依赖数据库的纯逻辑：字段校验、任务标记语法、简报渲染。
+// §5.2），并承载不依赖数据库的纯逻辑：字段校验、简报渲染。
 //
-// 它是叶子包，只依赖标准库：internal/transcript 为了识别任务标记要引用它，不能再反过来。
+// 它是叶子包，只依赖标准库。
 package task
 
 import "encoding/json"
@@ -108,6 +108,41 @@ type Attachment struct {
 	CreatedAt int64    `json:"createdAt"`
 }
 
+// TaskRef 是「会话已挂到的任务」的最小引用：项目会话列表的行上带着它。
+type TaskRef struct {
+	ID     string `json:"id"`
+	Title  string `json:"title"`
+	Status Status `json:"status"`
+}
+
+// TranscriptTask 是会话侧看到的一条「会话 → 任务」关联（GET /api/transcripts/{id}/tasks）。
+// How 取 manual / mcp，以及升级前由任务标记自动挂上的 marker（历史数据，只读）。
+type TranscriptTask struct {
+	TaskRef
+	ProjectID   string `json:"projectId"`
+	ProjectName string `json:"projectName"`
+	How         string `json:"how"`
+	LinkedAt    int64  `json:"linkedAt"`
+}
+
+// ProjectTaskCandidates 是会话归属的一个项目与它底下可挂的任务。
+type ProjectTaskCandidates struct {
+	ID    string    `json:"id"`
+	Name  string    `json:"name"`
+	Tasks []TaskRef `json:"tasks"`
+}
+
+// ProjectFolder 是一条「成员的目录 ↔ 项目」关联：该成员在这个目录下上传的会话归属项目。
+// Folder 与会话页文件夹栏的 key 是同一个值（” = 未归类）；Sessions 是该成员在这个目录下的
+// 会话总数，不按观看者的可见性过滤——关联列表对全体项目成员可见，与仓库同一待遇。
+type ProjectFolder struct {
+	ID        string  `json:"id"`
+	User      UserRef `json:"user"`
+	Folder    string  `json:"folder"`
+	Sessions  int64   `json:"sessions"`
+	CreatedAt int64   `json:"createdAt"`
+}
+
 // SessionLink 是任务页里一条关联会话的摘要。TranscriptID 是 transcripts 的行 id（详情页路径
 // /t/<id>），SessionID 是 agent 自己的会话 id。How 取 marker / manual / mcp。
 type SessionLink struct {
@@ -162,19 +197,20 @@ type ProjectSummary struct {
 }
 
 type Project struct {
-	ID          string         `json:"id"`
-	Name        string         `json:"name"`
-	Description string         `json:"description"`
-	Goal        string         `json:"goal"`
-	LinkConsent bool           `json:"linkConsent"`
-	Role        string         `json:"role"` // 调用者的角色：admin / member
-	Members     []Member       `json:"members"`
-	Repos       []RepoRef      `json:"repos"`
-	Counts      map[Status]int `json:"counts"`
-	ACLGaps     []ACLGap       `json:"aclGaps,omitempty"` // 只给项目管理员与站点 admin
-	CreatedAt   int64          `json:"createdAt"`
-	UpdatedAt   int64          `json:"updatedAt"`
-	ArchivedAt  *int64         `json:"archivedAt"`
+	ID          string          `json:"id"`
+	Name        string          `json:"name"`
+	Description string          `json:"description"`
+	Goal        string          `json:"goal"`
+	LinkConsent bool            `json:"linkConsent"`
+	Role        string          `json:"role"` // 调用者的角色：admin / member
+	Members     []Member        `json:"members"`
+	Repos       []RepoRef       `json:"repos"`
+	Folders     []ProjectFolder `json:"folders"`
+	Counts      map[Status]int  `json:"counts"`
+	ACLGaps     []ACLGap        `json:"aclGaps,omitempty"` // 只给项目管理员与站点 admin
+	CreatedAt   int64           `json:"createdAt"`
+	UpdatedAt   int64           `json:"updatedAt"`
+	ArchivedAt  *int64          `json:"archivedAt"`
 }
 
 // ProjectUpdate 是创建与修改项目共用的输入：缺省（nil）不改，创建时 Name 必填。

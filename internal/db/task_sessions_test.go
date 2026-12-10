@@ -10,13 +10,26 @@ func TestSessionLinksManual(t *testing.T) {
 	root, owner, peer, outsider := collabUsers(t, d)
 	pr := mustProject(t, d, owner, peer)
 	tk := mustTask(t, d, pr.ID, owner.ID, "关联")
-	repo := d.mustCreateRepo(t, "github.com/o/r")
-	peerTr := d.mustCreateTranscript(t, repo, peer.ID)
-	outsiderTr := d.mustCreateTranscript(t, repo, outsider.ID)
+	folder := `~\code\lumen`
+	peerTr := d.mustCreateTranscriptInFolder(t, peer.ID, &folder, 1000)
+	ownerTr := d.mustCreateTranscriptInFolder(t, owner.ID, &folder, 1000)
+	outsiderTr := d.mustCreateTranscriptInFolder(t, outsider.ID, &folder, 1000)
 
-	// 只有上传者本人能关联，而且必须是项目成员
+	// 会话归属项目是关联的前提：peer 还没把这个目录关联到项目，也挂不上。
+	if _, err := d.LinkSessionForUser(peer.ID, tk.ID, peerTr); !errors.Is(err, ErrNotFound) {
+		t.Errorf("link before the folder is associated: got %v", err)
+	}
+	if err := d.AddProjectFolder(pr.ID, peer.ID, folder); err != nil {
+		t.Fatal(err)
+	}
+
+	// 只有上传者本人能关联，而且必须是项目成员。同一个目录下 owner 没做关联，
+	// 他的会话不归属项目——按人关联，不按路径。
 	if _, err := d.LinkSessionForUser(owner.ID, tk.ID, peerTr); !errors.Is(err, ErrNotFound) {
 		t.Errorf("linking someone else's session: got %v", err)
+	}
+	if _, err := d.LinkSessionForUser(peer.ID, tk.ID, ownerTr); !errors.Is(err, ErrNotFound) {
+		t.Errorf("a folder associated by someone else must not cover my sessions: got %v", err)
 	}
 	if _, err := d.LinkSessionForUser(outsider.ID, tk.ID, outsiderTr); !errors.Is(err, ErrNotFound) {
 		t.Errorf("non-member link: got %v", err)
@@ -29,7 +42,8 @@ func TestSessionLinksManual(t *testing.T) {
 		t.Fatalf("second link should be a no-op: %v, %v", created, err)
 	}
 
-	// D12 默认：owner 是项目管理员，但没有这个仓库的 ACL，看得到「另有 1 个」，看不到内容
+	// D12 默认：owner 是项目管理员，但这条会话没有任何别的可见性来源（没分享、没开
+	// 「关联即同意」），看得到「另有 1 个」，看不到内容。
 	visible, hidden, err := d.ListTaskSessionsForUser(owner.ID, tk.ID)
 	if err != nil || len(visible) != 0 || hidden != 1 {
 		t.Fatalf("owner without consent: %d visible, %d hidden, %v", len(visible), hidden, err)
@@ -42,7 +56,7 @@ func TestSessionLinksManual(t *testing.T) {
 		t.Errorf("owner with consent: %d visible, %d hidden", len(visible), hidden)
 	}
 
-	// 解除：上传者本人或项目管理员；写墓碑
+	// 解除：上传者本人或项目管理员
 	if err := d.UnlinkSessionForUser(outsider.ID, tk.ID, peerTr); !errors.Is(err, ErrNotFound) {
 		t.Errorf("outsider unlink: got %v", err)
 	}
@@ -59,60 +73,16 @@ func TestSessionLinksManual(t *testing.T) {
 	if created, err = d.LinkSessionForUser(peer.ID, tk.ID, peerTr); err != nil || !created {
 		t.Errorf("re-link after unlink = %v, %v", created, err)
 	}
-}
 
-func TestLinkTaskMarkers(t *testing.T) {
-	d := newTestDB(t)
-	root, owner, peer, outsider := collabUsers(t, d)
-	pr := mustProject(t, d, owner, peer)
-	mustTask(t, d, pr.ID, owner.ID, "标记关联") // T-1
-	theirs := mustProject(t, d, outsider)
-	mustTask(t, d, theirs.ID, outsider.ID, "圈外人的任务") // T-2
-	repo := d.mustCreateRepo(t, "github.com/o/r")
-	ownerTr := d.mustCreateTranscript(t, repo, owner.ID)
-	peerTr := d.mustCreateTranscript(t, repo, peer.ID)
-	outsiderTr := d.mustCreateTranscript(t, repo, outsider.ID)
-	rootTr := d.mustCreateTranscript(t, repo, root.ID)
-
-	linked, err := d.LinkTaskMarkers(owner.ID, ownerTr, []string{"T-1"})
-	if err != nil || len(linked) != 1 || linked[0] != "T-1" {
-		t.Fatalf("LinkTaskMarkers = %q, %v", linked, err)
-	}
-	if linked, _ = d.LinkTaskMarkers(owner.ID, ownerTr, []string{"T-1"}); len(linked) != 0 {
-		t.Errorf("re-upload must not link twice: %q", linked)
-	}
-	// 上传者是成员才关联；站点 admin 不算成员
-	if linked, _ := d.LinkTaskMarkers(peer.ID, peerTr, []string{"T-1"}); len(linked) != 1 {
-		t.Errorf("member: %q", linked)
-	}
-	if linked, _ := d.LinkTaskMarkers(outsider.ID, outsiderTr, []string{"T-1"}); len(linked) != 0 {
-		t.Errorf("non-member: %q", linked)
-	}
-	if linked, _ := d.LinkTaskMarkers(root.ID, rootTr, []string{"T-1"}); len(linked) != 0 {
-		t.Errorf("site admin who is not a member: %q", linked)
-	}
-	// 不存在的任务、非法的 id：静默忽略
-	if linked, _ := d.LinkTaskMarkers(owner.ID, ownerTr, []string{"T-999", "bad"}); len(linked) != 0 {
-		t.Errorf("unknown ids: %q", linked)
-	}
-	// 墓碑：解除过的关联不会被同一条标记加回来
-	if err := d.UnlinkSessionForUser(owner.ID, "T-1", ownerTr); err != nil {
+	// 解除目录关联之后已挂好的任务关联原样保留；但要再挂别的会话，得先把目录重新关联回来。
+	if err := d.RemoveProjectFolder(pr.ID, peer.ID, mustFolderID(t, d, pr.ID, peer.ID, folder)); err != nil {
 		t.Fatal(err)
 	}
-	if linked, _ := d.LinkTaskMarkers(owner.ID, ownerTr, []string{"T-1"}); len(linked) != 0 {
-		t.Errorf("tombstone must be respected: %q", linked)
+	if visible, _, _ = d.ListTaskSessionsForUser(peer.ID, tk.ID); len(visible) != 1 {
+		t.Errorf("removing the folder association must keep existing task links: %+v", visible)
 	}
-	// 已归档的项目不再接受关联
-	if err := d.ArchiveProject(pr.ID, owner.ID); err != nil {
-		t.Fatal(err)
-	}
-	lateTr := d.mustCreateTranscript(t, repo, peer.ID)
-	if linked, _ := d.LinkTaskMarkers(peer.ID, lateTr, []string{"T-1"}); len(linked) != 0 {
-		t.Errorf("archived project: %q", linked)
-	}
-	// 一个会话里有两个标记：各挂各的
-	bothTr := d.mustCreateTranscript(t, repo, outsider.ID)
-	if linked, _ := d.LinkTaskMarkers(outsider.ID, bothTr, []string{"T-1", "T-2"}); len(linked) != 1 || linked[0] != "T-2" {
-		t.Errorf("two markers, one project is not ours: %q", linked)
+	peerTr2 := d.mustCreateTranscriptInFolder(t, peer.ID, &folder, 1100)
+	if _, err := d.LinkSessionForUser(peer.ID, tk.ID, peerTr2); !errors.Is(err, ErrNotFound) {
+		t.Errorf("link after the folder association was removed: got %v", err)
 	}
 }

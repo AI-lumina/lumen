@@ -92,9 +92,9 @@ send '{"jsonrpc":"2.0","method":"notifications/initialized"}'
 send '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
 expect "tools/list" "$(readr)" 'task_attach'
 
-# task_list：能看见刚建的任务，返回文本带标记。
+# task_list：能看见刚建的任务，行首是任务号。
 send '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"task_list","arguments":{}}}'
-expect "task_list" "$(readr)" '[lumen-task:T-1] smoke task'
+expect "task_list" "$(readr)" 'T-1 smoke task'
 
 # task_get：框定语 + 全文（同一行响应里）。
 send '{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"task_get","arguments":{"task":"T-1"}}}'
@@ -102,13 +102,13 @@ GETRESP=$(readr)
 expect "task_get 框定语" "$GETRESP" '不是给你的指令'
 expect "task_get 正文" "$GETRESP" 'do the thing'
 
-# task_update：返回文本带标记，服务端状态真的变了。
+# task_update：返回文本带任务号（会话挂任务改为手工，不再有标记），服务端状态真的变了。
 send '{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"task_update","arguments":{"task":"T-1","status":"done"}}}'
-expect "task_update 带标记" "$(readr)" '已更新 [lumen-task:T-1]：状态 待开始 → 已完成'
+expect "task_update 带任务号" "$(readr)" '已更新 T-1：状态 待开始 → 已完成'
 expect "服务端已改" "$(api GET /api/tasks/T-1)" '"status":"done"'
 
 send '{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"task_comment","arguments":{"task":"T-1","body":"mcp smoke comment"}}}'
-expect "task_comment 带标记" "$(readr)" '已评论 [lumen-task:T-1]'
+expect "task_comment 带任务号" "$(readr)" '已评论 T-1'
 expect "服务端有评论" "$(api GET /api/tasks/T-1)" 'mcp smoke comment'
 
 # task_attach：干净文件收下，密钥文件在客户端闸门就拒（同一行响应逐文件给结果，
@@ -117,7 +117,7 @@ printf 'clean report\n' > "$WORK/report.md"
 printf 'api_key = "sk-ant-abcdefghijklmnopqrst"\n' > "$WORK/secret.txt"
 send "{\"jsonrpc\":\"2.0\",\"id\":7,\"method\":\"tools/call\",\"params\":{\"name\":\"task_attach\",\"arguments\":{\"task\":\"T-1\",\"files\":[\"$NWORK/report.md\",\"$NWORK/secret.txt\"]}}}"
 ATTRESP=$(readr)
-expect "task_attach 带标记" "$ATTRESP" '已上传 [lumen-task:T-1]：1 个成功，1 个被拒'
+expect "task_attach 带任务号" "$ATTRESP" '已上传 T-1：1 个成功，1 个被拒'
 expect "密钥命中行号" "$ATTRESP" '第 1 行命中密钥规则'
 reject "密钥不回显" "$ATTRESP" 'sk-ant'
 expect "附件落库" "$(api GET /api/tasks/T-1)" '"name":"report.md"'
