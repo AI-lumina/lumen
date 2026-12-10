@@ -40,6 +40,12 @@ func New(d *db.DB, secret string) *Server {
 			prot.Get("/transcripts/folders", s.handleListFolders)
 			prot.Post("/transcripts/prune", s.handlePruneTranscripts)
 			prot.Get("/transcripts/{id}", s.handleGetTranscript)
+			// 普通成员分享自己的会话：单会话/整文件夹，指定成员/全体成员。
+			// 与技能/MCP 的 /api/shares 分开命名，避免两套「分享」混淆。
+			prot.Get("/users/directory", s.handleUserDirectory)
+			prot.Get("/session-shares", s.handleListSessionShares)
+			prot.Post("/session-shares", s.handleCreateSessionShare)
+			prot.Delete("/session-shares/{id}", s.handleDeleteSessionShare)
 			prot.Get("/stats/overview", s.handleStatsOverview)
 			prot.Get("/blobs/{sha}", s.handleBlobServe)
 			prot.Head("/blobs/{sha}", s.handleBlobServe)

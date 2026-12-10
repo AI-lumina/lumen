@@ -4,13 +4,14 @@
 import { useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { api } from "../api";
+import { api, fetchMe } from "../api";
 import type { FolderGroup, RepoRow, TranscriptRow } from "../types";
 import { formatCost, formatRelativeTime, formatTokens } from "../lib/format";
 import { folderName } from "../lib/folder";
 import StatsCards from "../components/StatsCards";
 import TopNav from "../components/TopNav";
 import FolderSidebar from "../components/FolderSidebar";
+import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
 
 const PAGE_SIZE = 20;
 
@@ -41,6 +42,10 @@ export default function List() {
   const [repo, setRepo] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  // 分享入口只对本人会话显示；wire 上没有 userId（Go json:"-"），按唯一的用户名判断。
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meName = meQ.data?.user.username ?? "";
 
   function selectFolder(key: string | null) {
     setSearchParams(
@@ -223,6 +228,24 @@ export default function List() {
                   {activeFolder.sessions} 会话
                 </span>
               )}
+              {activeFolder && activeFolder.mine > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShareTarget({
+                      scope: "folder",
+                      folder: folderKey,
+                      label: folderKey
+                        ? `${folderName(folderKey)}（${folderKey}）`
+                        : "未归类",
+                    })
+                  }
+                  className="shrink-0 text-xs text-sky-400 hover:underline"
+                  title={`分享你在该文件夹上传的 ${activeFolder.mine} 个会话（含以后新增）`}
+                >
+                  分享此文件夹
+                </button>
+              )}
               <button
                 type="button"
                 onClick={() => selectFolder(null)}
@@ -276,40 +299,60 @@ export default function List() {
 
           <div className="space-y-2">
             {filtered.map((t) => (
-              <Link
+              <div
                 key={t.id}
-                to={`/t/${t.id}`}
-                className="block rounded-lg border border-zinc-800 bg-zinc-900/50 px-4 py-3 transition-colors hover:border-zinc-600"
+                className="flex items-stretch rounded-lg border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-zinc-600"
               >
-                <div className="flex items-center justify-between gap-3">
-                  <div className="flex min-w-0 items-center gap-2">
-                    <SourceBadge source={t.source} />
-                    <span className="truncate text-sm text-zinc-200">
-                      {t.model ?? "未知模型"}
+                <Link to={`/t/${t.id}`} className="block min-w-0 flex-1 px-4 py-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <SourceBadge source={t.source} />
+                      <span className="truncate text-sm text-zinc-200">
+                        {t.model ?? "未知模型"}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-xs text-zinc-500">
+                      {formatRelativeTime(t.createdAt)}
                     </span>
                   </div>
-                  <span className="shrink-0 text-xs text-zinc-500">
-                    {formatRelativeTime(t.createdAt)}
-                  </span>
-                </div>
-                <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-500">
-                  {folder === null && (
-                    <span className="truncate" title={t.cwd ?? "未归类"}>
-                      📁 {folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")}
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-500">
+                    {folder === null && (
+                      <span className="truncate" title={t.cwd ?? "未归类"}>
+                        📁 {folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")}
+                      </span>
+                    )}
+                    {t.repoId && <span className="truncate">{repoNames.get(t.repoId) ?? t.repoId}</span>}
+                    <span>{t.messageCount} 条消息</span>
+                    <span>
+                      <span className="text-emerald-400">+{t.linesAdded}</span>{" "}
+                      <span className="text-red-400">−{t.linesRemoved}</span>
                     </span>
-                  )}
-                  {t.repoId && <span className="truncate">{repoNames.get(t.repoId) ?? t.repoId}</span>}
-                  <span>{t.messageCount} 条消息</span>
-                  <span>
-                    <span className="text-emerald-400">+{t.linesAdded}</span>{" "}
-                    <span className="text-red-400">−{t.linesRemoved}</span>
-                  </span>
-                  <span>
-                    {formatTokens(t.totalTokens)} tok · {formatCost(t.costUsd)}
-                  </span>
-                  <span className="ml-auto">@{t.username}</span>
-                </div>
-              </Link>
+                    <span>
+                      {formatTokens(t.totalTokens)} tok · {formatCost(t.costUsd)}
+                    </span>
+                    <span className="ml-auto">@{t.username}</span>
+                  </div>
+                </Link>
+                {meName !== "" && t.username === meName && (
+                  <button
+                    type="button"
+                    onClick={() =>
+                      setShareTarget({
+                        scope: "session",
+                        transcriptId: t.id,
+                        folder: t.cwd ?? "",
+                        label: `${t.model ?? "未知模型"} · ${
+                          folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")
+                        }`,
+                      })
+                    }
+                    title="分享这个会话（可只分享这一个，或整个文件夹）"
+                    className="shrink-0 rounded-r-lg border-l border-zinc-800 px-3 text-xs text-sky-400 transition-colors hover:bg-zinc-800/60 hover:text-sky-300"
+                  >
+                    分享
+                  </button>
+                )}
+              </div>
             ))}
           </div>
 
@@ -323,6 +366,10 @@ export default function List() {
           )}
         </main>
       </div>
+
+      {shareTarget && (
+        <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
+      )}
     </div>
   );
 }

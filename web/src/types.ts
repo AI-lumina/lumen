@@ -103,8 +103,28 @@ export interface FolderGroup {
   key: string;
   path: string;
   sessions: number;
+  mine: number; // 其中当前用户上传的会话数（决定是否显示「分享此文件夹」）
   tokens: number;
   lastActivity: number;
+}
+
+// ---- 会话分享（internal/api/session_share_handlers.go）----
+// GET /api/users/directory → 分享对象选择用的最小用户目录（排除自己）
+export interface DirectoryUser {
+  id: string;
+  username: string;
+  displayName: string;
+}
+
+// GET/POST /api/session-shares → db.SessionShareRow；grantee 缺省 = 全体成员
+export interface SessionShareGrant {
+  id: string;
+  scope: "session" | "folder";
+  transcriptId?: string;
+  folder?: string;
+  everyone: boolean;
+  grantee?: DirectoryUser;
+  createdAt: number;
 }
 
 // 详情响应 = TranscriptRow 平铺字段 + 落盘 UnifiedTranscript JSON + commits

@@ -3,11 +3,13 @@
 //   { ...TranscriptRow 平铺字段, transcript: UnifiedTranscript, commits: [...] }
 
 import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import type { ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, ApiError } from "../api";
+import { api, ApiError, fetchMe } from "../api";
 import type { TranscriptDetail } from "../types";
 import MessageFlow from "../components/MessageFlow";
+import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
 import { formatCost, formatDateTime, formatTokens } from "../lib/format";
 
 function HeaderMeta({ label, children }: { label: string; children: ReactNode }) {
@@ -21,6 +23,9 @@ function HeaderMeta({ label, children }: { label: string; children: ReactNode })
 
 export default function Detail() {
   const { id } = useParams<{ id: string }>();
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meName = meQ.data?.user.username ?? "";
   const q = useQuery({
     queryKey: ["transcript", id],
     queryFn: () => api<TranscriptDetail>(`/api/transcripts/${id}`),
@@ -75,6 +80,23 @@ export default function Detail() {
           </h1>
           <span className="text-xs text-zinc-600">by</span>
           <span className="text-xs text-zinc-400">@{d.username}</span>
+          {meName !== "" && d.username === meName && (
+            <button
+              type="button"
+              onClick={() =>
+                setShareTarget({
+                  scope: "session",
+                  transcriptId: d.id,
+                  folder: d.cwd ?? "",
+                  label: `${d.model ?? "未知模型"} · ${d.cwd ?? "未归类"}`,
+                })
+              }
+              title="分享这个会话（可只分享这一个，或整个文件夹）"
+              className="ml-auto rounded-md border border-zinc-700 px-2 py-1 text-xs text-sky-400 transition-colors hover:border-sky-700 hover:text-sky-300"
+            >
+              分享
+            </button>
+          )}
         </div>
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <HeaderMeta label="仓库">
@@ -131,6 +153,10 @@ export default function Detail() {
           </div>
         </aside>
       </div>
+
+      {shareTarget && (
+        <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
+      )}
     </div>
   );
 }

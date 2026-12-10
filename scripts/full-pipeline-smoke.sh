@@ -287,6 +287,44 @@ expect "动态：评论" "$EVENTS" "task_commented"
 expect "动态：建任务" "$EVENTS" "task_created"
 echo "PASS 协作闭环（项目 / 仓库 / 任务 / 简报 / 评论 / 标记关联 / 动态）"
 
+# ---- J2) 普通成员分享会话：单会话 / 整个文件夹（含以后新增）/ 撤销 ----
+api "$ADMIN_TOKEN" POST /api/admin/users "$(utf8_body '{"username":"member2","password":"Member123"}')" > /dev/null
+MEMBER2_TOKEN=$(curl -s -X POST "$BASE/api/auth/password/login" -H 'Content-Type: application/json' \
+  -d '{"username":"member2","password":"Member123"}' | sed 's/.*"token":"\([^"]*\)".*/\1/')
+[[ "$MEMBER2_TOKEN" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL member2 登录：$MEMBER2_TOKEN"; exit 1; }
+M2ID=$(api "$MEMBER_TOKEN" GET /api/users/directory | python -c 'import json,sys; d=json.load(sys.stdin); print(next(u["id"] for u in d["users"] if u["username"]=="member2"))')
+[ -n "$M2ID" ] || { echo "FAIL 成员目录里没有 member2"; exit 1; }
+echo "PASS 成员目录可用来选择分享对象（member2）"
+
+await_count "$MEMBER2_TOKEN" 0 "分享前 member2 看不到任何会话"
+api "$MEMBER_TOKEN" GET /api/transcripts > "$WORK/share-list.json"
+SID_=$(python -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print(d["transcripts"][0]["id"])' "$WORK/share-list.json")
+CWD_=$(python -c 'import json,sys; d=json.load(open(sys.argv[1],encoding="utf-8")); print(d["transcripts"][0]["cwd"] or "")' "$WORK/share-list.json")
+[ -n "$SID_" ] && [ -n "$CWD_" ] || { echo "FAIL 拿不到会话 id / cwd"; exit 1; }
+
+# 单一授权：只分享这一个会话。
+SHARE_ONE=$(python -c 'import json,sys; print(json.dumps({"scope":"session","transcriptId":sys.argv[1],"grantees":[sys.argv[2]]}))' "$SID_" "$M2ID")
+expect "单会话分享" "$(api "$MEMBER_TOKEN" POST /api/session-shares "$(utf8_body "$SHARE_ONE")")" '"scope":"session"'
+await_count "$MEMBER2_TOKEN" 1 "单会话分享后 member2 看到 1 条"
+
+# 全部授权：整个文件夹（含以后新增）。
+SHARE_ALL=$(python -c 'import json,sys; print(json.dumps({"scope":"folder","folder":sys.argv[1],"grantees":[sys.argv[2]]}))' "$CWD_" "$M2ID")
+expect "文件夹分享" "$(api "$MEMBER_TOKEN" POST /api/session-shares "$(utf8_body "$SHARE_ALL")")" '"scope":"folder"'
+await_count "$MEMBER2_TOKEN" 4 "文件夹分享后 member2 看到全部 4 条"
+craft_session "$SESS_DIR/rollout-5.jsonl" "fp-session-5"
+await_count "$MEMBER2_TOKEN" 5 "文件夹分享覆盖以后新增的会话"
+
+# 撤销：先撤文件夹（回到单会话的 1 条），再撤单会话（回到 0）。
+SHARES=$(api "$MEMBER_TOKEN" GET /api/session-shares)
+FSID=$(printf '%s' "$SHARES" | python -c 'import json,sys; d=json.load(sys.stdin); print(next((s["id"] for s in d["shares"] if s["scope"]=="folder"), ""))')
+SSID=$(printf '%s' "$SHARES" | python -c 'import json,sys; d=json.load(sys.stdin); print(next((s["id"] for s in d["shares"] if s["scope"]=="session"), ""))')
+[ -n "$FSID" ] && [ -n "$SSID" ] || { echo "FAIL 分享列表里找不到授权：$SHARES"; exit 1; }
+expect "撤销文件夹授权" "$(api "$MEMBER_TOKEN" DELETE "/api/session-shares/$FSID")" '"ok":true'
+await_count "$MEMBER2_TOKEN" 1 "撤销文件夹后只剩单会话授权"
+expect "撤销单会话授权" "$(api "$MEMBER_TOKEN" DELETE "/api/session-shares/$SSID")" '"ok":true'
+await_count "$MEMBER2_TOKEN" 0 "撤销后 member2 看不到任何会话"
+echo "PASS 普通成员分享（单会话 / 整个文件夹含以后新增 / 撤销）"
+
 # ---- K) 分享循环：设备登记 + 清单（S1 链路在同一个采集进程里）----
 DEVICES=$(api "$MEMBER_TOKEN" GET /api/devices)
 expect "设备登记了" "$DEVICES" '"name"'
@@ -318,7 +356,7 @@ expect "壳直接是登录态（凭据只有一份）" "$SHELL_INFO" "\"host\":\
 expect "壳知道后台采集在跑" "$SHELL_INFO" '"watchRunning":true'
 expect "壳的状态页确认已登录成员" "$(sc "http://$HOSTNAME_/api/status")" '"username":"member"'
 THROUGH=$(sc "http://$HOSTNAME_/api/transcripts" | python -c 'import json,sys; print(len(json.load(sys.stdin).get("transcripts",[])))')
-expect_eq "经壳的代理能看到采集上来的会话" "$THROUGH" "4"
+expect_eq "经壳的代理能看到采集上来的会话" "$THROUGH" "5"
 OUT=$(sc -X POST -H 'Content-Type: application/json' -d '{}' "http://$HOSTNAME_/api/shell/logout")
 expect "注销会先停掉后台采集再成功" "$OUT" '"ok":true'
 echo "PASS 桌面壳（登录态共享 / 代理可见采集结果 / 注销前自动停采集）"

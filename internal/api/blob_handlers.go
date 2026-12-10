@@ -49,7 +49,7 @@ func (s *Server) handleBlobExists(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	placeholders := strings.TrimSuffix(strings.Repeat("?,", len(shas)), ",")
-	args := make([]any, 0, len(shas)+4)
+	args := make([]any, 0, len(shas)+5)
 	for _, sha := range shas {
 		args = append(args, sha)
 	}

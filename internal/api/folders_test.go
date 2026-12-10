@@ -40,6 +40,7 @@ func TestListFolders(t *testing.T) {
 		Key          string `json:"key"`
 		Path         string `json:"path"`
 		Sessions     int64  `json:"sessions"`
+		Mine         int64  `json:"mine"`
 		Tokens       int64  `json:"tokens"`
 		LastActivity int64  `json:"lastActivity"`
 	}
@@ -58,7 +59,7 @@ func TestListFolders(t *testing.T) {
 	if len(memberOut.Folders) != 2 {
 		t.Fatalf("member folders = %+v", memberOut.Folders)
 	}
-	if got := memberOut.Folders[0]; got.Path != a || got.Sessions != 2 || got.LastActivity != 3000 {
+	if got := memberOut.Folders[0]; got.Path != a || got.Sessions != 2 || got.Mine != 2 || got.LastActivity != 3000 {
 		t.Fatalf("member folder A = %+v", got)
 	}
 	if got := memberOut.Folders[0]; got.Key != got.Path {

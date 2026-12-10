@@ -43,9 +43,9 @@ func TestListVisibleFoldersGroupsCountsAndOrder(t *testing.T) {
 		t.Fatal(err)
 	}
 	want := []FolderGroup{
-		{Key: a, Path: a, Sessions: 3, Tokens: 30, LastActivity: 5000},
-		{Key: "", Path: "", Sessions: 2, Tokens: 20, LastActivity: 4000},
-		{Key: b, Path: b, Sessions: 1, Tokens: 10, LastActivity: 2000},
+		{Key: a, Path: a, Sessions: 3, Mine: 2, Tokens: 30, LastActivity: 5000},
+		{Key: "", Path: "", Sessions: 2, Mine: 2, Tokens: 20, LastActivity: 4000},
+		{Key: b, Path: b, Sessions: 1, Mine: 1, Tokens: 10, LastActivity: 2000},
 	}
 	if len(got) != len(want) {
 		t.Fatalf("folders = %+v", got)
@@ -81,7 +81,7 @@ func TestListVisibleFoldersACL(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(memberFolders) != 1 || memberFolders[0].Path != a || memberFolders[0].Sessions != 1 {
+	if len(memberFolders) != 1 || memberFolders[0].Path != a || memberFolders[0].Sessions != 1 || memberFolders[0].Mine != 1 {
 		t.Fatalf("member folders = %+v", memberFolders)
 	}
 	outsiderFolders, err := d.ListVisibleFolders(outsider.ID)

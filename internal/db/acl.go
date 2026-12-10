@@ -18,12 +18,16 @@ func (d *DB) RevokeRepoAccess(userID, repoID string) error {
 }
 
 // TranscriptCanSeeSQL 是会话可见性的唯一谓词（设计 §5.2）的 WHERE 片段，
-// 作用于别名为 t 的 transcripts 表；占位符依次为 userID 四次（用 CanSeeArgs 展开）。
-// 本人 || 站点 admin || repo_acl 命中 || 「关联即同意」。
+// 作用于别名为 t 的 transcripts 表；占位符依次为 userID 五次（用 CanSeeArgs 展开）。
+// 本人 || 站点 admin || repo_acl 命中 || 「关联即同意」|| 上传者分享。
 //
 // 第四分支（协作设计 §7.2，D12）：会话关联到某个开了 link_consent 的项目的任务，且观看者是
 // 该项目的成员。项目没开时它恒为假，行为与加入协作之前完全一致。它只经成员身份生效，
 // 没有 admin 分支——admin 已经在第二分支里。
+//
+// 第五分支：上传者主动分享（session_shares，见 0009 迁移）。session 作用域授权单个会话；
+// folder 作用域授权该上传者在这个 cwd 下的全部会话（含以后新增，” = 未归类）。
+// s.owner_id = t.user_id 保证分享只覆盖上传者自己的会话，同目录别人的会话不会被带出。
 const TranscriptCanSeeSQL = `(t.user_id = ?
 	OR EXISTS (SELECT 1 FROM users cu WHERE cu.id = ? AND cu.role = 'admin')
 	OR EXISTS (SELECT 1 FROM repo_acl a WHERE a.user_id = ? AND a.repo_id = t.repo_id)
@@ -31,10 +35,15 @@ const TranscriptCanSeeSQL = `(t.user_id = ?
 		JOIN tasks k ON k.id = ts.task_id
 		JOIN projects p ON p.id = k.project_id AND p.link_consent = 1
 		JOIN project_members pm ON pm.project_id = p.id
-		WHERE ts.transcript_id = t.id AND ts.removed_at IS NULL AND pm.user_id = ?))`
+		WHERE ts.transcript_id = t.id AND ts.removed_at IS NULL AND pm.user_id = ?)
+	OR EXISTS (SELECT 1 FROM session_shares s
+		WHERE s.owner_id = t.user_id
+		  AND (s.grantee_id = ? OR s.grantee_id IS NULL)
+		  AND ((s.scope = 'session' AND s.transcript_id = t.id)
+			OR (s.scope = 'folder' AND s.folder = COALESCE(t.cwd, '')))))`
 
 // CanSeeArgs 展开谓词占位符。
-func CanSeeArgs(userID string) []any { return []any{userID, userID, userID, userID} }
+func CanSeeArgs(userID string) []any { return []any{userID, userID, userID, userID, userID} }
 
 // CanSeeTranscript 判断 userID 能否看到行 ID 为 transcriptRowID 的 transcript。
 func (d *DB) CanSeeTranscript(userID, transcriptRowID string) bool {
