@@ -10,6 +10,8 @@ import { api, ApiError, fetchMe } from "../api";
 import type { TranscriptDetail } from "../types";
 import MessageFlow from "../components/MessageFlow";
 import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
+import PullDialog from "../components/PullDialog";
+import { inShell } from "../shell";
 import { formatCost, formatDateTime, formatTokens } from "../lib/format";
 
 function HeaderMeta({ label, children }: { label: string; children: ReactNode }) {
@@ -24,6 +26,7 @@ function HeaderMeta({ label, children }: { label: string; children: ReactNode })
 export default function Detail() {
   const { id } = useParams<{ id: string }>();
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const [pullOpen, setPullOpen] = useState(false);
   const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
   const meName = meQ.data?.user.username ?? "";
   const q = useQuery({
@@ -97,6 +100,18 @@ export default function Detail() {
               分享
             </button>
           )}
+          {inShell && d.source === "codex" && (
+            <button
+              type="button"
+              onClick={() => setPullOpen(true)}
+              title="把这条会话写进本机的 Codex，接着聊"
+              className={`rounded-md border border-zinc-700 px-2 py-1 text-xs text-sky-400 transition-colors hover:border-sky-700 hover:text-sky-300 ${
+                meName !== "" && d.username === meName ? "" : "ml-auto"
+              }`}
+            >
+              同步到本地
+            </button>
+          )}
         </div>
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <HeaderMeta label="仓库">
@@ -157,6 +172,7 @@ export default function Detail() {
       {shareTarget && (
         <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
       )}
+      {pullOpen && <PullDialog transcriptId={d.id} onClose={() => setPullOpen(false)} />}
     </div>
   );
 }
