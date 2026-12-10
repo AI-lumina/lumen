@@ -144,6 +144,14 @@ export interface CommitItem {
   committedAt: number | null;
 }
 
+// GET/PUT /api/admin/visibility-window → internal/api/visibility_handlers.go。
+// sinceMs = 查看时间下限（unix 毫秒；null = 未设置）；visibleSessions 按 sinceMs 统计。
+export interface VisibilityWindowInfo {
+  sinceMs: number | null;
+  totalSessions: number;
+  visibleSessions: number;
+}
+
 // ---- admin（internal/api/admin_handlers.go）----
 
 // GET /api/admin/users → handleAdminListUsers（adminUserRow）

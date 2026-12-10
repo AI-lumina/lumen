@@ -6,7 +6,7 @@ import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, fetchMe } from "../api";
 import type { FolderGroup, RepoRow, TranscriptRow } from "../types";
-import { formatCost, formatRelativeTime, formatTokens } from "../lib/format";
+import { formatCost, formatDateTime, formatRelativeTime, formatTokens } from "../lib/format";
 import { folderName } from "../lib/folder";
 import StatsCards from "../components/StatsCards";
 import TopNav from "../components/TopNav";
@@ -46,6 +46,7 @@ export default function List() {
   // 分享入口只对本人会话显示；wire 上没有 userId（Go json:"-"），按唯一的用户名判断。
   const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
   const meName = meQ.data?.user.username ?? "";
+  const visibilitySince = meQ.data?.visibilitySince ?? null;
 
   function selectFolder(key: string | null) {
     setSearchParams(
@@ -209,6 +210,12 @@ export default function List() {
         />
 
         <main className="min-w-0">
+          {/* 管理员设置了查看时间下限：普通用户只看得到该时间之后活跃的会话，提示一句 */}
+          {visibilitySince !== null && meQ.data?.user.role !== "admin" && (
+            <p className="mb-3 rounded-md border border-amber-900/60 bg-amber-950/40 px-3 py-2 text-xs text-amber-300">
+              管理员设置了查看范围：仅显示 {formatDateTime(visibilitySince)} 之后活跃过的会话。
+            </p>
+          )}
           {/* 统计卡片区（跟随选中文件夹；个人/团队 + 7/30 天窗口 + daily 柱状图） */}
           <StatsCards folder={folder} />
 

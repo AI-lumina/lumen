@@ -91,6 +91,13 @@ export interface SessionUser {
   role: string;
 }
 
-export function fetchMe(): Promise<{ user: SessionUser }> {
-  return api<{ user: SessionUser }>("/api/me");
+// GET /api/me → handleMe。visibilitySince 是管理员设置的查看时间下限（unix 毫秒；
+// null = 未设置）：普通用户只能看到该时间之后活跃的会话，管理员不受影响。
+export interface MeResponse {
+  user: SessionUser;
+  visibilitySince: number | null;
+}
+
+export function fetchMe(): Promise<MeResponse> {
+  return api<MeResponse>("/api/me");
 }

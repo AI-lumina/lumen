@@ -152,6 +152,9 @@ func New(d *db.DB, secret string) *Server {
 				admin.Delete("/admin/transcripts/{id}", s.handleAdminDeleteTranscript)
 				admin.Get("/admin/acl", s.handleAdminGetACL)
 				admin.Put("/admin/acl", s.handleAdminPutACL)
+				// 查看时间下限：设置后普通用户只看得到该时间之后活跃的会话。
+				admin.Get("/admin/visibility-window", s.handleGetVisibilityWindow)
+				admin.Put("/admin/visibility-window", s.handleSetVisibilityWindow)
 				admin.Post("/admin/users/{id}/reset-password", s.handleAdminResetPassword)
 				admin.Delete("/admin/users/{id}", s.handleAdminDeleteUser)
 			})

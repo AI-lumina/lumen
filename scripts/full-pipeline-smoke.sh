@@ -379,4 +379,23 @@ expect "lumen status 也说未登录" "$("$WORK/lumen.exe" status 2>&1)" "未登
 grep -q '"host": ""' "$WORK/cfg/server.json" || grep -q '"host":""' "$WORK/cfg/server.json" || { echo "FAIL 注销后 server.json 的 host 应清空：$(cat "$WORK/cfg/server.json")"; exit 1; }
 echo "PASS 注销链（= lumen logout：吊销会话、清凭据与采集指纹）"
 
+# ---- M) 管理员设置查看时间：普通用户只看得到该时间之后活跃的会话 ----
+MEMBER_TOKEN=$(curl -s -X POST "$BASE/api/auth/password/login" -H 'Content-Type: application/json' \
+  -d '{"username":"member","password":"Member123"}' | sed 's/.*"token":"\([^"]*\)".*/\1/')
+[[ "$MEMBER_TOKEN" =~ ^[0-9a-f]{64}$ ]] || { echo "FAIL member 重新登录：$MEMBER_TOKEN"; exit 1; }
+expect_eq "未设置查看时间时 member 看到全部" "$(count_sessions "$MEMBER_TOKEN")" "5"
+NOW_MS_=$(python -c 'import time; print(int(time.time() * 1000))')
+expect "member 不能设置查看时间" "$(api "$MEMBER_TOKEN" PUT /api/admin/visibility-window "{\"sinceMs\":$NOW_MS_}")" '"error":"forbidden"'
+expect "admin 设置查看时间" "$(api "$ADMIN_TOKEN" PUT /api/admin/visibility-window "{\"sinceMs\":$NOW_MS_}")" '"ok":true'
+WINDOW=$(api "$ADMIN_TOKEN" GET /api/admin/visibility-window)
+expect "设置已保存并带影响面" "$WINDOW" "\"sinceMs\":$NOW_MS_"
+expect "当前设置下可见 0 条" "$(printf '%s' "$WINDOW" | python -c 'import json,sys; print(json.load(sys.stdin)["visibleSessions"])')" "0"
+expect_eq "设置后 member 只看到 0 条" "$(count_sessions "$MEMBER_TOKEN")" "0"
+EXPECT_ME=$(api "$MEMBER_TOKEN" GET /api/me | python -c 'import json,sys; print(json.load(sys.stdin)["visibilitySince"])')
+expect_eq "member 的 /api/me 带查看范围" "$EXPECT_ME" "$NOW_MS_"
+expect_eq "admin 不受查看时间限制" "$(count_sessions "$ADMIN_TOKEN")" "5"
+expect "清除查看时间" "$(api "$ADMIN_TOKEN" PUT /api/admin/visibility-window '{"sinceMs":null}')" '"ok":true'
+expect_eq "清除后 member 恢复全部可见" "$(count_sessions "$MEMBER_TOKEN")" "5"
+echo "PASS 管理员查看时间（普通用户只看得到之后活跃的会话，admin 不受限）"
+
 echo ok
