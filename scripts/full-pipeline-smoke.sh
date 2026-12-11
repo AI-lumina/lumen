@@ -418,4 +418,114 @@ expect "清除查看时间" "$(api "$ADMIN_TOKEN" PUT /api/admin/visibility-wind
 expect_eq "清除后 member 恢复全部可见" "$(count_sessions "$MEMBER_TOKEN")" "5"
 echo "PASS 管理员查看时间（普通用户只看得到之后活跃的会话，admin 不受限）"
 
+# ---- N) 统计页（AI 使用观察）：成员行全量、下钻受限、返工与停滞两条线索 ----
+# 三个接口共用一套范围校验（设计 2026-12-10 usage-stats §5、§8）。采集在 L 段注销时已经停了，
+# 新会话直接传给服务端。顺序有讲究：先把任务标成已完成，再传一条新会话并挂上去——它开始于
+# 完成之后，才构成「完成后又开了会话」。
+post_transcript() { # post_transcript <token> <会话id> <开始时间（毫秒）>：不经采集，直接传一条会话
+  python - "$2" "$3" "$CWD_J" > "$WORK/ingest.json" <<'PY'
+import datetime, json, sys
+ts = datetime.datetime.fromtimestamp(int(sys.argv[2]) / 1000, datetime.timezone.utc).isoformat(timespec="milliseconds").replace("+00:00", "Z")
+msg = lambda kind, **kw: dict(type=kind, timestamp=ts, **kw)
+print(json.dumps({"v": 1, "id": sys.argv[1], "source": "codex", "timestamp": ts, "cwd": sys.argv[3],
+    "tokenUsage": {"inputTokens": 10, "cachedInputTokens": 0, "outputTokens": 5, "reasoningOutputTokens": 0, "totalTokens": 15},
+    "messageCount": 5, "toolCount": 1, "userMessageCount": 1,
+    "messages": [msg("user", text="hi"), msg("compaction-summary", text="上下文已压缩"), msg("tool-call", toolName="bash"),
+                 msg("compaction-summary", text="又压缩了一次"), msg("agent", text="ok")]}))
+PY
+  # unifiedTranscript 用 <文件 而不是 @文件：前者是普通表单字段，后者是文件 part，服务端读不到。
+  curl -s -X POST "$BASE/api/ingest" -H "Authorization: Bearer $1" \
+    -F "sha256=$(python -c 'import hashlib,sys; print(hashlib.sha256(open(sys.argv[1], "rb").read()).hexdigest())' "$NWORK/ingest.json")" \
+    -F "unifiedTranscript=<$NWORK/ingest.json" > /dev/null
+}
+MID_=$(api "$MEMBER_TOKEN" GET /api/me | python -c 'import json,sys; print(json.load(sys.stdin)["user"]["id"])')
+expect "任务指定处理人并标成已完成" "$(api "$MEMBER_TOKEN" PATCH "/api/tasks/$TASK" "{\"assigneeId\":\"$MID_\",\"status\":\"done\"}")" '"status":"done"'
+# 新会话的「开始时间」取服务端的时钟（响应头 Date，整秒），不取本机时钟：发行验收时服务端在
+# 另一台机器上，两边差几秒，这条会话就可能排不到「完成」之后。先睡 1 秒再取，保证它晚于完成时间。
+sleep 1
+SRV_MS_=$(curl -s -D - -o /dev/null "$BASE/api/me" | python -c 'import email.utils, sys; print(int(email.utils.parsedate_to_datetime(next(l for l in sys.stdin if l.lower().startswith("date:")).split(":", 1)[1].strip()).timestamp() * 1000))')
+post_transcript "$MEMBER_TOKEN" "fp-session-6" "$SRV_MS_"
+expect_eq "直接传上来的第 6 条会话" "$(count_sessions "$MEMBER_TOKEN")" "6"
+SID_6=$(api "$MEMBER_TOKEN" GET "/api/transcripts?project=$PID_" | python -c 'import json,sys; d=json.load(sys.stdin); print(next((t["id"] for t in d["transcripts"] if t["transcriptId"]=="fp-session-6"), ""))')
+[ -n "$SID_6" ] || { echo "FAIL 项目会话里找不到 fp-session-6"; exit 1; }
+expect "完成之后开始的会话挂到任务上" "$(api "$MEMBER_TOKEN" POST "/api/tasks/$TASK/sessions" "{\"transcriptId\":\"$SID_6\"}")" '"how":"manual"'
+
+USAGE=$(api "$MEMBER_TOKEN" GET "/api/stats/usage?scope=project&project=$PID_&days=7")
+python - "$USAGE" <<'PY' || { echo "FAIL 项目范围的统计不对：$USAGE"; exit 1; }
+import json, sys
+o = json.loads(sys.argv[1])
+assert o["scope"] == "project" and o["days"] == 7, o
+team = o["team"]
+assert team["total"] == 1 and team["active"] == 1, team
+row = team["rows"][0]
+assert row["user"]["username"] == "member", row
+assert row["sessions"] == 6 and row["compactedSessions"] == 1, row
+assert row["foldersLinked"] == 1 and row["activeDays"] >= 1, row
+assert row["tasksDone"] == 1 and row["tasksCreated"] == 1, row
+t = o["tasks"]
+assert t["done"] == 1 and t["linkedDone"] == 1 and t["sessionsPerDoneTask"] == 2, t
+assert t["cycleMedianDays"] is not None, t
+assert len(o["lengths"]) == 5 and len(o["toolsPerPrompt"]) == 4, o
+assert len(o["trend"]["buckets"]) == 7, o["trend"]
+PY
+echo "PASS 项目范围的统计（成员行全量、任务汇总、直方图与趋势齐全）"
+
+expect "完成后又开了会话" "$(api "$MEMBER_TOKEN" GET "/api/stats/usage/tasks?scope=project&project=$PID_&days=7&filter=reworked")" "\"id\":\"$TASK\""
+expect "反复压缩过的会话（第 6 条压了 2 次）" "$(api "$MEMBER_TOKEN" GET "/api/stats/usage/sessions?scope=project&project=$PID_&days=7&view=compacted")" "\"id\":\"$SID_6\""
+expect "停滞列表（刚改过的任务不算）" "$(api "$MEMBER_TOKEN" GET "/api/stats/usage/tasks?scope=project&project=$PID_&days=7&filter=stalled&idle=7")" '"total":0'
+expect "完成的任务列表" "$(api "$MEMBER_TOKEN" GET "/api/stats/usage/tasks?scope=project&project=$PID_&days=7&filter=done")" '"total":1'
+DRILL=$(api "$MEMBER_TOKEN" GET "/api/stats/usage/sessions?scope=project&project=$PID_&days=7&view=started&limit=2")
+python - "$DRILL" <<'PY' || { echo "FAIL 会话下钻不对：$DRILL"; exit 1; }
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["total"] == 6 and d["hidden"] == 0 and len(d["sessions"]) == 2, d
+assert d["sessions"][0]["username"] == "member", d
+PY
+echo "PASS 任务线索与会话下钻（返工 1 条、停滞 0 条、下钻 6 条）"
+
+# 汇总全量、下钻受限：member2 不是成员时连项目都看不到（404）；普通成员选不了全站（403）；
+# 加进来并升为项目管理员后，看得到成员行的数字，但看不到 member 的会话内容。
+expect "圈外人看不到项目的统计" "$(api "$MEMBER2_TOKEN" GET "/api/stats/usage?scope=project&project=$PID_")" '"error":"not_found"'
+expect "普通成员选不了全站" "$(api "$MEMBER2_TOKEN" GET "/api/stats/usage?scope=team")" '"error":"forbidden"'
+expect "member2 进项目并成为项目管理员" "$(api "$MEMBER_TOKEN" POST "/api/projects/$PID_/members" '{"username":"member2","role":"admin"}')" '"username":"member2"'
+python - "$(api "$MEMBER2_TOKEN" GET "/api/stats/usage?scope=project&project=$PID_&days=7")" <<'PY' || { echo "FAIL 第二个项目管理员看不到成员行"; exit 1; }
+import json, sys
+o = json.loads(sys.argv[1])
+rows = {r["user"]["username"]: r for r in o["team"]["rows"]}
+assert o["team"]["total"] == 2, o["team"]
+assert rows["member"]["sessions"] == 6, rows
+assert rows["member2"]["sessions"] == 0 and rows["member2"]["foldersLinked"] == 0, rows
+PY
+python - "$(api "$MEMBER2_TOKEN" GET "/api/stats/usage/sessions?scope=project&project=$PID_&days=7&view=started")" <<'PY' || { echo "FAIL 下钻受限不对"; exit 1; }
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["total"] == 0 and d["hidden"] == 6 and d["sessions"] == [], d
+PY
+echo "PASS 汇总全量、下钻受限（成员行 6 条会话；明细 0 行、另有 6 条无权查看）"
+
+# 全站（站点管理员）与「我的」。
+python - "$(api "$ADMIN_TOKEN" GET "/api/stats/usage?scope=team&days=30")" <<'PY' || { echo "FAIL 全站统计不对"; exit 1; }
+import json, sys
+o = json.loads(sys.argv[1])
+assert o["scope"] == "team" and "me" not in o, o
+rows = {r["user"]["username"]: r for r in o["team"]["rows"]}
+assert o["team"]["total"] == 3 and o["team"]["active"] == 1, o["team"]
+assert rows["member"]["sessions"] == 6 and rows["member"]["tasksDone"] == 1, rows
+assert o["tasks"]["done"] == 1, o["tasks"]
+PY
+python - "$(api "$MEMBER_TOKEN" GET "/api/stats/usage")" <<'PY' || { echo "FAIL 我的统计不对"; exit 1; }
+import json, sys
+o = json.loads(sys.argv[1])
+assert o["scope"] == "me" and o["days"] == 30 and "team" not in o, o
+assert o["me"]["user"]["username"] == "member" and o["me"]["sessions"] == 6, o["me"]
+PY
+python - "$(api "$MEMBER_TOKEN" GET "/api/stats/usage/sessions?limit=1")" <<'PY' || { echo "FAIL 我的下钻不对"; exit 1; }
+import json, sys
+d = json.loads(sys.argv[1])
+assert d["total"] == 6 and len(d["sessions"]) == 1 and "username" not in d["sessions"][0], d
+PY
+expect "参数校验" "$(api "$MEMBER_TOKEN" GET "/api/stats/usage?days=0")" '"error":"bad_request"'
+expect "按创建人筛必须带 user" "$(api "$MEMBER_TOKEN" GET "/api/stats/usage/tasks?filter=created")" '"error":"bad_request"'
+echo "PASS 全站与我的（缺省范围、缺省天数、下钻不报归属人）"
+
 echo ok

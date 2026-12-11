@@ -33,6 +33,8 @@ func writeCollabErr(w http.ResponseWriter, err error) {
 	switch {
 	case errors.Is(err, db.ErrNotFound), errors.Is(err, db.ErrTaskDeleted):
 		code, errCode = 404, "not_found"
+	case errors.Is(err, db.ErrForbidden):
+		code, errCode = 403, "forbidden"
 	case errors.Is(err, db.ErrBadCursor):
 		code, errCode = 400, "bad_request"
 	case errors.Is(err, db.ErrReadOnly):

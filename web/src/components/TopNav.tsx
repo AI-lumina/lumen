@@ -91,6 +91,9 @@ export default function TopNav({ children }: { children?: ReactNode }) {
         <NavLink to="/projects" className={({ isActive }) => itemCls(isActive)}>
           项目
         </NavLink>
+        <NavLink to="/stats" className={({ isActive }) => itemCls(isActive)}>
+          统计
+        </NavLink>
         <NavLink to="/shares" className={() => itemCls(onShares && !devicesActive)}>
           共享
         </NavLink>

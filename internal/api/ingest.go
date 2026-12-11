@@ -64,6 +64,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	startMs, lastMs := start.UnixMilli(), last.UnixMilli()
 
+	// 统计页的两个派生值从内容里算：压缩次数、有内容的日期（服务器时区）。升级前已有的
+	// 行由启动后的 RepairTranscriptDerived 回填。
+	compactions := transcript.CompactionCount(&tr)
+	daysJSON := transcript.ActiveDaysJSON(&tr, startMs, lastMs, time.Local)
+
 	tx, err := s.DB.Begin()
 	if err != nil {
 		writeErr(w, 500, "internal")
@@ -127,8 +132,9 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	_, err = tx.Exec(`INSERT INTO transcripts (id, repo_id, user_id, transcript_id, source, sha256,
 			model, cwd, blended_tokens, cost_usd, message_count, tool_count, user_msg_count,
 			files_changed, lines_added, lines_removed, input_tokens, cached_input_tokens,
-			output_tokens, reasoning_tokens, total_tokens, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			output_tokens, reasoning_tokens, total_tokens, created_at, updated_at,
+			compaction_count, active_days)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
 		ON CONFLICT(user_id, transcript_id) DO UPDATE SET
 			repo_id=excluded.repo_id, sha256=excluded.sha256, model=excluded.model,
 			cwd=excluded.cwd, blended_tokens=excluded.blended_tokens, cost_usd=excluded.cost_usd,
@@ -138,12 +144,14 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 			input_tokens=excluded.input_tokens, cached_input_tokens=excluded.cached_input_tokens,
 			output_tokens=excluded.output_tokens, reasoning_tokens=excluded.reasoning_tokens,
 			total_tokens=excluded.total_tokens,
-			created_at=MIN(transcripts.created_at, excluded.created_at), updated_at=excluded.updated_at`,
+			created_at=MIN(transcripts.created_at, excluded.created_at), updated_at=excluded.updated_at,
+			compaction_count=excluded.compaction_count, active_days=excluded.active_days`,
 		id, repoID, user.ID, tr.ID, string(tr.Source), declared,
 		tr.Model, tr.Cwd, tr.BlendedTokens, tr.CostUSD, tr.MessageCount, tr.ToolCount,
 		tr.UserMsgCount, tr.FilesChanged, tr.LinesAdded, tr.LinesRemoved,
 		tr.TokenUsage.InputTokens, tr.TokenUsage.CachedInputTokens, tr.TokenUsage.OutputTokens,
-		tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, startMs, lastMs)
+		tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, startMs, lastMs,
+		compactions, daysJSON)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return

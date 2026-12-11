@@ -670,3 +670,113 @@ export interface AttachmentRejection {
   reason: string;
   line?: number;
 }
+
+// ---- 统计页（internal/db/usage_stats.go；设计 2026-12-10 usage-stats §8）----
+// 比率类字段在分母为 0 时是 null（Go 侧是指针）；omitempty 省掉的键是 undefined。
+
+export type UsageScopeKind = "me" | "team" | "project";
+
+// db.UsageMember：成员表的一行。「我的」也是同一行，只是没有 foldersLinked。
+export interface UsageMember {
+  user: UserRef;
+  activeDays: number;
+  sessions: number;
+  prompts: number;
+  toolsPerPrompt: number | null;
+  compactedSessions: number;
+  tasksDone: number;
+  onTime: number;
+  withDue: number;
+  tasksCreated: number;
+  tasksCollab: number;
+  foldersLinked?: number; // 仅项目范围：在项目里关联的目录数
+}
+
+export interface UsageMembers {
+  total: number;
+  active: number; // activeDays ≥ 1 的行数
+  rows: UsageMember[];
+}
+
+export interface UsageTaskSummary {
+  done: number;
+  withDue: number;
+  onTime: number;
+  linkedDone: number;
+  sessionsPerDoneTask: number | null;
+  cycleMedianDays: number | null;
+}
+
+export interface UsageTrendBucket {
+  label: string;
+  active: number; // 管理范围：桶内活跃成员数；me：桶内活跃天数
+  sessions: number;
+}
+
+export interface UsageTrend {
+  unit: "day" | "week";
+  buckets: UsageTrendBucket[];
+}
+
+export interface UsageBucket {
+  label: string;
+  sessions: number;
+}
+
+export interface UsageSession {
+  id: string;
+  transcriptId: string;
+  source: string;
+  model: string | null;
+  cwd?: string;
+  username?: string; // 管理范围才有
+  createdAt: number;
+  updatedAt: number;
+  messageCount: number;
+  toolCount: number;
+  userMsgCount: number;
+  compactionCount: number;
+  filesChanged: number;
+  linesAdded: number;
+  linesRemoved: number;
+}
+
+export interface UsageTask {
+  id: string;
+  title: string;
+  status: TaskStatus;
+  projectId: string;
+  projectName: string;
+  assignee: UserRef | null;
+  dueAt: number | null;
+  onTime: boolean | null; // 已完成且有截止日 → true/false，否则 null
+  cycleDays: number | null; // 已完成 → 创建到完成的天数
+  links: number;
+  idleDays: number | null; // 仅「进行中很久」的列表
+}
+
+export interface UsageOverview {
+  scope: UsageScopeKind;
+  days: number;
+  from: number;
+  to: number;
+  me?: UsageMember;
+  team?: UsageMembers;
+  tasks: UsageTaskSummary;
+  trend: UsageTrend;
+  lengths: UsageBucket[];
+  toolsPerPrompt: UsageBucket[];
+  topCompactions: UsageSession[];
+  topDeletions: UsageSession[];
+}
+
+export interface UsageSessionPage {
+  total: number; // 返回给调用者的行数
+  hidden: number; // 范围内但无权查看的条数
+  sessions: UsageSession[];
+}
+
+export interface UsageTaskPage {
+  total: number;
+  tasks: UsageTask[];
+}

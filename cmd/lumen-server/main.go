@@ -64,6 +64,11 @@ func main() {
 		if _, err := s.RepairTranscriptTimes(); err != nil {
 			log.Printf("transcript times repair: %v", err)
 		}
+		// 统计页的两个派生列（压缩次数、活跃日期）也是逐份读 JSON，接在时间回填之后跑，
+		// 同样带完成标记。回填跑完之前，统计页的活跃天数与压缩数字偏小。
+		if _, err := s.RepairTranscriptDerived(); err != nil {
+			log.Printf("transcript derived repair: %v", err)
+		}
 	}()
 	router := s.Router()
 	api.RegisterStatic(router) // 嵌入的前端（/ 非 /api 路径；webdist 未构建时为占位页）

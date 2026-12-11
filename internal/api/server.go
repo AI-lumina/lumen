@@ -49,6 +49,10 @@ func New(d *db.DB, secret string) *Server {
 			prot.Post("/session-shares", s.handleCreateSessionShare)
 			prot.Delete("/session-shares/{id}", s.handleDeleteSessionShare)
 			prot.Get("/stats/overview", s.handleStatsOverview)
+			// 统计页（AI 使用观察）：一页汇总 + 两个下钻列表。
+			prot.Get("/stats/usage", s.handleUsageOverview)
+			prot.Get("/stats/usage/sessions", s.handleUsageSessions)
+			prot.Get("/stats/usage/tasks", s.handleUsageTasks)
 			prot.Get("/blobs/{sha}", s.handleBlobServe)
 			prot.Head("/blobs/{sha}", s.handleBlobServe)
 			prot.Post("/blobs/exists", s.handleBlobExists)

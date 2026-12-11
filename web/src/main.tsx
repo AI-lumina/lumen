@@ -11,6 +11,7 @@ import Login from "./pages/Login";
 import Project from "./pages/Project";
 import Projects from "./pages/Projects";
 import Shares from "./pages/Shares";
+import Stats from "./pages/Stats";
 import Task from "./pages/Task";
 import { loadTheme } from "./theme";
 import "./index.css";
@@ -30,6 +31,8 @@ createRoot(document.getElementById("root")!).render(
           <Route path="/projects" element={<Projects />} />
           <Route path="/projects/:id" element={<Project />} />
           <Route path="/tasks/:id" element={<Task />} />
+          {/* 统计：AI 使用观察（我的 / 全站 / 某个项目） */}
+          <Route path="/stats" element={<Stats />} />
           <Route path="/admin" element={<Admin />} />
           <Route path="/shares" element={<Shares />} />
           <Route path="/t/:id" element={<Detail />} />

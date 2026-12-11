@@ -509,6 +509,75 @@ try {
     await cdp.shot("09b-task-with-session");
   }, cdp);
 
+  // 9c) 统计页（AI 使用观察）：天数切换、成员表下钻、任务筛选页签。
+  await step("统计页（成员表、下钻与任务筛选）", async () => {
+    // 任务页没有顶栏：整页导航到统计页。
+    await cdp.eval(`location.assign("/stats"); true`);
+    await waitFor(
+      cdp,
+      `${READY} && location.pathname === "/stats" && document.body.innerText.includes("活跃天数")`,
+      "统计页",
+    );
+    await injectHelpers(cdp);
+    // 站点管理员默认进「全站」。GUI 冒烟的种子会话是夹具的旧时间戳（不在窗口内），
+    // 所以这里只断言结构与交互，不断言具体数字。
+    assert(
+      await cdp.eval<boolean>(`/近 30 天活跃成员 \\d+ 人，共 \\d+ 人/.test(document.body.innerText)`),
+      "趋势标题应是全站范围",
+    );
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "7 天")`), "点不到 7 天");
+    await waitFor(
+      cdp,
+      `location.search.includes("days=7") && /近 7 天活跃成员 \\d+ 人/.test(document.body.innerText)`,
+      "天数写进网址",
+    );
+    // 点第一行的「创建」列（第九列、按钮索引 7）：管理员当天建过任务，表格下方展开它创建的任务。
+    assert(
+      await cdp.eval<boolean>(`(() => {
+        const row = document.querySelector("tbody tr");
+        if (!row) return false;
+        const buttons = row.querySelectorAll("button");
+        if (buttons.length < 9) return false;
+        buttons[7].click();
+        return true;
+      })()`),
+      "点不到成员行的创建数",
+    );
+    await waitFor(
+      cdp,
+      `document.body.innerText.includes("窗口内创建的任务") && document.querySelectorAll('a[href^="/tasks/"]').length >= 1`,
+      "下钻明细",
+    );
+    await cdp.shot("09c-stats-drilldown");
+    assert(
+      await cdp.eval<boolean>(`window.__e2e.clickText("button", "完成后又开了会话")`),
+      "点不到任务筛选",
+    );
+    await waitFor(cdp, `document.body.innerText.includes("这是返工的线索")`, "线索说明");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "进行中很久")`), "点不到进行中很久");
+    await waitFor(cdp, `document.body.innerText.includes("14 天没动")`, "停滞天数选项");
+    // 切到项目范围：下拉的值是 project:<id>；用原生 setter 改值再派发 change（React 只认这一种）。
+    // 没关联目录的成员在名字旁标出来。
+    assert(
+      await cdp.eval<boolean>(`(() => {
+        const s = document.querySelector('select[aria-label="范围"]');
+        if (!s) return false;
+        const opt = Array.from(s.options).find((o) => o.textContent.startsWith("项目："));
+        if (!opt) return false;
+        Object.getOwnPropertyDescriptor(HTMLSelectElement.prototype, "value").set.call(s, opt.value);
+        s.dispatchEvent(new Event("change", { bubbles: true }));
+        return true;
+      })()`),
+      "点不到项目范围",
+    );
+    await waitFor(
+      cdp,
+      `location.search.includes("scope=project") && document.body.innerText.includes("未关联目录")`,
+      "项目范围",
+    );
+    await cdp.shot("09c-stats");
+  }, cdp);
+
   // 10) 共享库：我的（清单 + 开启分享）→ 草稿 → 发布 → 共享 → 设备。
   await step("共享库（发布流）", async () => {
     assert(await cdp.eval<boolean>(`window.__e2e.navLink("共享")`), "点不到「共享」");
@@ -670,6 +739,18 @@ try {
     assert(await cdp.eval<boolean>(`window.__e2e.navLink("项目")`), "点不到项目");
     await waitFor(cdp, `document.body.innerText.includes("GUI 冒烟项目")`, "成员看到项目");
     await cdp.shot("14-member");
+    // 统计页：普通成员只有「我的」——没有范围下拉，也没有成员表。
+    assert(await cdp.eval<boolean>(`window.__e2e.navLink("统计")`), "点不到统计");
+    await waitFor(
+      cdp,
+      `${READY} && location.pathname === "/stats" && document.body.innerText.includes("我的数字")`,
+      "成员的统计页",
+    );
+    assert(
+      await cdp.eval<boolean>(`document.querySelectorAll("select, tbody").length === 0`),
+      "普通成员不应看到范围下拉或成员表",
+    );
+    await cdp.shot("14-member-stats");
   }, cdp);
 
   // 15) 成员退出 + 全程无未捕获异常。
