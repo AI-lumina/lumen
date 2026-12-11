@@ -36,6 +36,7 @@ import (
 	"lumen/internal/agentcfg"
 	"lumen/internal/client"
 	"lumen/internal/library"
+	"lumen/internal/pull"
 	"lumen/internal/uiconsole"
 	"lumen/internal/watcher"
 )
@@ -82,6 +83,8 @@ func cmdUi(args []string) error {
 	if err := agents.Fill(); err != nil {
 		return errors.New("无法定位家目录：" + err.Error())
 	}
+	// 会话同步到本地：与 `lumen pull` 同一条实现链。
+	pullDeps := pull.DefaultDeps(agents, stateDir, home, os.Getenv)
 
 	// 记账打不开 → 对账置灰，状态与 hooks 仍可用（与 watch 的 ShareLoop 同一口径）。
 	ledger, ledgerErr := library.OpenLedger(filepath.Join(stateDir, "state.db"))
@@ -103,6 +106,8 @@ func cmdUi(args []string) error {
 		SaveSettings: func(s *client.Settings) error { return s.Save() },
 		LoadAuth:     client.LoadAuth,
 		Me:           client.Me,
+		PullPreview:  pullDeps.Preview,
+		PullCodex:    pullDeps.Codex,
 		// 壳内登录 / 注销：与 `lumen login` / `lumen logout` 同一组函数。
 		DefaultHost: func() string {
 			if v := strings.TrimSpace(os.Getenv(uiDefaultHostEnv)); v != "" {

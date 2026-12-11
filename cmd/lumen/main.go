@@ -35,6 +35,7 @@ var commands = map[string]func([]string) error{
 	"watch":       cmdWatch,
 	"install":     cmdInstall,
 	"upload":      cmdUpload,
+	"pull":        cmdPull,
 	"allow":       cmdAllow,
 	"deny":        cmdDeny,
 	"share":       cmdShare,
@@ -77,12 +78,13 @@ func main() {
 
 	fn, ok := commands[args[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|allow|deny|share|secret|library|hooks|sync|mcp|ui|prune-codex|logout>\n", args[0])
+		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|pull|allow|deny|share|secret|library|hooks|sync|mcp|ui|prune-codex|logout>\n", args[0])
 		fmt.Fprintln(os.Stderr, "  login <host>   设备码登录（浏览器授权）")
 		fmt.Fprintln(os.Stderr, "  status         登录态 + watcher 运行状态")
 		fmt.Fprintln(os.Stderr, "  watch          启动会话采集循环 [--once|--backfill|--interval 10s|--quiet]")
 		fmt.Fprintln(os.Stderr, "  install        复制到稳定路径 + 注册开机自启 + 立即拉起")
 		fmt.Fprintln(os.Stderr, "  upload <file>  手动上传单个会话文件")
+		fmt.Fprintln(os.Stderr, "  pull <会话id>  把 Codex 会话同步到本机 Codex，接着聊 [--cwd <目录>]")
 		fmt.Fprintln(os.Stderr, "  prune-codex    清理历史误采的 Codex subagent 会话（按当前登录用户）")
 		fmt.Fprintln(os.Stderr, "  allow / deny   允许/禁止当前目录对应仓库上传")
 		fmt.Fprintln(os.Stderr, "  share on|off   打开/关闭 skill 与 MCP 清单的上报")

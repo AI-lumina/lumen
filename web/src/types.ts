@@ -780,3 +780,41 @@ export interface UsageTaskPage {
   total: number;
   tasks: UsageTask[];
 }
+
+// 同步到本地 Codex：壳的本机端点 GET /api/pull/preview 的应答（internal/pull）。
+export interface PullSuggestion {
+  cwd: string;
+  reason: "own-path" | "same-repo"; // 会话原目录 / 本机用过的同仓库目录
+}
+
+// 账本里这条会话的同步记录；current=false 表示平台上的会话在同步之后又更新过。
+export interface PullSyncedInfo {
+  threadId: string;
+  path: string;
+  cwd: string;
+  syncedAt: string;
+  current: boolean;
+}
+
+export interface PullPreview {
+  supported: boolean; // false = 这个来源不支持同步（v1 只做 Codex）
+  source: string;
+  reason?: string;
+  suggestions: PullSuggestion[];
+  synced: PullSyncedInfo | null;
+  images: number; // 会话里的图片总数（图片不同步）
+}
+
+// POST /api/pull 的应答：一次同步的结果。
+export interface PullResult {
+  threadId: string;
+  path: string;
+  cwd: string;
+  resumeCommand: string; // codex resume <threadId>
+  alreadySynced: boolean;
+  turns: number;
+  messages: number;
+  imagesSkipped: number;
+  notes: string[];
+  syncedAt: string;
+}

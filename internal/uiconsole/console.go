@@ -4,7 +4,7 @@
 //
 //   - 页面：**同一份 React 界面**（internal/webdist，与服务端共用）；前端没构建进
 //     二进制时回退到包内的精简控制台（console.html / console.js）；
-//   - 本机端点：状态总览、团队仓库对账、hook 采集——与 CLI 同一条实现链；
+//   - 本机端点：状态总览、团队仓库对账、hook 采集、会话同步到本地——与 CLI 同一条实现链；
 //   - 壳内登录 / 注销：与 `lumen login` / `lumen logout` 落到同一份凭据；
 //   - 其余 /api/…：代理到服务器，带上本机凭据——图片、附件下载这类「导航型」请求
 //     因此天然可用，React 的请求层不用改。
@@ -17,8 +17,8 @@
 //
 // 控制台不新增写入口：hook 动作走 hookcap.Install/Remove（与 `lumen hooks`
 // 同一实现），sync 动作走 client.Settings 与 reconcile.Reconciler（与
-// `lumen sync` 同一实现），登录 / 注销走 client 的同一组函数，全部依赖经 Opts
-// 注入，测试不碰真实环境。
+// `lumen sync` 同一实现），会话同步走 internal/pull（与 `lumen pull` 同一实现），
+// 登录 / 注销走 client 的同一组函数，全部依赖经 Opts 注入，测试不碰真实环境。
 package uiconsole
 
 import (
@@ -43,6 +43,7 @@ import (
 	"lumen/internal/client"
 	"lumen/internal/hookcap"
 	"lumen/internal/library"
+	"lumen/internal/pull"
 	"lumen/internal/reconcile"
 	"lumen/internal/watcher"
 	"lumen/internal/webdist"
@@ -117,6 +118,12 @@ type Opts struct {
 	// 见 cmd/lumen 的 ensureWatcher）；失败只记日志，不影响登录本身。nil 表示不拉起。
 	StartWatcher func() error
 
+	// ── 会话同步到本地（与 `lumen pull` 同一条实现链）──
+	// PullPreview 给目录建议与同步状态，PullCodex 执行同步；nil 时端点答
+	// 500 not_configured（cmd 层接 internal/pull，测试注入假件）。
+	PullPreview func(ctx context.Context, host, token, transcriptID string) (*pull.Preview, error)
+	PullCodex   func(ctx context.Context, host, token, transcriptID, cwd string) (*pull.Result, error)
+
 	// OnReady 在监听就绪后被调一次，参数是带一次性令牌的入口 URL。cmd 层在此打印
 	// URL、拉起浏览器，或让桌面窗口导航过去；nil 表示什么都不做（测试）。
 	OnReady func(url string)
@@ -136,6 +143,7 @@ type Console struct {
 	proxy    http.Handler
 	static   staticAssets
 	syncMu   sync.Mutex
+	pullMu   sync.Mutex // 串行化同步请求（账本整读整写）
 
 	srv  *http.Server
 	done chan error
@@ -162,6 +170,10 @@ func New(opts Opts) *Console {
 		"/api/open-team-web": {http.MethodGet, c.handleOpenTeamWeb},
 		// 界面主题：GET 读，POST 写（同一端点按方法分流，见 handleUITheme）。
 		"/api/ui-theme": {"", c.handleUITheme},
+		// 会话同步到本地：预览（目录建议 / 同步状态）与执行（设计
+		// 2026-12-10-session-pull-design.md §6）。
+		"/api/pull/preview": {http.MethodGet, c.handlePullPreview},
+		"/api/pull":         {http.MethodPost, c.handlePull},
 	}
 	c.proxy = newServerProxy(opts.LoadAuth)
 	c.static = staticAssets{fsys: webdist.FS(), built: webdist.Built()}
@@ -196,6 +208,7 @@ func LocalAPIPaths() []string {
 		"/api/sync", "/api/sync/run", "/api/sync/config", "/api/sync/off",
 		"/api/open-team-web", shellInfoPath, shellLoginPath, shellLogoutPath,
 		"/api/ui-theme",
+		"/api/pull/preview", "/api/pull",
 	}, ShadowedServerPaths()...)
 }
 

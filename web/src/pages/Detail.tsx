@@ -11,6 +11,8 @@ import type { TranscriptDetail, TranscriptTasks } from "../types";
 import MessageFlow from "../components/MessageFlow";
 import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
 import LinkTaskDialog from "../components/LinkTaskDialog";
+import PullDialog from "../components/PullDialog";
+import { inShell } from "../shell";
 import { formatCost, formatDateTime, formatTokens } from "../lib/format";
 
 function HeaderMeta({ label, children }: { label: string; children: ReactNode }) {
@@ -26,6 +28,7 @@ export default function Detail() {
   const { id } = useParams<{ id: string }>();
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [linkOpen, setLinkOpen] = useState(false);
+  const [pullOpen, setPullOpen] = useState(false);
   const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
   const meName = meQ.data?.user.username ?? "";
   const q = useQuery({
@@ -103,6 +106,18 @@ export default function Detail() {
               className="ml-auto rounded-md border border-zinc-700 px-2 py-1 text-xs text-sky-400 transition-colors hover:border-sky-700 hover:text-sky-300"
             >
               分享
+            </button>
+          )}
+          {inShell && d.source === "codex" && (
+            <button
+              type="button"
+              onClick={() => setPullOpen(true)}
+              title="把这条会话写进本机的 Codex，接着聊"
+              className={`rounded-md border border-zinc-700 px-2 py-1 text-xs text-sky-400 transition-colors hover:border-sky-700 hover:text-sky-300 ${
+                meName !== "" && d.username === meName ? "" : "ml-auto"
+              }`}
+            >
+              同步到本地
             </button>
           )}
         </div>
@@ -202,6 +217,7 @@ export default function Detail() {
           onClose={() => setLinkOpen(false)}
         />
       )}
+      {pullOpen && <PullDialog transcriptId={d.id} onClose={() => setPullOpen(false)} />}
     </div>
   );
 }
