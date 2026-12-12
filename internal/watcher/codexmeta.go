@@ -178,35 +178,76 @@ func pruneCodexMetaCache(cands []candidate) {
 }
 
 // ReadCodexSegments 按顺序读取一个 Codex 线程的 rollout 段，拼成一份 JSONL
-// （段之间保证换行分隔）。.jsonl 直接读进缓冲，不经中间整段拷贝；.zst 流式解压。
+// （段之间保证换行分隔）返回。整个线程都会进内存，只在调用方确实需要一份
+// 完整缓冲时用（lumen upload）；采集走 OpenCodexSegments 的流式读取。
 func ReadCodexSegments(paths []string) ([]byte, error) {
-	total := 0
-	for _, p := range paths {
-		if fi, err := os.Stat(p); err == nil {
-			total += int(fi.Size()) + 1 // +1：段间换行
-		}
-	}
-	buf := bytes.NewBuffer(make([]byte, 0, total))
-	for _, p := range paths {
-		if err := appendCodexFile(buf, p); err != nil {
-			return nil, err
-		}
-	}
-	return buf.Bytes(), nil
-}
-
-func appendCodexFile(buf *bytes.Buffer, path string) error {
-	r, err := openCodexFile(path)
+	r, err := OpenCodexSegments(paths)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer r.Close()
-	if b := buf.Bytes(); len(b) > 0 && b[len(b)-1] != '\n' {
-		buf.WriteByte('\n')
+	return io.ReadAll(r)
+}
+
+// OpenCodexSegments 把一个 Codex 线程的 rollout 段串成一个连续的字节流（段之间
+// 保证换行分隔；.zst 边读边解压），调用方负责 Close。读的过程中不把整个线程
+// 拼成一份大缓冲——一个线程的 rollout 可以到几百 MB，而转换与 commit 扫描都是
+// 逐行处理的，只需要正在读的那一行在内存里。
+func OpenCodexSegments(paths []string) (io.ReadCloser, error) {
+	return &codexSegments{paths: paths}, nil
+}
+
+// codexSegments 是多个 rollout 段的顺序拼接流。
+type codexSegments struct {
+	paths   []string
+	next    int           // 下一个要打开的段
+	r       io.ReadCloser // 当前正在读的段
+	started bool          // 流里已经有字节
+	last    byte          // 流里最后一个字节
+	needNL  bool          // 上一段结尾没有换行：下一段开始前先补一个
+}
+
+func (s *codexSegments) Read(p []byte) (int, error) {
+	for {
+		if s.r == nil {
+			if s.next >= len(s.paths) {
+				return 0, io.EOF
+			}
+			if s.needNL {
+				p[0] = '\n'
+				s.needNL, s.started, s.last = false, true, '\n'
+				return 1, nil
+			}
+			path := s.paths[s.next]
+			r, err := openCodexFile(path)
+			if err != nil {
+				return 0, err
+			}
+			s.next++
+			s.r = r
+		}
+		n, err := s.r.Read(p)
+		if n > 0 {
+			s.started, s.last = true, p[n-1]
+			return n, nil
+		}
+		if err == io.EOF {
+			_ = s.r.Close()
+			s.r = nil
+			s.needNL = s.started && s.last != '\n'
+			continue
+		}
+		if err != nil {
+			return 0, fmt.Errorf("%s: %w", filepath.Base(s.paths[s.next-1]), err)
+		}
 	}
-	// 只暴露 io.Reader：io.Copy 于是走 bytes.Buffer.ReadFrom，直接读进空闲容量。
-	if _, err := io.Copy(buf, struct{ io.Reader }{r}); err != nil {
-		return fmt.Errorf("%s: %w", filepath.Base(path), err)
+}
+
+func (s *codexSegments) Close() error {
+	if s.r != nil {
+		err := s.r.Close()
+		s.r = nil
+		return err
 	}
 	return nil
 }

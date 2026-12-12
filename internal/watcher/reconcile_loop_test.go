@@ -49,10 +49,7 @@ func TestReconcileLoopPanicDoesNotKillWatcher(t *testing.T) {
 		CodexDir: t.TempDir(), ClaudeDir: t.TempDir(), ZcodeDir: t.TempDir(),
 	}
 	store := openTestStore(t)
-	states := make(map[string]FileState)
-	denied := make(map[string]bool)
-	srcErr := ""
-	if n := runPass(ctx, cfg, store, states, denied, &srcErr); n != 0 {
-		t.Errorf("采集这一轮的失败数 = %d, want 0", n)
+	if res := runPass(ctx, cfg, store, newCapture()); res.failures != 0 {
+		t.Errorf("采集这一轮的失败数 = %d, want 0", res.failures)
 	}
 }

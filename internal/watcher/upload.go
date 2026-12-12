@@ -69,14 +69,6 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 	sum := sha256.Sum256(body)
 	shaHex := hex.EncodeToString(sum[:])
 
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	if err := mw.WriteField("sha256", shaHex); err != nil {
-		return UploadResult{}, err
-	}
-	if err := mw.WriteField("unifiedTranscript", string(body)); err != nil {
-		return UploadResult{}, err
-	}
 	// mediaTypes：transcript 里引用的 sha → mediaType（服务端按 part CT 归一化入库，
 	// 丢失会导致 blob 回放成 attachment 而非内联图片）。
 	mediaTypes := map[string]string{}
@@ -84,6 +76,22 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 		for _, img := range msg.Images {
 			mediaTypes[strings.ToLower(img.Sha256)] = img.MediaType
 		}
+	}
+	blobBytes := 0
+	for _, data := range blobs {
+		blobBytes += len(data)
+	}
+
+	// 请求体按最终体积一次预留。让 bytes.Buffer 自己翻倍增长的话，长到几十 MB 时
+	// 每次扩容都要把已有内容再拷一遍，瞬时占用是最终体积的一倍半以上。
+	var buf bytes.Buffer
+	buf.Grow(len(body) + blobBytes + 1024 + 256*len(blobs))
+	mw := multipart.NewWriter(&buf)
+	if err := mw.WriteField("sha256", shaHex); err != nil {
+		return UploadResult{}, err
+	}
+	if err := writeFieldBytes(mw, "unifiedTranscript", body); err != nil {
+		return UploadResult{}, err
 	}
 	for sha, data := range blobs {
 		key := "blob:" + strings.ToLower(sha)
@@ -123,13 +131,27 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return UploadResult{}, fmt.Errorf("ingest: status %d: %s", resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return UploadResult{}, &statusError{label: "ingest", code: resp.StatusCode, body: strings.TrimSpace(string(snippet))}
 	}
 	var res UploadResult
 	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
 		return UploadResult{}, fmt.Errorf("decode ingest response: %w", err)
 	}
 	return res, nil
+}
+
+// writeFieldBytes 是 multipart.Writer.WriteField 的字节版，线上的字节完全一样：
+// WriteField 只收 string，传 []byte 得先拷一份 string——上传体有几十 MB，这一拷
+// 纯浪费。
+func writeFieldBytes(w *multipart.Writer, key string, value []byte) error {
+	h := make(map[string][]string)
+	h["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name="%s"`, strings.ReplaceAll(key, `"`, `%22`))}
+	part, err := w.CreatePart(h)
+	if err != nil {
+		return err
+	}
+	_, err = part.Write(value)
+	return err
 }
 
 // filterExistingBlobs 问出服务端已有的 blob，返回需上传的子集。

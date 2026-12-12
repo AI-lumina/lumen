@@ -113,14 +113,17 @@ func TestClearLocalState(t *testing.T) {
 	if _, err := os.Stat(dbPath); err != nil {
 		t.Fatalf("state.db must survive (it holds the install ledger): %v", err)
 	}
-	if fp, err := store.GetFingerprint("some-file"); err != nil || fp != "" {
-		t.Fatalf("fingerprint survived clear: %q %v", fp, err)
-	}
-	// 下一轮采集会重新打开库：commit 去重缓存从 kv 预热，kv 空了它就该是空的。
+	// 指纹与 commit 去重都是进程内缓存（Open 时从 kv 预热），所以清空之后要紧的
+	// 是：下一个打开库的 watcher（重新登录后拉起的那个）看到的必须是空状态。已经
+	// 开着的旧句柄不会跨句柄感知这次清空——调用方保证先停掉 watcher 再清（lumen
+	// logout 与界面注销都是如此，watcher 停不下来就不清）。
 	store.Close()
 	reopened, err := Open(dbPath)
 	if err != nil {
 		t.Fatal(err)
+	}
+	if fp, err := reopened.GetFingerprint("some-file"); err != nil || fp != "" {
+		t.Fatalf("fingerprint survived clear: %q %v", fp, err)
 	}
 	if reopened.KnownCommit("abc123") {
 		t.Fatal("commit dedup survived clear")
