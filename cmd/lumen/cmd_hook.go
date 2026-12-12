@@ -68,10 +68,12 @@ func parseHookArgs(args []string) (event, toolID string, err error) {
 func runHook(event, toolID, kind string, payload map[string]any, spool hookcap.Spool) error {
 	cwd := hookCwd(payload)
 	ev := hookcap.Event{
-		Version:   1,
-		Tool:      toolID,
-		Kind:      kind,
-		SessionID: hookcap.DeriveSessionID(payload, os.Getenv, os.Getppid(), cwd),
+		Version: 1,
+		Tool:    toolID,
+		Kind:    kind,
+		// 父进程号只在 payload 与环境变量都没给出会话 id 时才用得到：惰性求值，
+		// 免得每个事件都白付一次取父进程号的代价（见 DeriveSessionIDLazy）。
+		SessionID: hookcap.DeriveSessionIDLazy(payload, os.Getenv, os.Getppid, cwd),
 		Cwd:       cwd,
 		At:        time.Now().UnixMilli(),
 	}

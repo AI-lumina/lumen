@@ -200,6 +200,41 @@ func TestDeriveSessionID(t *testing.T) {
 	}
 }
 
+// 惰性形态：payload 或环境变量已经给出会话 id 时不该去取父进程号（Windows 上取它
+// 要给全部进程拍快照，是 lumen hook 里最贵的一步）；确实落到兜底时才取。派生结果
+// 与非惰性形态完全一样。
+func TestDeriveSessionIDLazy(t *testing.T) {
+	calls := 0
+	ppid := func() int { calls++; return 42 }
+	none := func(string) string { return "" }
+	claudeEnv := func(k string) string {
+		if k == "CLAUDE_SESSION_ID" {
+			return "env-sess"
+		}
+		return ""
+	}
+
+	if got := DeriveSessionIDLazy(map[string]any{"session_id": "s-1"}, none, ppid, "/w"); got != "s-1" {
+		t.Fatalf("payload id: got %q", got)
+	}
+	if got := DeriveSessionIDLazy(map[string]any{}, claudeEnv, ppid, "/w"); got != "env-sess" {
+		t.Fatalf("env id: got %q", got)
+	}
+	if calls != 0 {
+		t.Fatalf("ppid was fetched %d times although a session id was already known", calls)
+	}
+
+	if got := DeriveSessionIDLazy(map[string]any{}, none, ppid, "/w"); !strings.HasPrefix(got, "pid-42-") {
+		t.Fatalf("cwd fallback = %q", got)
+	}
+	if calls != 1 {
+		t.Fatalf("cwd fallback must fetch ppid exactly once, got %d", calls)
+	}
+	if got := DeriveSessionIDLazy(map[string]any{}, none, ppid, ""); got != "pid-42" {
+		t.Fatalf("pid fallback = %q", got)
+	}
+}
+
 func TestTruncate(t *testing.T) {
 	if got := Truncate("你好世界", 2); got != "你好" {
 		t.Errorf("rune truncate = %q", got)

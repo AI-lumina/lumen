@@ -98,6 +98,16 @@ var validSessionID = regexp.MustCompile(`^[A-Za-z0-9._-]{1,200}$`)
 // "pid-<ppid>" 兜底（同一宿主进程 = 同一会话）。派生不出稳定 id 的字段（太长或含非法字符）
 // 用其 sha256 前 32 位代替，而不是丢弃——事件仍可归属到一个稳定键。
 func DeriveSessionID(payload map[string]any, lookupEnv func(string) string, ppid int, cwd string) string {
+	return DeriveSessionIDLazy(payload, lookupEnv, func() int { return ppid }, cwd)
+}
+
+// DeriveSessionIDLazy 是 DeriveSessionID 的惰性形态：ppid 只在真的要用（上面的候选
+// 全部落空）时才取。
+//
+// 宿主每触发一次 hook 就起一个 lumen 进程，而 Go 在 Windows 上取父进程号要给全部
+// 进程拍一张快照再逐个找——进程多的机器上实测一次 50ms，是这条命令里最贵的一步。
+// 绝大多数宿主都会在 payload 里带上会话 id，根本用不到它，不该每次都先算出来。
+func DeriveSessionIDLazy(payload map[string]any, lookupEnv func(string) string, ppid func() int, cwd string) string {
 	candidates := []string{
 		strField(payload, "session_id"),
 		strField(payload, "sessionId"),
@@ -117,9 +127,9 @@ func DeriveSessionID(payload map[string]any, lookupEnv func(string) string, ppid
 	}
 	if cwd != "" {
 		sum := sha256.Sum256([]byte(cwd))
-		return fmt.Sprintf("pid-%d-%s", ppid, hex.EncodeToString(sum[:])[:8])
+		return fmt.Sprintf("pid-%d-%s", ppid(), hex.EncodeToString(sum[:])[:8])
 	}
-	return fmt.Sprintf("pid-%d", ppid)
+	return fmt.Sprintf("pid-%d", ppid())
 }
 
 // strField 取 payload 里的字符串字段（宿主 JSON 字段类型不可信）。
