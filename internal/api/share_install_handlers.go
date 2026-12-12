@@ -112,11 +112,20 @@ func (s *Server) handleShareVersion(w http.ResponseWriter, r *http.Request) {
 		writeDBErr(w, err)
 		return
 	}
+	// 仅本机可用按定义现算（与设备扫描同一个判定函数），不另存一列。
+	localOnly := false
+	if det.Kind == share.KindMCP {
+		var spec share.MCPSpec
+		if json.Unmarshal([]byte(det.Definition), &spec) == nil {
+			localOnly = share.MCPLocalOnly(spec)
+		}
+	}
 	writeJSON(w, 200, share.ShareVersion{
 		Kind: det.Kind, Name: det.Name, Version: det.Version,
 		ContentSHA: det.ContentSHA, ArchiveSHA: det.ArchiveSHA,
 		Definition: det.Definition, Size: det.Size,
-		Secrets: decodeStringArray(det.Secrets),
+		Secrets:   decodeStringArray(det.Secrets),
+		LocalOnly: localOnly,
 	})
 }
 

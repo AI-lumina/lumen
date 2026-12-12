@@ -45,9 +45,10 @@ type scanCache map[string]fileStamp
 // Scan 扫描 detected 这几个 agent 能看到的 skill 与 MCP。同一份内容经链接或
 // 共享目录出现在多个 agent 面前时是一个条目，Agents 列出谁能看到它。
 //
-// problems 是单个条目的毛病：读不了的 skill 目录、含链接的 skill、解析不了的
-// MCP 配置。这些条目被跳过，不影响其余。两个切片总是非 nil 且有序，所以
-// CatalogReport.SHA 是确定的。
+// problems 是单个条目的毛病：读不了或含链接的 skill 目录、解析不了的 MCP 配置。
+// 有毛病的 skill 不丢——带着原因（Problem）、没有内容指纹留在清单里，网页上才
+// 看得到它、知道为什么分享不了；解析不了的 MCP 配置则整个跳过。都不影响其余
+// 条目。两个切片总是非 nil 且有序，所以 CatalogReport.SHA 是确定的。
 //
 // error 只用于整轮性失败（agent 目录解析不了）：这时不能返回空报告——上报端
 // 无法区分「环境坏了」和「真的没有条目」，而 PutCatalog 是整体替换，会把服务端
@@ -114,7 +115,16 @@ func scanSkills(c agentcfg.Config, detected []string, cache scanCache) ([]share.
 				}
 				m, found, err := scanSkill(e.RealDir, cache)
 				if err != nil {
+					// 进不了清单的原因也进清单（Problem）：网页上显示成灰色的行，
+					// 用户才知道有这个 skill、为什么分享不了。它没有内容指纹，
+					// 服务端不接受对它的发布。日志照报。
 					problems = append(problems, fmt.Sprintf("skill %s 没进清单：%v", e.Name, err))
+					byReal[key] = &share.CatalogItem{
+						Key:     e.RealDir,
+						Name:    filepath.Base(e.RealDir),
+						Agents:  []string{agent},
+						Problem: err.Error(),
+					}
 					continue
 				}
 				if !found {
@@ -247,6 +257,8 @@ func scanMCP(c agentcfg.Config, detected []string) ([]share.CatalogItem, []strin
 				Command:     command,
 				Secrets:     slots,
 				HasLeftover: len(leftover) > 0 || redact.ContainsSecret(spec.Name),
+				// 回环地址、绝对路径的命令：装到别的设备上不能用。只提醒不拦截。
+				LocalOnly: share.MCPLocalOnly(masked),
 			}
 		}
 	}
@@ -266,10 +278,14 @@ func scanMCP(c agentcfg.Config, detected []string) ([]share.CatalogItem, []strin
 
 // markNameClashes 给同名的条目打上标记：两份不同内容叫同一个名字，装到别的
 // 机器上会撞在一起，所以不能发布。同名同内容的多份副本不算——那是一个
-// skill 装给了不共用目录的几个 agent，发哪一份都一样。
+// skill 装给了不共用目录的几个 agent，发哪一份都一样。进不了清单的条目
+// （Problem）没有内容，也不参与：不能因为另一份有问题就把好好的那份标成冲突。
 func markNameClashes(items []share.CatalogItem) {
 	shas := map[string]map[string]bool{}
 	for _, item := range items {
+		if item.Problem != "" {
+			continue
+		}
 		if shas[item.Name] == nil {
 			shas[item.Name] = map[string]bool{}
 		}

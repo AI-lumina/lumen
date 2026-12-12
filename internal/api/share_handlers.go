@@ -300,18 +300,24 @@ type catalogDeviceRef struct {
 
 // catalogEntry 是归并之后的一个清单条目。
 type catalogEntry struct {
-	Name        string             `json:"name"`
-	ContentSHA  string             `json:"contentSha"`
-	ValidName   bool               `json:"validName"` // 名字能否用于分享
-	NameClash   bool               `json:"nameClash"` // 某台设备上另有同名而不同内容的条目
-	Description string             `json:"description,omitempty"`
-	Size        int64              `json:"size,omitempty"`
-	FileCount   int                `json:"fileCount,omitempty"`
-	Transport   string             `json:"transport,omitempty"`
-	Command     string             `json:"command,omitempty"`
-	Secrets     []string           `json:"secrets,omitempty"`
-	HasLeftover bool               `json:"hasLeftover,omitempty"`
-	Devices     []catalogDeviceRef `json:"devices"` // 同一份内容在哪几台设备上
+	Name        string   `json:"name"`
+	ContentSHA  string   `json:"contentSha"`
+	ValidName   bool     `json:"validName"` // 名字能否用于分享
+	NameClash   bool     `json:"nameClash"` // 某台设备上另有同名而不同内容的条目
+	Description string   `json:"description,omitempty"`
+	Size        int64    `json:"size,omitempty"`
+	FileCount   int      `json:"fileCount,omitempty"`
+	Transport   string   `json:"transport,omitempty"`
+	Command     string   `json:"command,omitempty"`
+	Secrets     []string `json:"secrets,omitempty"`
+	HasLeftover bool     `json:"hasLeftover,omitempty"`
+	// LocalOnly：仅本机可用的 MCP（回环地址、绝对路径的命令）。哪台设备上的
+	// 定义是这样的就标上——清单行据此提醒。
+	LocalOnly bool `json:"localOnly,omitempty"`
+	// Problem：这个条目进不了清单的原因（目录里有链接、超过体积上限……）。
+	// 列出它只为让用户看到原因；没有内容指纹，不能发起发布。
+	Problem string             `json:"problem,omitempty"`
+	Devices []catalogDeviceRef `json:"devices"` // 同一份内容在哪几台设备上
 }
 
 // catalogView 是"我的清单"：我的设备，加上它们上报的 skill 与 MCP。
@@ -352,7 +358,12 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		if e.Kind == share.KindMCP {
 			list = &view.MCPs
 		}
+		// 进不了清单的条目没有内容指纹可归并，而且每台设备上的原因未必一样：
+		// 按设备和条目各列一条。
 		key := e.Kind + "\x00" + e.ContentSHA + "\x00" + e.Name
+		if item.Problem != "" {
+			key += "\x00" + e.DeviceID + "\x00" + e.ItemKey
+		}
 		i, ok := index[key]
 		if !ok {
 			i = len(*list)
@@ -361,6 +372,7 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 				Name:       e.Name,
 				ContentSHA: e.ContentSHA,
 				ValidName:  share.ValidName(e.Name),
+				Problem:    item.Problem,
 			})
 		}
 		entry := &(*list)[i]
@@ -386,13 +398,18 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		}
 		entry.HasLeftover = entry.HasLeftover || item.HasLeftover
 		entry.NameClash = entry.NameClash || item.NameClash
+		entry.LocalOnly = entry.LocalOnly || item.LocalOnly
 		entry.Devices = append(entry.Devices, catalogDeviceRef{DeviceID: e.DeviceID, ItemKey: e.ItemKey})
 	}
-	// 设备按"最近在线的在前"排：发布时默认取第一台。
+	// 设备按"最近在线的在前"排：发布时默认取第一台。同一台设备上有几份时按
+	// 设备上的位置排——SortFunc 不保证稳定，并列时的先后得自己定。
 	for _, list := range [][]catalogEntry{view.Skills, view.MCPs} {
 		for i := range list {
 			slices.SortFunc(list[i].Devices, func(a, b catalogDeviceRef) int {
-				return order[a.DeviceID] - order[b.DeviceID]
+				if c := order[a.DeviceID] - order[b.DeviceID]; c != 0 {
+					return c
+				}
+				return strings.Compare(a.ItemKey, b.ItemKey)
 			})
 		}
 	}

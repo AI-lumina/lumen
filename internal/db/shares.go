@@ -323,7 +323,7 @@ func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) 
 	// 的内容：按「条目已不在清单里」处理。
 	var catName, contentSHA string
 	err = d.QueryRow(`SELECT name, content_sha FROM device_catalog
-		WHERE device_id = ? AND kind = ? AND item_key = ?`, deviceID, kind, itemKey).
+		WHERE device_id = ? AND kind = ? AND item_key = ? AND content_sha != ''`, deviceID, kind, itemKey).
 		Scan(&catName, &contentSHA)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", fmt.Errorf("%w: %s", ErrCatalogMismatch, itemKey)

@@ -34,6 +34,9 @@ type CatalogItem struct {
 	ContentSHA string   `json:"contentSha"`          // skill：文件清单的指纹；mcp：换成密钥槽之后的定义的指纹
 	Agents     []string `json:"agents"`              // 哪些 agent 能看到它
 	NameClash  bool     `json:"nameClash,omitempty"` // 另有一份不同内容的同名条目
+	// Problem 非空表示这个条目进不了清单（目录里有链接、超过体积上限……）。
+	// 列出它只为让用户在网页上看到原因：此时 ContentSHA 为空，不能发起发布。
+	Problem string `json:"problem,omitempty"`
 
 	// skill
 	Description string `json:"description,omitempty"`
@@ -45,6 +48,7 @@ type CatalogItem struct {
 	Command     string   `json:"command,omitempty"`     // 只报可执行文件名
 	Secrets     []string `json:"secrets,omitempty"`     // 密钥槽名
 	HasLeftover bool     `json:"hasLeftover,omitempty"` // 有像密钥、却没有任何规则能把它变成槽的值
+	LocalOnly   bool     `json:"localOnly,omitempty"`   // 仅本机可用：地址是回环地址，或命令是绝对路径（MCPLocalOnly）
 }
 
 // CatalogReport 是设备整体上报的清单（PUT /api/device/catalog）。两个切片由
@@ -149,6 +153,9 @@ type ShareVersion struct {
 	Definition string   `json:"definition"`
 	Secrets    []string `json:"secrets"`
 	Size       int64    `json:"size"`
+	// LocalOnly：仅本机可用的 MCP（share.MCPLocalOnly 按定义算出，服务端填）。
+	// 导入确认框看不到设备清单，靠它提醒「装到别的设备上大概率不能用」。
+	LocalOnly bool `json:"localOnly,omitempty"`
 }
 
 // DeviceJobStatus 是一条指令的状态（GET /api/jobs/{id}，前端导入轮询用）。

@@ -170,7 +170,8 @@ func TestScanSkillsProblems(t *testing.T) {
 	c := setUp(t)
 	// 没有 SKILL.md 的目录不是 skill，也不算毛病。
 	writeFile(t, filepath.Join(c.AgentsDir, "not-a-skill", "README.md"), "x")
-	// 目录里有链接：不进清单，报一条。
+	// 目录里有链接：进不了清单（分享不了），但要在清单里带着原因出现——网页上
+	// 显示成灰色的行，用户才知道有这个 skill、为什么分享不了。日志照报。
 	withLink := filepath.Join(c.AgentsDir, "with-link")
 	writeFile(t, filepath.Join(withLink, "SKILL.md"), "---\ndescription: has a link\n---\n")
 	mkdir(t, filepath.Join(c.AgentsDir, "elsewhere"))
@@ -189,12 +190,43 @@ func TestScanSkillsProblems(t *testing.T) {
 		if item.Name == "clash" && !item.NameClash {
 			t.Errorf("%+v 该标 nameClash", item)
 		}
+		if item.Name == "with-link" && (item.Problem == "" || item.ContentSHA != "" || item.NameClash) {
+			t.Errorf("with-link 应带着原因、没有内容指纹、不算同名冲突：%+v", item)
+		}
 	}
-	if strings.Join(names, ",") != "clash,clash" {
-		t.Errorf("清单里的 skill = %v；want 两个 clash", names)
+	if strings.Join(names, ",") != "clash,clash,with-link" {
+		t.Errorf("清单里的 skill = %v；want 两个 clash 和带着问题的 with-link", names)
 	}
 	if len(problems) != 1 || !strings.Contains(problems[0], "with-link") || !strings.Contains(problems[0], "链接") {
 		t.Errorf("problems = %v", problems)
+	}
+}
+
+// 进不了清单的条目不参与同名判断：同名的那份好好的，不能因为另一份有问题
+// 就被标成冲突。
+func TestScanSkillsProblemDoesNotClash(t *testing.T) {
+	c := setUp(t)
+	writeFile(t, filepath.Join(c.AgentsDir, "demo", "SKILL.md"), "---\ndescription: good\n---\n")
+	bad := filepath.Join(c.SkillsDir("claude"), "demo")
+	writeFile(t, filepath.Join(bad, "SKILL.md"), "---\ndescription: has a link\n---\n")
+	mkdir(t, filepath.Join(c.AgentsDir, "elsewhere"))
+	linkDir(t, filepath.Join(c.AgentsDir, "elsewhere"), filepath.Join(bad, "sub"))
+
+	rep, _, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
+	problems := 0
+	for _, item := range rep.Skills {
+		if item.NameClash {
+			t.Errorf("%+v 不该标 nameClash", item)
+		}
+		if item.Problem != "" {
+			problems++
+		}
+	}
+	if len(rep.Skills) != 2 || problems != 1 {
+		t.Errorf("skills = %+v；want 一份好的 demo 和一份带问题的 demo", rep.Skills)
 	}
 }
 
@@ -252,6 +284,37 @@ func TestScanSkillsFollowsLinkChain(t *testing.T) {
 	got := rep.Skills[0]
 	if got.Key != real || got.Name != "demo" || got.FileCount != 1 || got.Size != int64(len(skillMD)) {
 		t.Errorf("got %+v；want 真实目录 %s 里的 1 个文件", got, real)
+	}
+}
+
+// 扫描时给「仅本机可用」的 MCP 打标：地址是本机回环的、命令写成绝对路径的。
+// 装到别的设备上不能用，清单行和导入确认框靠这个标记提醒。
+func TestScanMCPMarksLocalOnly(t *testing.T) {
+	c := setUp(t)
+	writeFile(t, c.ClaudeJSON, `{"mcpServers": {
+	  "local-proxy": {"type": "http", "url": "http://127.0.0.1:3425/mcp"},
+	  "absolute": {"type": "stdio", "command": "C:\\Users\\me\\bin\\tool.exe"},
+	  "portable": {"type": "stdio", "command": "npx", "args": ["-y", "server-x"]}
+	}}`)
+
+	rep, problems, err := Scan(c, []string{share.AgentClaude})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(problems) != 0 {
+		t.Errorf("problems = %v", problems)
+	}
+	byName := map[string]share.CatalogItem{}
+	for _, it := range rep.MCPs {
+		byName[it.Name] = it
+	}
+	for _, name := range []string{"local-proxy", "absolute"} {
+		if !byName[name].LocalOnly {
+			t.Errorf("%s 仅本机可用，该标 localOnly：%+v", name, byName[name])
+		}
+	}
+	if byName["portable"].LocalOnly {
+		t.Errorf("portable 可以装到别的机器上，不该标：%+v", byName["portable"])
 	}
 }
 
