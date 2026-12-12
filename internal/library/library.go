@@ -42,22 +42,25 @@ const (
 	tickTimeout = 30 * time.Second
 )
 
-// Syncer 记着两轮之间要记住的东西：上次登记与上次上报的指纹。都只在进程内：
-// 重启后第一轮会重新登记并重新上报一次，两者都是幂等的。
+// Syncer 记着两轮之间要记住的东西：上次登记与上次上报的指纹、扫描的文件指纹
+// 缓存、上次被服务端接受的安装上报指纹。都只在进程内：重启后第一轮会重新登记
+// 并重新上报一次，两者都是幂等的。
 type Syncer struct {
 	cfg             Config
 	registered      string
 	reported        string
-	fillErr         error // New 里 Fill 失败时非 nil：目录推不出来，每轮直接跳过
-	fillErrSeen     bool  // fillErr 是永久性的，日志只报一次
-	settingsErrSeen bool  // settings 读不了时只在状态变化时报日志
+	shaCache        scanCache // 扫描缓存：文件路径 → size+mtime+sha，没变的文件不重读
+	installsDigest  string    // 上次 PUT 成功的安装上报载荷指纹；空 = 尚无被接受的版本
+	fillErr         error     // New 里 Fill 失败时非 nil：目录推不出来，每轮直接跳过
+	fillErrSeen     bool      // fillErr 是永久性的，日志只报一次
+	settingsErrSeen bool      // settings 读不了时只在状态变化时报日志
 }
 
 // New 建一个 Syncer。Agents 在这里 Fill 一次：不能等 Tick 里 Detected() 才发现
 // 目录没解析——零值 Config 会按进程 CWD 推目录，登记出幽灵 agent，而且检测与
 // 扫描（Scan 对自己的拷贝 Fill）会看到两棵不同的树。
 func New(cfg Config) *Syncer {
-	s := &Syncer{cfg: cfg}
+	s := &Syncer{cfg: cfg, shaCache: scanCache{}}
 	if err := s.cfg.Agents.Fill(); err != nil {
 		s.fillErr = err
 	}
@@ -112,6 +115,9 @@ func (s *Syncer) Tick(ctx context.Context) {
 		if client.IsDeviceNotRegistered(err) {
 			s.registered = ""
 			s.reported = ""
+			// 重新登记后是新设备行（空安装目录），安装上报指纹必须一并作废，
+			// 不然会把新设备当成「上报没变」而漏发全量。
+			s.installsDigest = ""
 			return
 		}
 		s.errorf("pull jobs: %v", err)
@@ -177,7 +183,7 @@ func (s *Syncer) Tick(ctx context.Context) {
 	if !catalogOn {
 		return
 	}
-	report, problems, err := Scan(s.cfg.Agents, agents)
+	report, problems, err := s.scanCatalog(agents)
 	if err != nil {
 		// 整轮性失败：这轮不上报（下一轮重试），绝不能把空清单发上去。
 		s.errorf("scan: %v", err)

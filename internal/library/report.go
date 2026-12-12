@@ -3,6 +3,9 @@ package library
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"os"
 	"strings"
@@ -118,6 +121,12 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 			Agents: rec.Agents, Detail: rec.Detail,
 		})
 	}
+	// §8 是整表替换：服务端已经接受过同一份就不再发——闲置轮的 PUT 是纯开销。
+	// 指纹只在 PUT 成功后记下；失败的这轮不记，下一轮自然重试。
+	digest := installDigest(reports)
+	if digest != "" && digest == s.installsDigest {
+		return
+	}
 	if err := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, reports); err != nil {
 		// 旧服务端只认 claude/codex：整批 400 时把 agents 过滤成子集重试一次。
 		if st, rejected := client.IsRejected(err); rejected && st == http.StatusBadRequest {
@@ -127,11 +136,25 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 				legacy = append(legacy, r)
 			}
 			if retryErr := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, legacy); retryErr == nil {
+				s.installsDigest = digest
 				return
 			}
 		}
 		s.errorf("put installs: %v", err)
+		return
 	}
+	s.installsDigest = digest
+}
+
+// installDigest 是安装上报载荷的指纹。InstallReport 全是定长字段，序列化是
+// 确定的；失败返回 ""——空指纹永不命中缓存，按每次都上报处理（宁多发不漏发）。
+func installDigest(reports []share.InstallReport) string {
+	b, err := json.Marshal(reports)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // currentInstallState 核对本机现状（记账之外的真实状态）。
@@ -146,7 +169,7 @@ func (s *Syncer) currentInstallState(rec InstallRecord) string {
 				return "missing"
 			}
 		}
-		manifest, found, err := scanSkill(rec.EntityDir)
+		manifest, found, err := scanSkill(rec.EntityDir, s.shaCache)
 		if err != nil || !found || manifest.ContentSHA() != rec.ContentSHA {
 			return "modified"
 		}

@@ -188,3 +188,62 @@ func TestReportInstallsFiltersGitEntries(t *testing.T) {
 		t.Fatalf("应只上报非 git 行：%+v", reported)
 	}
 }
+
+// §8 是整表替换：载荷与上次被服务端接受的一致就不再 PUT；PUT 失败的轮次不记
+// 指纹，下一轮必须重试；本机核对结果变了（载荷变）才再发。
+func TestReportInstallsSkipsUnchangedPut(t *testing.T) {
+	puts := 0
+	fail := false
+	mux := http.NewServeMux()
+	serveMCPVersion(mux, "rp9", 1, share.TransportStdio)
+	mux.HandleFunc("/api/device/installs", func(w http.ResponseWriter, r *http.Request) {
+		puts++
+		if fail {
+			http.Error(w, "boom", http.StatusInternalServerError)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	})
+	f := newInstallFixture(t, mux)
+	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
+	if status, _, err := f.s.runInstall(context.Background(), installJob("rp9", 1, "mcp")); err != nil || status != "ok" {
+		t.Fatalf("install status=%s err=%v", status, err)
+	}
+	ctx := context.Background()
+
+	// 首轮就撞上服务端拒绝：PUT 发出去了，指纹不记，下一轮必须重试
+	fail = true
+	f.s.reportInstalls(ctx)
+	if puts != 1 {
+		t.Fatalf("失败也应发出 PUT，实际 %d", puts)
+	}
+	fail = false
+	f.s.reportInstalls(ctx)
+	if puts != 2 {
+		t.Fatalf("失败后的下一轮必须重试 PUT，实际 %d", puts)
+	}
+
+	// 被接受之后，载荷没变就不再 PUT
+	f.s.reportInstalls(ctx)
+	if puts != 2 {
+		t.Fatalf("载荷没变不应再 PUT，实际 %d", puts)
+	}
+
+	// 本机核对结果变了（codex 条目被改 → modified）：载荷变 → 再 PUT
+	cfgPath := filepath.Join(f.agents.CodexDir, "config.toml")
+	tb, rerr := os.ReadFile(cfgPath)
+	if rerr != nil {
+		t.Fatal(rerr)
+	}
+	if err := os.WriteFile(cfgPath, []byte(strings.Replace(string(tb), `"srv"`, `"srv-x"`, 1)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	f.s.reportInstalls(ctx)
+	if puts != 3 {
+		t.Fatalf("载荷变了应再 PUT，实际 %d", puts)
+	}
+	f.s.reportInstalls(ctx)
+	if puts != 3 {
+		t.Fatalf("与上次被接受的一致时不应重复 PUT，实际 %d", puts)
+	}
+}

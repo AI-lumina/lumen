@@ -120,7 +120,7 @@ func (s *Syncer) removeEntityIfUntouched(rec InstallRecord) (bool, error) {
 	if _, err := os.Stat(rec.EntityDir); os.IsNotExist(err) {
 		return true, nil // 已经不在了：按卸载成功
 	}
-	manifest, found, err := scanSkill(rec.EntityDir)
+	manifest, found, err := scanSkill(rec.EntityDir, nil) // 一次性判定，缓存无益（实体马上就删）
 	if err != nil || !found || manifest.ContentSHA() != rec.ContentSHA {
 		return false, s.setAsideEntity(rec)
 	}

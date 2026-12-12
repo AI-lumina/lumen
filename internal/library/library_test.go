@@ -1,8 +1,10 @@
 package library
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -192,6 +194,63 @@ func TestScanSkillsProblems(t *testing.T) {
 	}
 	if len(problems) != 1 || !strings.Contains(problems[0], "with-link") || !strings.Contains(problems[0], "链接") {
 		t.Errorf("problems = %v", problems)
+	}
+}
+
+// 同名同内容的多份副本不算冲突：一个 skill 分别装给不共用目录的几个 agent，
+// 就是几份一模一样的真实目录，发哪一份都一样。
+func TestScanSkillsSameNameSameContentIsNotClash(t *testing.T) {
+	c := setUp(t)
+	skillMD := "---\ndescription: 两份一样的\n---\n"
+	// 共享目录里一份实体，Claude 自己的目录里另一份实体（不是链接）。
+	writeFile(t, filepath.Join(c.AgentsDir, "demo", "SKILL.md"), skillMD)
+	writeFile(t, filepath.Join(c.SkillsDir("claude"), "demo", "SKILL.md"), skillMD)
+
+	rep, problems, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(problems) != 0 {
+		t.Errorf("problems = %v", problems)
+	}
+	if len(rep.Skills) != 2 || rep.Skills[0].Name != "demo" || rep.Skills[1].Name != "demo" ||
+		rep.Skills[0].ContentSHA != rep.Skills[1].ContentSHA {
+		t.Fatalf("skills = %+v；want 同名同指纹的两份 demo", rep.Skills)
+	}
+	for _, item := range rep.Skills {
+		if item.NameClash {
+			t.Errorf("%s：同名同内容不该标 nameClash", item.Key)
+		}
+	}
+}
+
+// 多级链接解析到底：agent 目录 → 工具的 library 目录 → 共享目录是两跳，清单里
+// 只能有一个条目，指纹按最终目录里的文件算。只解析一跳时中间那个链接会被
+// 当成真实目录，走出一份空清单——同一个目录就成了「同名不同内容」。
+func TestScanSkillsFollowsLinkChain(t *testing.T) {
+	c := setUp(t)
+	real := filepath.Join(c.AgentsDir, "demo")
+	skillMD := "---\ndescription: 经两跳链接可见\n---\n"
+	writeFile(t, filepath.Join(real, "SKILL.md"), skillMD)
+	// library 目录里是一个链接，指向共享目录里的实体；Claude 的目录再链到它。
+	mid := filepath.Join(c.Home("claude"), "library", "demo")
+	mkdir(t, filepath.Dir(mid))
+	linkDir(t, real, mid)
+	linkDir(t, mid, filepath.Join(c.SkillsDir("claude"), "demo"))
+
+	rep, problems, err := Scan(c, bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(problems) != 0 {
+		t.Errorf("problems = %v", problems)
+	}
+	if len(rep.Skills) != 1 {
+		t.Fatalf("skills = %+v；want 一个 demo", rep.Skills)
+	}
+	got := rep.Skills[0]
+	if got.Key != real || got.Name != "demo" || got.FileCount != 1 || got.Size != int64(len(skillMD)) {
+		t.Errorf("got %+v；want 真实目录 %s 里的 1 个文件", got, real)
 	}
 }
 
@@ -479,5 +538,138 @@ func TestTickNoDetectedAgents(t *testing.T) {
 	}
 	if len(f.catalogs) != 1 || f.catalogs[0].Skills == nil || f.catalogs[0].MCPs == nil {
 		t.Errorf("空清单的两个切片应当是 [] 而不是 null：%+v", f.catalogs)
+	}
+}
+
+// 指纹缓存（60 秒循环的扫描优化）：大小与修改时间（含纳秒）都没变的文件不重读。
+// 证明方式：把内容换成同长度的不同字节、再把 mtime 拨回原值——缓存命中的话
+// 指纹不变（哈希来自缓存而不是重读）；一旦重读，sha 必变。大小变了则必须重读。
+func TestScanCacheSkipsUnchangedFiles(t *testing.T) {
+	c := setUp(t)
+	s := New(Config{Agents: c, Quiet: true})
+	skill := filepath.Join(c.AgentsDir, "demo", "SKILL.md")
+	writeFile(t, skill, "---\ndescription: v1\n---\n")
+
+	rep1, _, err := s.scanCatalog(bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(rep1.Skills) != 1 {
+		t.Fatalf("skills = %+v", rep1.Skills)
+	}
+	sha1 := rep1.Skills[0].ContentSHA
+	if len(s.shaCache) != 1 {
+		t.Fatalf("扫描后缓存应有 1 条，实际 %d 条", len(s.shaCache))
+	}
+	info, err := os.Stat(skill)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 同长度不同内容 + mtime 拨回原值：缓存命中 → 指纹不变
+	if err := os.WriteFile(skill, []byte("---\ndescription: v2\n---\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(skill, info.ModTime(), info.ModTime()); err != nil {
+		t.Fatal(err)
+	}
+	rep2, _, err := s.scanCatalog(bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.Skills[0].ContentSHA != sha1 {
+		t.Fatal("大小与 mtime 都没变的文件被重读了：缓存未生效")
+	}
+
+	// 大小变了：必须重读，新内容进指纹
+	writeFile(t, skill, "---\ndescription: v3 更长\n---\n")
+	rep3, _, err := s.scanCatalog(bothAgents())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep3.Skills[0].ContentSHA == sha1 {
+		t.Fatal("内容变了指纹没变：没有重读")
+	}
+}
+
+// 缓存不得无界增长：skill 被删之后，它的缓存条目在下一轮扫描结束时应被清掉。
+func TestScanCachePrunesVanishedPaths(t *testing.T) {
+	c := setUp(t)
+	s := New(Config{Agents: c, Quiet: true})
+	writeFile(t, filepath.Join(c.AgentsDir, "demo", "SKILL.md"), "---\ndescription: d\n---\n")
+	if _, _, err := s.scanCatalog(bothAgents()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.shaCache) == 0 {
+		t.Fatal("扫描后缓存应有条目")
+	}
+	if err := os.RemoveAll(filepath.Join(c.AgentsDir, "demo")); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := s.scanCatalog(bothAgents()); err != nil {
+		t.Fatal(err)
+	}
+	if len(s.shaCache) != 0 {
+		t.Fatalf("已删文件的缓存条目应被清掉，还剩 %d 条", len(s.shaCache))
+	}
+}
+
+// BenchmarkScanCache 对比带缓存与不带缓存的扫描：同一个 400 文件的 skill，
+// cold（每轮全读全哈希）与 warm（未变文件只 stat）各跑一份。省下的是文件读取
+// 与哈希，省不下的是 walk 本身。
+func BenchmarkScanCache(b *testing.B) {
+	for _, cached := range []bool{false, true} {
+		name := "cold"
+		if cached {
+			name = "warm"
+		}
+		b.Run(name, func(b *testing.B) {
+			home := b.TempDir()
+			b.Setenv("USERPROFILE", home)
+			b.Setenv("HOME", home)
+			b.Setenv("LUMEN_CONFIG_DIR", b.TempDir())
+			c := agentcfg.Config{}
+			if err := c.Fill(); err != nil {
+				b.Fatal(err)
+			}
+			for _, d := range []string{c.ClaudeDir, c.CodexDir} {
+				if err := os.MkdirAll(d, 0o755); err != nil {
+					b.Fatal(err)
+				}
+			}
+			real := filepath.Join(c.AgentsDir, "bench")
+			if err := os.MkdirAll(real, 0o755); err != nil {
+				b.Fatal(err)
+			}
+			body := bytes.Repeat([]byte("0123456789abcdef"), 1024) // 16KB × 400 ≈ 6.5MB
+			for i := 0; i < 400; i++ {
+				if err := os.WriteFile(filepath.Join(real, fmt.Sprintf("f%03d.txt", i)), body, 0o644); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := os.WriteFile(filepath.Join(real, "SKILL.md"), []byte("---\ndescription: bench\n---\n"), 0o644); err != nil {
+				b.Fatal(err)
+			}
+			detected := bothAgents()
+			if !cached {
+				b.ResetTimer()
+				for i := 0; i < b.N; i++ {
+					if _, _, err := Scan(c, detected); err != nil {
+						b.Fatal(err)
+					}
+				}
+				return
+			}
+			s := New(Config{Agents: c, Quiet: true})
+			if _, _, err := s.scanCatalog(detected); err != nil { // 预热缓存
+				b.Fatal(err)
+			}
+			b.ResetTimer()
+			for i := 0; i < b.N; i++ {
+				if _, _, err := s.scanCatalog(detected); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
