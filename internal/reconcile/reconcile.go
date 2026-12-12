@@ -66,6 +66,20 @@ type Reconciler struct {
 	Ledger     *library.Ledger
 	Agents     agentcfg.Config
 	Quiet      bool
+
+	// 下面三个是对账循环跨轮记忆（都只在对账 goroutine 里读写，无需锁）。
+	// verifiedRepo/verifiedRef：已验证「检出属于这个仓库、这个分支」——pull 不
+	// 会改这两件事，闲置轮据此省掉 rev-parse/remote 两个探测进程；配置换仓库
+	// 或分支后不再匹配，探测照跑。lastRepo/lastRef/lastHead：上一轮完整跑完且
+	// 无 Failed/Partial 时的仓库/分支/HEAD——三者都没动且已装 skill 完好时，
+	// 下一轮逐条目打包必然全是 no-op，跳过（见 Reconcile）。lastSkillBlocked：
+	// 那一轮被阻断的 skill 名单，闲置轮沿用。
+	verifiedRepo     string
+	verifiedRef      string
+	lastRepo         string
+	lastRef          string
+	lastHead         string
+	lastSkillBlocked []string
 }
 
 // FromDirs 从状态目录构造对账引擎（cmd watch / cmd sync 与 uiconsole 控制台
@@ -120,12 +134,24 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 		r.saveResult(res)
 		return res, nil
 	}
+	ref := r.Ref
+	if ref == "" {
+		ref = "main"
+	}
 	// 1) 拉取：无检出则浅克隆，有则 ff-only 快进。失败=整轮跳过、下轮重试。
 	checkout := filepath.Join(r.SyncDir, "checkout")
 	if err := r.ensureCheckout(ctx, checkout); err != nil {
 		res.Skipped = "git 拉取失败，整轮跳过（已装内容保持不动）：" + clipErr(err)
 		r.saveResult(res)
 		return res, err
+	}
+	// 拉完取 HEAD（闲置判定用）。失败不跳轮：按完整路径走，只是这轮不进闲置
+	// 快路径，也不会更新 lastHead（下轮继续全量对账）。
+	head := ""
+	if out, err := r.gitOut(ctx, "-C", checkout, "rev-parse", "HEAD"); err == nil {
+		head = strings.TrimSpace(out)
+	} else {
+		r.errorf("rev-parse HEAD 失败（本轮按完整路径对账）：%v", err)
 	}
 	// 2) 解析仓库树为期望状态。
 	skills, mcps, ignored, err := ScanRepo(checkout)
@@ -147,6 +173,30 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 	for i := range recs {
 		byID[recs[i].ShareID] = recs[i]
 	}
+	// 闲置快路径（自愈语义不放松，见下）：仓库与分支都没换、HEAD 与上一轮
+	// 完整跑完的轮次一致——同一提交的树就不可能变，逐条目打包必然全是 no-op。
+	// 前提是仓库里**每一个** skill 条目都有一条完好的记账（ok 且实体/链接都在）：
+	// 按期望集逐个核对，而不是只看账本里已有的记录——某个技能的记账没了（被
+	// 卸载、账本行丢失）时，完整路径下一轮就会按期望状态把它装回来，闲置轮却会
+	// 一直跳过到上游有新提交为止。任何一条缺记录 / 被删 / 损坏 / 状态不是 ok
+	// （partial 下轮还要补齐）→ 不闲置，走既有完整路径；上游有新提交 → HEAD
+	// 变 → 同样走完整路径。
+	// MCP 的核对便宜且承担 needs_secret 重试与配置自愈，每一轮照跑不跳过。
+	idle := head != "" && r.lastRepo == r.Repo && r.lastRef == ref && r.lastHead == head
+	if idle {
+		for _, entry := range skills {
+			rec, ok := byID[ShareID(slug, entry.Name)]
+			if !ok || rec.State != "ok" || !skillIntact(&rec) {
+				idle = false
+				break
+			}
+		}
+	}
+	if idle {
+		// 被阻断的 skill 保留旧版、闲置轮不再重新打包，但告警得一直在：沿用上
+		// 一轮完整对账得出的名单（原先每一轮都会重新算出同一份，界面上一直看得见）。
+		res.Blocked = append(res.Blocked, r.lastSkillBlocked...)
+	}
 	// 落地走既有 S3 引擎：同一套冲突检查 / junction / 配置写入 / 记账。
 	syncer := library.New(library.Config{
 		Agents: r.Agents, LibraryDir: r.LibraryDir, Ledger: r.Ledger, Quiet: true,
@@ -157,9 +207,13 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 	for _, entry := range skills {
 		id := ShareID(slug, entry.Name)
 		desired[id] = true
+		if idle {
+			continue // 闲置轮：完好性上面已逐一查过，跳过打包
+		}
 		old, hasOld := byID[id]
 		r.reconcileSkill(syncer, old, hasOld, id, entry, &res)
 	}
+	skillBlocked := len(res.Blocked) // 到这里为止的阻断都来自 skill；之后是 MCP 的
 	for _, entry := range mcps {
 		id := ShareID(slug, entry.Name)
 		desired[id] = true
@@ -184,6 +238,14 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 		}
 		res.Removed = append(res.Removed, rec.Name)
 		r.infof("已卸载 %s：%s", rec.ShareID, detail)
+	}
+	// 完整干净的一轮才记 HEAD：有 Failed/Partial 的轮次（环境失败、部分装上、
+	// 仓库里有坏定义）下一轮必须原样重试，不能进闲置快路径。Blocked 是「保留
+	// 旧版」的终态：记下这轮的 skill 阻断名单，闲置轮沿用它，告警不会因为跳过
+	// 打包而从界面（last-result.json）上消失。
+	if head != "" && len(res.Failed) == 0 && len(res.Partial) == 0 {
+		r.lastRepo, r.lastRef, r.lastHead = r.Repo, ref, head
+		r.lastSkillBlocked = append(r.lastSkillBlocked[:0], res.Blocked[:skillBlocked]...)
 	}
 	res.At = time.Now().UnixMilli()
 	r.saveResult(res)
@@ -395,10 +457,20 @@ func clipErr(err error) string {
 // 浅克隆，有则 ff-only 快进（设计 §4：失败返回 err，整轮跳过，绝不推进）。
 // 检出损坏（.git 不在）、分支不符（用户改了 --ref）或仓库换了（改了 sync 的
 // 地址——检出里的 origin 还指着旧仓库，pull 永远拉旧的）时清掉重新克隆。
+//
+// 本进程已验证过「这份检出属于同一仓库同一分支」时（verifiedRepo/verifiedRef），
+// 省掉 rev-parse/remote 两个探测进程：pull 永远不会改分支与 origin，检出又是
+// lumen 的私有状态目录，这中间只有 pull 自己在动它。配置换了仓库或分支后
+// verified* 不再匹配，探测照跑（origin 还指着旧仓库的坑由此拦住）；.git 整个
+// 没了也照旧重克隆。每次 git 进程几十毫秒，60 秒一轮的闲置对账里是纯开销。
 func (r *Reconciler) ensureCheckout(ctx context.Context, dir string) error {
 	ref := r.Ref
 	if ref == "" {
 		ref = "main"
+	}
+	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil &&
+		r.verifiedRepo == r.Repo && r.verifiedRef == ref {
+		return r.git(ctx, "-C", dir, "pull", "--ff-only")
 	}
 	fresh := false
 	if _, err := os.Stat(filepath.Join(dir, ".git")); err == nil {
@@ -415,7 +487,11 @@ func (r *Reconciler) ensureCheckout(ctx context.Context, dir string) error {
 		}
 	}
 	if fresh {
-		return r.git(ctx, "-C", dir, "pull", "--ff-only")
+		if err := r.git(ctx, "-C", dir, "pull", "--ff-only"); err != nil {
+			return err
+		}
+		r.verifiedRepo, r.verifiedRef = r.Repo, ref
+		return nil
 	}
 	if err := os.RemoveAll(dir); err != nil {
 		return err
@@ -423,7 +499,11 @@ func (r *Reconciler) ensureCheckout(ctx context.Context, dir string) error {
 	if err := os.MkdirAll(filepath.Dir(dir), 0o755); err != nil {
 		return err
 	}
-	return r.git(ctx, "clone", "--depth", "1", "--branch", ref, r.Repo, dir)
+	if err := r.git(ctx, "clone", "--depth", "1", "--branch", ref, r.Repo, dir); err != nil {
+		return err
+	}
+	r.verifiedRepo, r.verifiedRef = r.Repo, ref
+	return nil
 }
 
 // git 跑一个 git 命令（系统 git；对账不碰认证，凭据由 git 自己管，O3）。

@@ -423,6 +423,128 @@ func TestReconcileRefSwitchReclones(t *testing.T) {
 	assertContains(t, "Installed", res.Installed, "ondev")
 }
 
+// T5（闲置轮）：HEAD 没动且已装 skill 完好 → 不重打包。证明方式：在检出工作
+// 树里塞一个未提交的密钥文件——打包若跑起来必然命中 redact 进 Blocked，闲置轮
+// 它必须缺席。自愈语义不放松：实体被删 → 下一轮同版本重装；上游新提交 →
+// 下一轮就更新，都不需要额外触发。
+func TestReconcileIdleTickSkipsPackagingButSelfHeals(t *testing.T) {
+	f := newRecFixture(t)
+	writeOriginSkill(t, f.origin, "greet", "---\nname: greet\ndescription: 打招呼\n---\n# hi\n")
+	commitOrigin(t, f.origin, "seed")
+	r := f.reconciler()
+	res, err := r.Reconcile(context.Background())
+	if err != nil || res.Skipped != "" || len(res.Installed) != 1 {
+		t.Fatalf("round1 = %+v err=%v skipped=%q", res, err, res.Skipped)
+	}
+	skillID := ShareID(RepoSlug(f.origin), "greet")
+	entity := filepath.Join(f.libDir, "skills", skillID, "1")
+
+	// 闲置轮：HEAD 没动。未提交的密钥文件不该被看到（打包被跳过）
+	write(t, filepath.Join(f.syncDir, "checkout", "skills", "greet", "creds.txt"),
+		"api_key = \"sk-ant-abcdefghijklmnopqrst\"\n")
+	res, err = r.Reconcile(context.Background())
+	if err != nil || res.Skipped != "" {
+		t.Fatalf("idle err=%v skipped=%q", err, res.Skipped)
+	}
+	if len(res.Installed)+len(res.Updated)+len(res.Removed)+len(res.Blocked)+len(res.Failed) != 0 {
+		t.Fatalf("闲置轮应全 no-op（打包被跳过，密钥文件不该被看到）：%+v", res)
+	}
+	os.Remove(filepath.Join(f.syncDir, "checkout", "skills", "greet", "creds.txt"))
+
+	// 自愈：实体被删（用户清理、同步盘搞坏）→ 下一轮同版本重装，无需新提交
+	if err := os.RemoveAll(entity); err != nil {
+		t.Fatal(err)
+	}
+	res, err = r.Reconcile(context.Background())
+	if err != nil || res.Skipped != "" {
+		t.Fatalf("heal err=%v skipped=%q", err, res.Skipped)
+	}
+	assertContains(t, "Updated", res.Updated, "greet")
+	if b, err := os.ReadFile(filepath.Join(entity, "SKILL.md")); err != nil || !strings.Contains(string(b), "# hi") {
+		t.Fatalf("实体应同版本重装：%v", err)
+	}
+	if rec, _ := f.ledger.Get(skillID); rec == nil || rec.Version != 1 || rec.State != "ok" {
+		t.Fatalf("自愈后记账 = %+v", rec)
+	}
+
+	// 上游新提交：下一轮就装上，版本 +1
+	writeOriginSkill(t, f.origin, "greet", "---\nname: greet\ndescription: 打招呼\n---\n# hi v2\n")
+	commitOrigin(t, f.origin, "update greet")
+	res, err = r.Reconcile(context.Background())
+	if err != nil || res.Skipped != "" {
+		t.Fatalf("update err=%v skipped=%q", err, res.Skipped)
+	}
+	assertContains(t, "Updated", res.Updated, "greet")
+	if rec, _ := f.ledger.Get(skillID); rec == nil || rec.Version != 2 {
+		t.Fatalf("新提交应装上：%+v", rec)
+	}
+}
+
+// 闲置轮不能把「缺记账」当成没事：某个技能的记账没了（被卸载、账本行丢失），
+// HEAD 没动也必须在下一轮按期望状态装回来——完整路径一直是这么做的。只核对
+// 「账本里已有的记录都完好」会漏掉这种：那一轮之后会一直闲置到上游有新提交。
+func TestReconcileIdleTickReinstallsSkillWithoutLedgerRecord(t *testing.T) {
+	f := newRecFixture(t)
+	writeOriginSkill(t, f.origin, "greet", "---\nname: greet\ndescription: 打招呼\n---\n# hi\n")
+	commitOrigin(t, f.origin, "seed")
+	r := f.reconciler()
+	if res, err := r.Reconcile(context.Background()); err != nil || len(res.Installed) != 1 {
+		t.Fatalf("round1 = %+v err=%v", res, err)
+	}
+	skillID := ShareID(RepoSlug(f.origin), "greet")
+
+	// 记账被删（实体还在）：HEAD 没动，下一轮也要补回来。
+	if err := f.ledger.Delete(skillID); err != nil {
+		t.Fatal(err)
+	}
+	res, err := r.Reconcile(context.Background())
+	if err != nil || res.Skipped != "" {
+		t.Fatalf("round2 err=%v skipped=%q", err, res.Skipped)
+	}
+	if rec, _ := f.ledger.Get(skillID); rec == nil || rec.State != "ok" {
+		t.Fatalf("缺记账的技能应在下一轮装回来：记账=%+v res=%+v", rec, res)
+	}
+}
+
+// 被阻断的 skill 保留旧版之后，闲置轮不再重新打包，但阻断告警要一直都在：原先
+// 每一轮都重新算出同一份名单，界面上一直看得见；不能因为跳过了打包就从
+// last-result.json 里消失。
+func TestReconcileIdleTickKeepsBlockedWarning(t *testing.T) {
+	f := newRecFixture(t)
+	writeOriginSkill(t, f.origin, "clean", "---\nname: clean\ndescription: d\n---\nv1\n")
+	commitOrigin(t, f.origin, "seed")
+	r := f.reconciler()
+	if res, err := r.Reconcile(context.Background()); err != nil || len(res.Installed) != 1 {
+		t.Fatalf("round1 = %+v err=%v", res, err)
+	}
+	// 推一版带密钥的：blocked，保留旧版。
+	writeOriginSkill(t, f.origin, "clean", "---\nname: clean\ndescription: d\n---\nv2\n")
+	write(t, filepath.Join(f.origin, "skills", "clean", "creds.txt"),
+		"api_key = \"sk-ant-abcdefghijklmnopqrst\"\n")
+	commitOrigin(t, f.origin, "leaky update")
+	res, err := r.Reconcile(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	assertContains(t, "Blocked", res.Blocked, "clean")
+
+	// 之后的闲置轮（HEAD 不再动）：告警照旧，旧版也照旧。
+	for i := 0; i < 2; i++ {
+		res, err = r.Reconcile(context.Background())
+		if err != nil || res.Skipped != "" {
+			t.Fatalf("idle round %d err=%v skipped=%q", i+2, err, res.Skipped)
+		}
+		assertContains(t, "Blocked", res.Blocked, "clean")
+	}
+	last, err := LoadLastResult(f.syncDir)
+	if err != nil || last == nil || len(last.Blocked) != 1 || last.Blocked[0] != "clean" {
+		t.Fatalf("落盘的 last-result 应带着阻断告警：%+v err=%v", last, err)
+	}
+	if rec, _ := f.ledger.Get(ShareID(RepoSlug(f.origin), "clean")); rec == nil || rec.Version != 1 {
+		t.Fatalf("blocked 应一直保留旧版：%+v", rec)
+	}
+}
+
 func TestRepoSlug(t *testing.T) {
 	cases := []struct{ in, want string }{
 		{"https://github.com/Owner/Repo.git", "github.com/owner/repo"},
