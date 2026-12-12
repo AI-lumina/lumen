@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +72,10 @@ func validDeviceInfo(in share.DeviceInfo) bool {
 // handleDeviceJobs 取指令（GET /api/device/jobs，只认 Bearer）：该设备的全部
 // pending 指令（DB 层先做过期清扫），顺带刷新设备的最近在线时间。撤销与更新
 // 提醒（Revoked/Updates）S2 还是空列表——安装侧在 S3 接。
+//
+// 等待式（?wait=N 秒）：没有指令时不立刻回空，把请求挂起到指令出现——网页点了
+// 分享/导入/卸载之后，设备不用等下一轮 60 秒的取指令循环。响应头
+// share.LongPollHeader 告诉设备这个服务端认 wait。
 func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
 	if !ok {
@@ -78,6 +84,10 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	if err := s.DB.TouchDevice(dev.ID); err != nil {
 		writeErr(w, 500, "internal")
 		return
+	}
+	if wait := jobWait(r); wait > 0 {
+		w.Header().Set(share.LongPollHeader, "1")
+		s.waitForJob(r.Context(), dev.ID, wait)
 	}
 	jobs, err := s.DB.ListPendingJobs(dev.ID)
 	if err != nil {
@@ -120,6 +130,51 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 		Revoked: refs,
 		Updates: []share.UpdateRef{},
 	})
+}
+
+// maxJobWait 是等待式取指令一次最多挂起多久：给反向代理常见的 60 秒读超时
+// 留足余量。jobWaitTick 是挂起期间查「有没有指令」的间隔。
+const (
+	maxJobWait  = 25 * time.Second
+	jobWaitTick = time.Second
+)
+
+// jobWait 解析 ?wait=N（整秒）：没有、不是整数或不是正数都按不等待；超过上限
+// 截到上限。
+func jobWait(r *http.Request) time.Duration {
+	n, err := strconv.Atoi(r.URL.Query().Get("wait"))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if d := time.Duration(n) * time.Second; d < maxJobWait {
+		return d
+	}
+	return maxJobWait
+}
+
+// waitForJob 在没有待取指令时把请求挂起，直到指令出现、wait 用完或客户端断开。
+// 每秒问一次库：一次走索引的单行查询。不靠进程内通知——部署多个服务端实例
+// 时也成立。
+func (s *Server) waitForJob(ctx context.Context, deviceID string, wait time.Duration) {
+	deadline := time.Now().Add(wait)
+	for {
+		pending, err := s.DB.HasPendingJob(deviceID)
+		if err != nil || pending {
+			return
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		if remaining > jobWaitTick {
+			remaining = jobWaitTick
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(remaining):
+		}
+	}
 }
 
 // handleJobResult 设备回报指令结果（POST /api/device/jobs/{id}/result，只认

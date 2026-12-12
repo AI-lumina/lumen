@@ -190,20 +190,29 @@ func postJSON(ctx context.Context, host, path string, body any, out any) error {
 }
 
 func doJSON(ctx context.Context, method, host, path string, body any, token string, out any) error {
-	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
+	_, err := doJSONHeader(ctx, requestTimeout, method, host, path, body, token, out, "")
+	return err
+}
+
+// doJSONHeader 是 doJSON 的通用形态：timeout 是这次请求的时限（等待式取指令
+// 要比默认的 10 秒长）；respHeader 非空时，返回值报告服务端的响应里有没有
+// 这个头——用来判断服务端认不认某个可选参数。
+func doJSONHeader(ctx context.Context, timeout time.Duration, method, host, path string,
+	body any, token string, out any, respHeader string) (bool, error) {
+	ctx, cancel := context.WithTimeout(ctx, timeout)
 	defer cancel()
 
 	var reader io.Reader
 	if body != nil {
 		data, err := json.Marshal(body)
 		if err != nil {
-			return err
+			return false, err
 		}
 		reader = strings.NewReader(string(data))
 	}
 	req, err := http.NewRequestWithContext(ctx, method, normalizeHost(host)+path, reader)
 	if err != nil {
-		return err
+		return false, err
 	}
 	if body != nil {
 		req.Header.Set("Content-Type", "application/json")
@@ -214,7 +223,7 @@ func doJSON(ctx context.Context, method, host, path string, body any, token stri
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer resp.Body.Close()
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
@@ -223,13 +232,13 @@ func doJSON(ctx context.Context, method, host, path string, body any, token stri
 		}
 		data, _ := io.ReadAll(io.LimitReader(resp.Body, 4<<10))
 		_ = json.Unmarshal(data, &e)
-		return &apiError{Status: resp.StatusCode, Code: e.Error}
+		return false, &apiError{Status: resp.StatusCode, Code: e.Error}
 	}
 	if out == nil {
-		return nil
+		return false, nil
 	}
 	if err := json.NewDecoder(resp.Body).Decode(out); err != nil {
-		return fmt.Errorf("decode %s response: %w", path, err)
+		return false, fmt.Errorf("decode %s response: %w", path, err)
 	}
-	return nil
+	return respHeader != "" && resp.Header.Get(respHeader) != "", nil
 }

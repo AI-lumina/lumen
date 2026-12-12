@@ -319,6 +319,8 @@ func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) 
 	if err != nil {
 		return "", "", err
 	}
+	// 进不了清单的条目（带着原因、没有内容指纹）也列在清单里，但没有可打包
+	// 的内容：按「条目已不在清单里」处理。
 	var catName, contentSHA string
 	err = d.QueryRow(`SELECT name, content_sha FROM device_catalog
 		WHERE device_id = ? AND kind = ? AND item_key = ?`, deviceID, kind, itemKey).
@@ -501,6 +503,21 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+// HasPendingJob 报告设备有没有待取的指令。等待式取指令（GET /api/device/jobs?wait=）
+// 挂起期间每秒问一次：一次走索引的单行查询。只问「有没有」，取明细仍走
+// ListPendingJobs（它顺带做过期清扫，不必每秒做）。
+func (d *DB) HasPendingJob(deviceID string) (bool, error) {
+	var one int
+	err := d.QueryRow(`SELECT 1 FROM jobs WHERE device_id = ? AND state = 'pending' LIMIT 1`, deviceID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 // SetJobResult 记录指令结果：share.JobStatuses（§7.5，状态白名单唯一来源）里

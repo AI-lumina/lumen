@@ -15,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"lumen/internal/agentcfg"
 	"lumen/internal/client"
@@ -376,7 +377,11 @@ type fakeServer struct {
 	registers []share.DeviceInfo
 	jobsCalls int
 	catalogs  []share.CatalogReport
-	fail      string // register | jobs | catalog
+	order     []string // 设备端点被调用的先后：register | jobs | catalog | installs
+	fail      string   // register | jobs | catalog
+	longPoll  bool     // 认等待式取指令：带 wait 的请求回 X-Lumen-Long-Poll
+	waits     []string // 取指令请求带的 wait（整秒）
+	installs  int      // 安装状态上报的次数
 }
 
 func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
@@ -397,6 +402,7 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 			f.t.Errorf("decode register: %v", err)
 		}
 		f.registers = append(f.registers, info)
+		f.order = append(f.order, "register")
 		_, _ = w.Write([]byte(`{"id":"dev-1"}`))
 	case "GET /api/device/jobs":
 		if f.fail == "jobs" {
@@ -404,7 +410,17 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		f.jobsCalls++
+		f.order = append(f.order, "jobs")
+		if wait := r.URL.Query().Get("wait"); wait != "" && f.longPoll {
+			f.waits = append(f.waits, wait)
+			// 真实服务端会挂起；这里立刻回空，验证的是设备端连续等待的节奏
+			w.Header().Set("X-Lumen-Long-Poll", "1")
+		}
 		_, _ = w.Write([]byte(`{"jobs":[],"revoked":[],"updates":[]}`))
+	case "PUT /api/device/installs":
+		f.installs++
+		f.order = append(f.order, "installs")
+		_, _ = w.Write([]byte(`{"ok":true}`))
 	case "PUT /api/device/catalog":
 		if f.fail == "catalog" {
 			http.Error(w, "boom", http.StatusInternalServerError)
@@ -415,6 +431,7 @@ func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 			f.t.Errorf("decode catalog: %v", err)
 		}
 		f.catalogs = append(f.catalogs, rep)
+		f.order = append(f.order, "catalog")
 		_, _ = w.Write([]byte(`{"ok":true}`))
 	default:
 		f.t.Errorf("unexpected request: %s %s", r.Method, r.URL.Path)
@@ -538,6 +555,63 @@ func TestTickNoDetectedAgents(t *testing.T) {
 	}
 	if len(f.catalogs) != 1 || f.catalogs[0].Skills == nil || f.catalogs[0].MCPs == nil {
 		t.Errorf("空清单的两个切片应当是 [] 而不是 null：%+v", f.catalogs)
+	}
+}
+
+// 等待式取指令（PollWait）：服务端认等待式时，一轮里没有指令就连续等待，到
+// 本轮间隔用完才做清单上报等收尾——指令在任何时刻到达都几乎立刻取到。服务端
+// 立刻回空时，每次至少隔一小会儿再问，不会把它打满。
+func TestTickLongPollWaitsUntilHorizon(t *testing.T) {
+	s, f := newSyncer(t)
+	writeFile(t, filepath.Join(s.cfg.Agents.AgentsDir, "demo", "SKILL.md"), "---\ndescription: d\n---\n")
+	s.cfg.PollWait = 300 * time.Millisecond
+	s.pollFor = 1200 * time.Millisecond // 测试里把「一轮」缩短
+	f.longPoll = true
+
+	started := time.Now()
+	s.Tick(context.Background())
+	if elapsed := time.Since(started); elapsed < s.pollFor {
+		t.Errorf("一轮不到间隔就结束了：%v", elapsed)
+	}
+	if f.jobsCalls < 2 {
+		t.Errorf("一轮里应该连续取多次指令，实际 %d 次", f.jobsCalls)
+	}
+	if len(f.waits) != f.jobsCalls {
+		t.Errorf("每次取指令都该带 wait：%v（共 %d 次请求）", f.waits, f.jobsCalls)
+	}
+	if len(f.catalogs) != 1 {
+		t.Errorf("间隔用完后要照常上报清单，实际 %d 次", len(f.catalogs))
+	}
+}
+
+// 旧服务端不认等待式（没有响应头）：每轮还是只取一次，不多等。
+func TestTickLongPollOldServerFallsBack(t *testing.T) {
+	s, f := newSyncer(t)
+	s.cfg.PollWait = 300 * time.Millisecond
+	s.pollFor = 1200 * time.Millisecond
+
+	started := time.Now()
+	s.Tick(context.Background())
+	if f.jobsCalls != 1 {
+		t.Errorf("旧服务端每轮只取一次，实际 %d 次", f.jobsCalls)
+	}
+	if elapsed := time.Since(started); elapsed > 900*time.Millisecond {
+		t.Errorf("旧服务端不该多等，实际一轮 %v", elapsed)
+	}
+}
+
+// 开了等待式，进程的第一轮要先上报清单再开始等待：一轮要持续整个间隔，等它
+// 结束才上报的话，刚启动的设备要一分钟之后才出现在网页上。
+func TestTickLongPollReportsCatalogBeforeWaiting(t *testing.T) {
+	s, f := newSyncer(t)
+	writeFile(t, filepath.Join(s.cfg.Agents.AgentsDir, "demo", "SKILL.md"), "---\ndescription: d\n---\n")
+	s.cfg.PollWait = 300 * time.Millisecond
+	s.pollFor = 1200 * time.Millisecond
+	f.longPoll = true
+
+	s.Tick(context.Background())
+	if len(f.order) < 3 || f.order[0] != "register" || f.order[1] != "catalog" || f.order[2] != "jobs" {
+		t.Errorf("第一轮应先上报清单再等待指令，实际顺序：%v", f.order)
 	}
 }
 

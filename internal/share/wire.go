@@ -66,6 +66,10 @@ func (r CatalogReport) SHA() string {
 // 指令（GET /api/device/jobs 的响应）。S2 起返回 pending 的 prepare 指令；
 // Revoked/Updates 在 S3 之前保持为空。类型一次定义好，后面的里程碑不再改。
 
+// LongPollHeader 是服务端支持等待式取指令（GET /api/device/jobs?wait=N）时带的
+// 响应头。设备端据它判断服务端认不认 wait：旧服务端忽略 wait、立刻返回。
+const LongPollHeader = "X-Lumen-Long-Poll"
+
 // Job 是服务端下发给设备的一条指令。只带分享的 ID 与版本号，不带内容；
 // ItemKey 是例外（主设计 §10 有意为之）：prepare 要按它定位设备上的真实文件。
 type Job struct {
