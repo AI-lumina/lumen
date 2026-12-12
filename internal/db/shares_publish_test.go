@@ -92,7 +92,7 @@ func TestPublishFlow(t *testing.T) {
 	}
 
 	// 首次发布 → 版本 1
-	if err := d.PublishDraft(draftID, "team", nowMs()); err != nil {
+	if err := d.PublishDraft(draftID, "team", nowMs(), false); err != nil {
 		t.Fatal(err)
 	}
 	shares, err := d.ListSharesForUser(alice.ID)
@@ -104,7 +104,7 @@ func TestPublishFlow(t *testing.T) {
 	}
 	s := shares[0]
 	if s.Kind != "skill" || s.Name != "demo" || s.OwnerUsername != "alice" ||
-		s.Visibility != "team" || !s.Shared || s.CurrentVersion != 1 {
+		s.Visibility != "team" || !s.Shared || s.CurrentVersion != 1 || s.ContentSHA != "sha-1" {
 		t.Fatalf("share = %+v", s)
 	}
 
@@ -121,7 +121,7 @@ func TestPublishFlow(t *testing.T) {
 	if err := d.SetDraftReady(draftSame, "sha-1", "arch-1", manifest, `[]`, 3, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PublishDraft(draftSame, "team", nowMs()); !errors.Is(err, ErrContentUnchanged) {
+	if err := d.PublishDraft(draftSame, "team", nowMs(), false); !errors.Is(err, ErrContentUnchanged) {
 		t.Fatalf("err = %v, want ErrContentUnchanged", err)
 	}
 	// 内容没变的草稿同样被消费：无可发布之物，留着只会卡住发布动作直到过期
@@ -137,15 +137,94 @@ func TestPublishFlow(t *testing.T) {
 	if err := d.SetDraftReady(draftID2, "sha-2", "arch-2", manifest, `[]`, 3, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PublishDraft(draftID2, "team", nowMs()); err != nil {
+	if err := d.PublishDraft(draftID2, "team", nowMs(), false); err != nil {
 		t.Fatal(err)
 	}
 	shares, err = d.ListSharesForUser(alice.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if shares[0].CurrentVersion != 2 {
-		t.Fatalf("version = %d, want 2", shares[0].CurrentVersion)
+	// 列表行带当前版本的内容指纹：网页靠它判断本机内容是不是已经发过
+	if shares[0].CurrentVersion != 2 || shares[0].ContentSHA != "sha-2" {
+		t.Fatalf("share = %+v, want version 2 with its content sha", shares[0])
+	}
+}
+
+// 同名但内容不同的另一份，走「开启分享」（草稿不带 shareId）发出来：发布者
+// 已经分享过这个名字，直接发会把它当成新版本、替换掉正在用的内容。要先确认
+// （ErrNameInUse，草稿留着）；确认后作为那个分享的新版本发布。明确点「发布
+// 新版本」的草稿带着 shareId，不需要再确认（TestPublishFlow）。
+func TestPublishSameNameDifferentContentNeedsConfirm(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	devID := seedCatalog(t, d, alice.ID, "sess-a", "dev1", true, "k1", "demo", "sha-1")
+	manifest := `{"name":"demo","files":[{"path":"SKILL.md","sha256":"abc","size":3,"executable":false}]}`
+	_, draftID, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDraftReady(draftID, "sha-1", "arch-1", manifest, `[]`, 3, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PublishDraft(draftID, "team", nowMs(), false); err != nil {
+		t.Fatal(err)
+	}
+
+	// 设备上还有一份同名、内容不同的 demo，用户点的是「开启分享」
+	if err := d.ReplaceCatalog(devID, []CatalogRow{
+		{Kind: share.KindSkill, ItemKey: "k1", Name: "demo", ContentSHA: "sha-1", Meta: `{"description":"d"}`},
+		{Kind: share.KindSkill, ItemKey: "k2", Name: "demo", ContentSHA: "sha-2", Meta: `{"description":"d"}`},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, draft2, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k2")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.SetDraftReady(draft2, "sha-2", "arch-2", manifest, `[]`, 3, 1); err != nil {
+		t.Fatal(err)
+	}
+	if err := d.PublishDraft(draft2, "team", nowMs(), false); !errors.Is(err, ErrNameInUse) {
+		t.Fatalf("err = %v, want ErrNameInUse", err)
+	}
+	// 没确认：分享还是 v1，草稿留着等确认
+	shares, err := d.ListSharesForUser(alice.ID)
+	if err != nil || len(shares) != 1 || shares[0].CurrentVersion != 1 {
+		t.Fatalf("shares = %+v err=%v, want v1 untouched", shares, err)
+	}
+	if _, err := d.GetDraft(draft2); err != nil {
+		t.Fatalf("待确认的草稿不该被消费：%v", err)
+	}
+
+	// 确认 → 同一个分享的新版本，不是另一个同名分享
+	if err := d.PublishDraft(draft2, "team", nowMs(), true); err != nil {
+		t.Fatal(err)
+	}
+	shares, err = d.ListSharesForUser(alice.ID)
+	if err != nil || len(shares) != 1 || shares[0].CurrentVersion != 2 || shares[0].ContentSHA != "sha-2" {
+		t.Fatalf("shares = %+v err=%v, want one share at v2", shares, err)
+	}
+}
+
+// 进不了清单的条目（带着原因、没有内容指纹）不能发起发布：它没有可打包的内容。
+func TestPrepareRejectsProblemItem(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	dev, err := d.UpsertDevice(alice.ID, "sess-a", DeviceUpsert{
+		Name: "dev1", Platform: "windows", Version: "t",
+		Agents: []string{"claude", "codex"}, CatalogEnabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := d.ReplaceCatalog(dev.ID, []CatalogRow{{
+		Kind: share.KindSkill, ItemKey: "k-bad", Name: "with-link", ContentSHA: "",
+		Meta: `{"problem":"sub：skill 目录里有链接，无法分享"}`,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := d.CreatePrepareJob(alice.ID, dev.ID, "", share.KindSkill, "k-bad"); !errors.Is(err, ErrCatalogMismatch) {
+		t.Fatalf("err = %v, want ErrCatalogMismatch", err)
 	}
 }
 
@@ -161,7 +240,7 @@ func TestListSharesVisibility(t *testing.T) {
 	if err := d.SetDraftReady(draftID, "sha-1", "arch-1", `{"name":"demo","files":[]}`, `[]`, 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PublishDraft(draftID, "team", nowMs()); err != nil {
+	if err := d.PublishDraft(draftID, "team", nowMs(), false); err != nil {
 		t.Fatal(err)
 	}
 
@@ -243,7 +322,7 @@ func TestListSharesVisibility(t *testing.T) {
 	if err := d.SetDraftReady(draftPriv, "sha-priv", "arch-priv", `{"name":"privitem","files":[]}`, `[]`, 0, 1); err != nil {
 		t.Fatal(err)
 	}
-	if err := d.PublishDraft(draftPriv, "private", nowMs()); err != nil {
+	if err := d.PublishDraft(draftPriv, "private", nowMs(), false); err != nil {
 		t.Fatal(err)
 	}
 

@@ -180,6 +180,9 @@ type ShareRow struct {
 	Visibility     string `json:"visibility"`
 	Shared         bool   `json:"shared"`
 	CurrentVersion int    `json:"currentVersion"`
+	// ContentSHA 是当前版本的内容指纹：网页靠它判断设备上这一份是不是已经发过
+	// （一致 = 已是最新，不一致 = 可以发新版本）。还没有已发布的版本时为空。
+	ContentSHA string `json:"contentSha,omitempty"`
 	CreatedAt      int64  `json:"createdAt"`
 	UpdatedAt      int64  `json:"updatedAt"`
 }

@@ -14,6 +14,13 @@ import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { api, apiPost, ApiError, fetchMe, type SessionUser } from "../api";
 import { formatRelativeTime } from "../lib/format";
+import {
+  AGENT_LABEL,
+  TRANSPORT_LABEL,
+  catalogAction,
+  clashWhere,
+  describeShareError,
+} from "../lib/shares";
 import type {
   CatalogDeviceRef,
   CatalogEntry,
@@ -35,7 +42,8 @@ interface CatalogRow {
   entry: CatalogEntry;
 }
 
-const OFFLINE_MS = 3 * 60 * 1000; // 分享循环每 60s 取一次指令，3 分钟没动静算离线
+// 设备取指令是等待式的（空闲时约每 20 秒 touch 一次），3 分钟没动静算离线
+const OFFLINE_MS = 3 * 60 * 1000;
 
 // 安装状态徽标（§9 七态）。多台设备时按"最需要处理"的排前：缺密钥/冲突/
 // 已修改/被移除优先于已装；ok 比对当前版本给"有新版本/已是最新"。
@@ -58,40 +66,6 @@ const BADGE_CLASS: Record<string, string> = {
   冲突: "border-red-900 bg-red-950/60 text-red-300",
   部分安装: "border-amber-800 bg-amber-950/60 text-amber-300",
   已被移除: "border-red-900 bg-red-950/60 text-red-300",
-};
-
-// 25 家（与 internal/agentcfg/agents.go 的 ID/Name 同名）。未列出的 id 原样显示。
-const AGENT_LABEL: Record<string, string> = {
-  agy: "Antigravity",
-  claude: "Claude Code",
-  "claude-internal": "Claude Code (internal)",
-  codebuddy: "CodeBuddy",
-  codex: "Codex",
-  "codex-internal": "Codex (internal)",
-  copilot: "GitHub Copilot CLI",
-  cursor: "Cursor",
-  dsh: "DeepSeek Harness",
-  hermes: "Hermes",
-  joycode: "JoyCode",
-  kiro: "Kiro",
-  muse: "Muse",
-  omp: "Oh-My-Pi",
-  openclaw: "OpenClaw",
-  opencode: "OpenCode",
-  pi: "Pi",
-  qoder: "Qoder",
-  "qoder-cn": "Qoder (CN)",
-  tclaude: "tclaude",
-  tcodex: "tcodex",
-  trae: "Trae",
-  "trae-cn": "Trae (CN)",
-  workbuddy: "WorkBuddy",
-  zcode: "ZCode",
-};
-const TRANSPORT_LABEL: Record<string, string> = {
-  stdio: "本地进程",
-  http: "HTTP",
-  sse: "SSE",
 };
 
 function KindBadge({ kind }: { kind: string }) {
@@ -131,28 +105,11 @@ function TabButton({
   );
 }
 
-// 把操作失败的错误码翻成可读文案（未知码原样透出，便于排查）。映射对齐
-// internal/api/share_handlers.go 的 writeDBErr。
+// 把操作失败的错误翻成可读文案。错误码的翻译表在 lib/shares.ts（有测试）；
+// 这里只负责从 ApiError 里取出码，非接口错误原样给消息。
 function describeActionError(err: unknown): string {
-  if (!(err instanceof ApiError)) {
-    return err instanceof Error ? err.message : "操作失败";
-  }
-  switch (err.code) {
-    case "catalog_mismatch":
-      return "设备上的条目已改名或移除，请刷新后重试";
-    case "draft_not_ready":
-      return "草稿还没打包完成（设备尚未上传内容），稍等片刻再试";
-    case "content_unchanged":
-      return "内容与当前版本相同，没有可发布的变化";
-    case "bad_visibility":
-      return "可见性取值非法";
-    case "not_found":
-      return "对象不存在（可能已被删除、发布或移除）";
-    case "not_allowed":
-      return "没有权限执行这个操作";
-    default:
-      return `操作失败（${err.code}）`;
-  }
+  if (err instanceof ApiError) return describeShareError(err.code);
+  return err instanceof Error ? err.message : "操作失败";
 }
 
 // secrets 落库是 JSON 数组串；解析失败原样兜底成单元素，不让确认卡崩掉。
@@ -167,17 +124,23 @@ function parseSecrets(s: string | undefined): string[] {
 }
 
 // DraftCard 是单条草稿：打包中只展示，失败给出原因，就绪后选可见性发布或放弃。
+// 发布时服务端可能要求确认「同名替换」（发布者已经分享过这个名字）：
+// askReplace 打开后给出说明与确认按钮，确认带着 replace 重发。
 function DraftCard({
   draft,
   device,
+  existing,
+  askReplace,
   busy,
   onPublish,
   onDiscard,
 }: {
   draft: DraftRow;
   device: string;
+  existing?: ShareRow; // 发布者已有的同名分享（有的话）
+  askReplace: boolean;
   busy: boolean;
-  onPublish: (d: DraftRow, visibility: string) => void;
+  onPublish: (d: DraftRow, visibility: string, replace?: boolean) => void;
   onDiscard: (d: DraftRow) => void;
 }) {
   const [visibility, setVisibility] = useState("team");
@@ -198,6 +161,20 @@ function DraftCard({
       {draft.state === "ready" && parseSecrets(draft.secrets).length > 0 && (
         <p className="mt-1 text-xs text-amber-400">
           需要录入的密钥槽：{parseSecrets(draft.secrets).join("、")}
+        </p>
+      )}
+      {draft.state === "ready" && askReplace && (
+        <p className="mt-2 text-xs text-amber-400">
+          你已经分享过「{draft.name}」
+          {existing ? `（当前 v${existing.currentVersion}）` : ""}。继续会把它替换成新版本
+          {existing ? ` v${existing.currentVersion + 1}` : ""}，原来那份内容就不再是当前版本。
+          <button
+            onClick={() => onPublish(draft, visibility, true)}
+            disabled={busy}
+            className="ml-2 font-medium text-emerald-400 hover:text-emerald-300 disabled:opacity-40"
+          >
+            替换为新版本
+          </button>
         </p>
       )}
       {draft.state !== "pending" && (
@@ -249,6 +226,8 @@ export default function Shares() {
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [importTarget, setImportTarget] = useState<ShareRow | null>(null);
+  // 等用户确认「同名替换」的草稿 id：服务端回了 409 name_in_use 的那份。
+  const [replaceAsk, setReplaceAsk] = useState<string | null>(null);
   // agent id → 证据级别（/api/agents 的 skillsTier/mcpTier）：assumed 的通道在
   // 设备行上带一个「≈」，提示路径是推断的、未在真机验证。
   const [agentTiers, setAgentTiers] = useState<Record<string, string>>({});
@@ -275,32 +254,31 @@ export default function Shares() {
 
   // 四个接口走 react-query：数据与错误状态都从查询缓存派生；mutation 后的
   // reload() 只做失效（invalidate 不看 staleTime，活动查询立即重取）。
-  // 草稿打包要等设备的 60s 取指令循环：存在 pending 草稿时每 8s 轮询（原
-  // setInterval 的节奏；refetchIntervalInBackground 默认 false，窗口隐藏时
-  // 自动暂停，也不会像裸 setInterval 那样在请求变慢时叠加）。全部非 pending
-  // 时轮询自动停。
+  // 设备取指令是等待式的（library.PollWait）：网页点了分享之后一两秒内设备就
+  // 开始打包，所以存在 pending 草稿时每 4s 轮询一次（refetchIntervalInBackground
+  // 默认 false，窗口隐藏时自动暂停）。全部非 pending 时轮询自动停。
   const draftsQ = useQuery({
     queryKey: ["shares-drafts"],
     queryFn: () => api<{ drafts: DraftRow[] }>("/api/shares/drafts"),
     refetchInterval: (q) =>
-      (q.state.data?.drafts ?? []).some((d) => d.state === "pending") ? 8000 : false,
+      (q.state.data?.drafts ?? []).some((d) => d.state === "pending") ? 4000 : false,
   });
   const hasPendingDrafts = (draftsQ.data?.drafts ?? []).some((d) => d.state === "pending");
   const catalogQ = useQuery({
     queryKey: ["shares-catalog"],
     queryFn: () => api<CatalogView>("/api/shares/catalog"),
-    refetchInterval: hasPendingDrafts ? 8000 : false,
+    refetchInterval: hasPendingDrafts ? 4000 : false,
   });
   const devicesQ = useQuery({
     queryKey: ["shares-devices"],
     queryFn: () => api<{ devices: Device[] }>("/api/devices"),
-    refetchInterval: hasPendingDrafts ? 8000 : false,
+    refetchInterval: hasPendingDrafts ? 4000 : false,
   });
   const sharesQ = useQuery({
     queryKey: ["shares"],
     queryFn: () =>
       api<{ shares: ShareRow[]; installs?: Record<string, InstallStatus[]> }>("/api/shares"),
-    refetchInterval: hasPendingDrafts ? 8000 : false,
+    refetchInterval: hasPendingDrafts ? 4000 : false,
   });
 
   const view = catalogQ.data ?? null;
@@ -358,7 +336,10 @@ export default function Shares() {
   }
 
   function rowKey(row: CatalogRow): string {
-    return `${row.kind}:${row.entry.contentSha}:${row.entry.name}`;
+    // 进不了清单的条目没有内容指纹，同一台设备上可能有好几个同名的：用设备上
+    // 的位置区分。
+    const where = row.entry.problem ? `:${row.entry.devices[0]?.itemKey ?? ""}` : "";
+    return `${row.kind}:${row.entry.contentSha}:${row.entry.name}${where}`;
   }
 
   // 清单行的小字：skill 是文件数，MCP 是传输方式与命令；已发布的带上版本号。
@@ -377,7 +358,9 @@ export default function Shares() {
     return [base, ...extra].filter(Boolean).join(" · ");
   }
 
-  async function toggleShare(row: CatalogRow) {
+  // shareId 有值是「发布新版本」：服务端据此认定这份草稿属于那个分享。不带
+  // 就是开启分享（新分享的草稿）。
+  async function toggleShare(row: CatalogRow, shareId?: string) {
     const ref: CatalogDeviceRef | undefined = row.entry.devices[0];
     if (!ref) return;
     const key = rowKey(row);
@@ -386,10 +369,17 @@ export default function Shares() {
       // 幂等：同设备同条目的进行中草稿会被复用，重复点击无副作用。
       await api("/api/shares/prepare", {
         method: "POST",
-        body: JSON.stringify({ kind: row.kind, deviceId: ref.deviceId, itemKey: ref.itemKey }),
+        body: JSON.stringify({
+          kind: row.kind,
+          deviceId: ref.deviceId,
+          itemKey: ref.itemKey,
+          ...(shareId ? { shareId } : {}),
+        }),
       });
       setActionError(null);
-      setTimeout(reload, 1500); // 给设备留一轮取指令 + 上传草稿的时间
+      // 给设备留取指令 + 上传草稿的时间（等待式取指令下是秒级；还没就绪的草稿
+      // 由上面的轮询接住）。
+      setTimeout(reload, 1500);
     } catch (err) {
       setActionError(describeActionError(err));
     } finally {
@@ -413,17 +403,25 @@ export default function Shares() {
     }
   }
 
-  async function publishDraft(d: DraftRow, visibility: string) {
+  // replace 是对「同名替换」的确认（服务端 409 name_in_use 之后用户点的）。
+  async function publishDraft(d: DraftRow, visibility: string, replace = false) {
     setBusyItem(d.id);
     try {
       await api(`/api/shares/drafts/${d.id}/publish`, {
         method: "POST",
-        body: JSON.stringify({ visibility }),
+        body: JSON.stringify({ visibility, replace }),
       });
       setActionError(null);
+      setReplaceAsk(null);
       setTimeout(reload, 500);
     } catch (err) {
-      setActionError(describeActionError(err));
+      if (err instanceof ApiError && err.code === "name_in_use") {
+        // 不是失败：草稿还在，等用户在草稿卡上确认
+        setReplaceAsk(d.id);
+        setActionError(null);
+      } else {
+        setActionError(describeActionError(err));
+      }
     } finally {
       setBusyItem(null);
     }
@@ -491,6 +489,8 @@ export default function Shares() {
                   key={d.id}
                   draft={d}
                   device={deviceName(d.deviceId)}
+                  existing={myShares.find((s) => s.kind === d.kind && s.name === d.name)}
+                  askReplace={replaceAsk === d.id}
                   busy={busyItem === d.id}
                   onPublish={publishDraft}
                   onDiscard={discardDraft}
@@ -535,7 +535,33 @@ export default function Shares() {
                   const published = myShares.find(
                     (s) => s.kind === row.kind && s.name === e.name,
                   );
-                  const blocked = !e.validName || e.nameClash;
+                  const action = catalogAction(e, row.kind, myShares);
+                  const busy = busyItem === rowKey(row);
+                  if (action.type === "blocked" && action.reason === "problem") {
+                    // 进不了清单的条目：只有名字、位置和原因，没有任何动作。
+                    return (
+                      <div
+                        key={rowKey(row)}
+                        className="flex items-center gap-3 rounded-lg border border-zinc-800/60 px-3 py-2"
+                        title={e.problem}
+                      >
+                        <KindBadge kind={row.kind} />
+                        <div className="min-w-0 flex-1">
+                          <div className="truncate text-sm text-zinc-400">{e.name}</div>
+                          <div className="truncate text-xs text-zinc-600">
+                            {clashWhere(row.kind, e)}
+                          </div>
+                          <div className="truncate text-xs text-amber-500/80">
+                            进不了清单：{e.problem}
+                          </div>
+                        </div>
+                      </div>
+                    );
+                  }
+                  // 「同名但内容不同」不拦截：点哪一行就是在选哪一份，提示里
+                  // 写明这一份在哪；真要撞上已发布的同名分享，发布时会要确认。
+                  // 拦下来的只有名字用不了的。
+                  const blocked = action.type === "blocked";
                   return (
                     <div
                       key={rowKey(row)}
@@ -553,8 +579,12 @@ export default function Shares() {
                           </div>
                         )}
                         {e.nameClash && (
-                          <div className="text-xs text-amber-400">
-                            本机另有同名而内容不同的条目，先在本机改名
+                          <div
+                            className="truncate text-xs text-amber-400"
+                            title={clashWhere(row.kind, e)}
+                          >
+                            本机另有同名但内容不同的条目，这里分享的是：
+                            {clashWhere(row.kind, e) || "当前这一行"}
                           </div>
                         )}
                         {row.kind === "mcp" && e.hasLeftover && (
@@ -562,26 +592,49 @@ export default function Shares() {
                             有像密钥、却无法自动处理的值
                           </div>
                         )}
+                        {row.kind === "mcp" && e.localOnly && (
+                          <div className="text-xs text-amber-400">
+                            仅本机可用：地址是本机回环地址，或命令是这台机器上的路径，装到别的设备上不能用
+                          </div>
+                        )}
                       </div>
-                      {published ? (
-                        <label className="flex shrink-0 items-center gap-2 text-xs text-zinc-400">
-                          共享
-                          <input
-                            type="checkbox"
-                            checked={published.shared}
-                            onChange={(ev) => setShared(published, ev.target.checked)}
-                            className="h-4 w-4"
-                          />
-                        </label>
-                      ) : (
+                      {blocked || action.type === "share" ? (
                         <button
                           onClick={() => toggleShare(row)}
-                          disabled={busyItem === rowKey(row) || blocked}
+                          disabled={busy || blocked}
                           title={blocked ? "先解决名字问题才能分享" : undefined}
                           className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500 hover:text-zinc-100 disabled:opacity-40"
                         >
-                          {busyItem === rowKey(row) ? "处理中…" : "开启分享"}
+                          {busy ? "处理中…" : "开启分享"}
                         </button>
+                      ) : (
+                        <div className="flex shrink-0 items-center gap-3">
+                          <label className="flex items-center gap-2 text-xs text-zinc-400">
+                            共享
+                            <input
+                              type="checkbox"
+                              checked={published?.shared ?? false}
+                              onChange={(ev) => published && setShared(published, ev.target.checked)}
+                              className="h-4 w-4"
+                            />
+                          </label>
+                          {action.type === "publish" ? (
+                            // 设备上的内容与已发布的当前版本不同：打包成新版本，
+                            // 仍要在草稿卡里确认才发布。
+                            <button
+                              onClick={() => toggleShare(row, action.shareId)}
+                              disabled={busy}
+                              title="设备上的内容与已发布的版本不同，打包成新版本"
+                              className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500 hover:text-zinc-100 disabled:opacity-40"
+                            >
+                              {busy ? "处理中…" : "发布新版本"}
+                            </button>
+                          ) : (
+                            <span className="text-xs text-zinc-500">
+                              已是最新 v{published?.currentVersion}
+                            </span>
+                          )}
+                        </div>
                       )}
                     </div>
                   );
@@ -908,6 +961,12 @@ function ImportDialog({
                   <div className="mt-1 text-xs text-amber-400">
                     密钥：{ver.secrets.join("、")}
                     （安装时需要本机录入，网页上永远看不到值）
+                  </div>
+                )}
+                {ver?.localOnly && (
+                  <div className="mt-2 text-xs text-amber-300">
+                    仅发布者的机器可用：地址是本机回环地址，或命令是那台机器上的路径。
+                    导入到别的设备上大概率不能用。
                   </div>
                 )}
               </div>

@@ -218,8 +218,8 @@ func TestReplaceCatalog(t *testing.T) {
 		}
 		return dev
 	}
-	a := must(d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a"}))
-	b := must(d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "b"}))
+	a := must(d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a", CatalogEnabled: true}))
+	b := must(d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "b", CatalogEnabled: true}))
 	c := must(d.UpsertDevice(bob.ID, createSession(t, d, bob.ID), DeviceUpsert{Name: "c"}))
 
 	rows := []CatalogRow{
@@ -237,7 +237,7 @@ func TestReplaceCatalog(t *testing.T) {
 	}
 
 	// 只有 alice 的设备；a 有两行，b 有一行。
-	entries, err := d.ListCatalogForUser(alice.ID)
+	entries, err := d.ListCatalogMerged(alice.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -278,16 +278,17 @@ func TestReplaceCatalog(t *testing.T) {
 	}
 }
 
-// ListCatalogForUser 的返回顺序必须是 (kind, name, content_sha, device_id) 的
-// 字典序——这是 S2 跨设备归并算法依赖的契约，这里钉死。
-func TestListCatalogForUserOrderedByKindNameSHADevice(t *testing.T) {
+// ListCatalogMerged 的返回顺序必须是 (kind, name, content_sha, device_id,
+// item_key) 的字典序——这是跨设备归并算法依赖的契约，这里钉死。只列开着
+// 清单上报的设备（F9）。
+func TestListCatalogMergedOrderedByKindNameSHADevice(t *testing.T) {
 	d := openShareTestDB(t)
 	alice := createShareUser(t, d, "alice")
-	a1, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a1"})
+	a1, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a1", CatalogEnabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
-	a2, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a2"})
+	a2, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{Name: "a2", CatalogEnabled: true})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -306,7 +307,7 @@ func TestListCatalogForUserOrderedByKindNameSHADevice(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	entries, err := d.ListCatalogForUser(alice.ID)
+	entries, err := d.ListCatalogMerged(alice.ID)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -328,7 +329,7 @@ func TestListCatalogForUserOrderedByKindNameSHADevice(t *testing.T) {
 	for i, w := range want {
 		e := entries[i]
 		if e.Kind != w.Kind || e.Name != w.Name || e.ContentSHA != w.ContentSHA || e.DeviceID != w.DeviceID {
-			t.Errorf("第 %d 项 = (%s,%s,%s,%s), want (%s,%s,%s,%s)；ORDER BY kind, name, content_sha, device_id",
+			t.Errorf("第 %d 项 = (%s,%s,%s,%s), want (%s,%s,%s,%s)；ORDER BY kind, name, content_sha, device_id, item_key",
 				i+1, e.Kind, e.Name, e.ContentSHA, e.DeviceID, w.Kind, w.Name, w.ContentSHA, w.DeviceID)
 		}
 	}
@@ -436,5 +437,34 @@ func TestListPendingJobsItemKey(t *testing.T) {
 	}
 	if after[0].DraftKind != "" {
 		t.Fatalf("丢弃草稿后 DraftKind = %q; want 空串", after[0].DraftKind)
+	}
+}
+
+// HasPendingJob 是等待式取指令的轮询探针：有待取的指令为真，回报之后为假；
+// 只看这一台设备的。
+func TestHasPendingJob(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	devID := seedCatalog(t, d, alice.ID, "sess-a", "dev1", true, "k1", "demo", "sha-1")
+	otherID := seedCatalog(t, d, alice.ID, "sess-b", "dev2", true, "k1", "demo", "sha-1")
+
+	if pending, err := d.HasPendingJob(devID); err != nil || pending {
+		t.Fatalf("没有指令时 = %v, %v", pending, err)
+	}
+	jobID, _, err := d.CreatePrepareJob(alice.ID, devID, "", share.KindSkill, "k1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := d.HasPendingJob(devID); err != nil || !pending {
+		t.Fatalf("有指令时 = %v, %v", pending, err)
+	}
+	if pending, err := d.HasPendingJob(otherID); err != nil || pending {
+		t.Fatalf("别的设备的指令不该算进来：%v, %v", pending, err)
+	}
+	if err := d.SetJobResult(jobID, "failed", "x"); err != nil {
+		t.Fatal(err)
+	}
+	if pending, err := d.HasPendingJob(devID); err != nil || pending {
+		t.Fatalf("回报之后 = %v, %v", pending, err)
 	}
 }

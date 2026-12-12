@@ -275,7 +275,7 @@ try {
   // server.json 的组合）也可能是发行包内置默认地址——**它指向哪台服务端不能假设**，
   // 所以后面一步必须把地址显式改成测试服务端再提交。
   await step("登录页", async () => {
-    await waitFor(cdp, `${READY} && location.pathname === "/login"`, "登录页");
+    await waitFor(cdp, `${READY} && location.pathname === "/login" && !!document.querySelector('label[for="server"]')`, "登录页");
     await injectHelpers(cdp);
     const s = await cdp.eval<{ shell: string; hasServer: boolean; hostAttr: string }>(`({
       shell: document.documentElement.dataset.lumenShell ?? "",
@@ -331,7 +331,7 @@ try {
   // 5) 会话详情：点第一行进详情，消息流渲染。
   await step("会话详情", async () => {
     assert(await cdp.eval<boolean>(`window.__e2e.clickContaining("a", "gpt-5.2-codex")`), "点不到会话行");
-    await waitFor(cdp, `${READY} && location.pathname.startsWith("/t/") && !document.body.innerText.includes("加载中")`, "详情页");
+    await waitFor(cdp, `${READY} && location.pathname.startsWith("/t/") && document.body.innerText.length > 400`, "详情页");
     await injectHelpers(cdp);
     const s = await cdp.eval<{ text: string; commit: string }>(`({
       text: document.body.innerText,
@@ -431,7 +431,7 @@ try {
     await cdp.shot("08-task-drawer");
     // 跳到详情页（抽屉顶部的「在详情页打开」链接）
     assert(await cdp.eval<boolean>(`(() => { const a = document.querySelector('a[title="在详情页打开"]'); if (!a) return false; a.click(); return true; })()`), "点不到详情页链接");
-    await waitFor(cdp, `${READY} && location.pathname.startsWith("/tasks/") && !document.body.innerText.includes("加载中")`, "任务详情页");
+    await waitFor(cdp, `${READY} && location.pathname.startsWith("/tasks/") && document.body.innerText.includes("T-1")`, "任务详情页");
     await injectHelpers(cdp);
   }, cdp);
 
@@ -690,6 +690,8 @@ try {
     await injectHelpers(cdp);
     assert((await cdp.eval<string>("window.__e2eFirstTheme")) === "light", "重载后首帧应已是亮色（壳预挂 .light）");
     assert(await cdp.eval<boolean>(`document.documentElement.classList.contains("light")`), "重载后应仍是亮色");
+    // 路由懒加载 + 页面自己在加载期不渲染顶栏：等主题按钮回来再点，不能假定重载完就有。
+    await waitFor(cdp, `Array.from(document.querySelectorAll("button")).some((b) => b.textContent.trim() === "🌙")`, "主题按钮回来");
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "🌙")`), "点不到主题按钮");
     await waitFor(cdp, `!document.documentElement.classList.contains("light")`, "切回深色");
     await waitFor(cdp, persistedIs("dark"), "壳记住 dark");
@@ -704,7 +706,7 @@ try {
     await waitFor(cdp, `Array.from(document.querySelectorAll("button")).some((b) => b.textContent.trim() === "确认退出？")`, "确认态");
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认退出？")`), "点不到确认退出");
     // 停止采集可能要一两秒：等壳跳登录页（上限 30s，对应 watcher.Stop 的 20s）。
-    await waitFor(cdp, `${READY} && location.pathname === "/login"`, "退出后的登录页", 30_000);
+    await waitFor(cdp, `${READY} && location.pathname === "/login" && !!document.querySelector('label[for="server"]')`, "退出后的登录页", 30_000);
     await injectHelpers(cdp);
     const me = await cdp.eval<number>(`window.__e2e.api("/api/me")`);
     assert(me === 401, `退出后 /api/me 应 401，得到 ${me}`);
@@ -757,7 +759,7 @@ try {
   await step("成员退出与页面健康", async () => {
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "退出")`), "点不到退出");
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认退出？")`), "点不到确认退出");
-    await waitFor(cdp, `${READY} && location.pathname === "/login"`, "回到登录页", 30_000);
+    await waitFor(cdp, `${READY} && location.pathname === "/login" && !!document.querySelector('label[for="server"]')`, "回到登录页", 30_000);
     assert(cdp.exceptions.length === 0, `页面异常：\n${cdp.exceptions.join("\n")}`);
     await cdp.shot("15-member-out");
   }, cdp);

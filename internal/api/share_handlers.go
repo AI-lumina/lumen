@@ -337,7 +337,10 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	entries, err := s.DB.ListCatalogForUser(user.ID)
+	// 关了清单上报的设备不再上传，库里留着的是它上次的快照：归并视图不列
+	// （F9）。清单行按 (kind, name, 指纹, 设备, 位置) 排好回来，归并的先后
+	// 就此确定（G6）。
+	entries, err := s.DB.ListCatalogMerged(user.ID)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -532,6 +535,8 @@ func writeDBErr(w http.ResponseWriter, err error) {
 		writeErr(w, 400, "bad_request")
 	case errors.Is(err, db.ErrContentUnchanged):
 		writeErr(w, 409, "content_unchanged")
+	case errors.Is(err, db.ErrNameInUse):
+		writeErr(w, 409, "name_in_use")
 	case errors.Is(err, db.ErrCatalogMismatch):
 		writeErr(w, 409, "catalog_mismatch")
 	case errors.Is(err, db.ErrDraftNotReady):
@@ -768,6 +773,10 @@ func (s *Server) handleDraftPublish(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var in struct {
 		Visibility string `json:"visibility"`
+		// Replace 是对「同名替换」的确认：草稿不带 shareId、发布者却已分享过同名
+		// 且内容不同的一份时，发布等于把它换成新版本，要先得到 409 name_in_use
+		// 再带着 replace 重发。
+		Replace bool `json:"replace"`
 	}
 	// 解码失败与显式空串同路：body 缺省、显式 "" 都取缺省 team（主设计 §7.4）。
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -785,7 +794,7 @@ func (s *Server) handleDraftPublish(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "not_allowed")
 		return
 	}
-	if err := s.DB.PublishDraft(draftID, in.Visibility, time.Now().UnixMilli()); err != nil {
+	if err := s.DB.PublishDraft(draftID, in.Visibility, time.Now().UnixMilli(), in.Replace); err != nil {
 		writeDBErr(w, err)
 		return
 	}

@@ -195,7 +195,7 @@ async function main(): Promise<void> {
 
   // 1) 登录页：未登录 → 任何页面都会被带到这里；壳里多一栏服务器地址。
   await step("登录页", async () => {
-    await waitFor(cdp, `${READY} && location.pathname === "/login"`, "登录页");
+    await waitFor(cdp, `${READY} && location.pathname === "/login" && !!document.querySelector('label[for="server"]')`, "登录页");
     await cdp.eval(HELPERS);
     const s = await cdp.eval<{ shell: string; host: string; hasServer: boolean; footer: string; path: string }>(`({
       shell: document.documentElement.dataset.lumenShell ?? "",
@@ -318,7 +318,7 @@ async function main(): Promise<void> {
     assert((await cdp.eval<number>(`window.__e2e.api("/api/me")`)) === 200, "第一下之后应仍是登录态");
     await cdp.shot("06-logout-armed");
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认退出？")`), "点不到「确认退出？」");
-    await waitFor(cdp, `${READY} && location.pathname === "/login"`, "退出后的登录页");
+    await waitFor(cdp, `${READY} && location.pathname === "/login" && !!document.querySelector('label[for="server"]')`, "退出后的登录页");
     await cdp.eval(HELPERS);
     const s = await cdp.eval<{ me: number; server: string }>(`(async () => ({
       me: await window.__e2e.api("/api/me"),

@@ -227,6 +227,8 @@ export interface CatalogEntry {
   command?: string; // mcp：可执行文件名
   secrets?: string[]; // mcp：需要录入的密钥槽名
   hasLeftover?: boolean; // mcp：有像密钥、却无法自动变成槽的值
+  localOnly?: boolean; // mcp：仅本机可用（回环地址，或命令是绝对路径）
+  problem?: string; // 进不了清单的原因（目录里有链接、超过体积上限……）；此时没有内容指纹
   devices: CatalogDeviceRef[];
 }
 
@@ -248,6 +250,7 @@ export interface ShareRow {
   visibility: string;
   shared: boolean;
   currentVersion: number;
+  contentSha?: string; // 当前版本的内容指纹；旧服务端不返回
   updatedAt: number;
 }
 
@@ -295,6 +298,7 @@ export interface ShareVersion {
   definition: string;
   secrets: string[];
   size: number;
+  localOnly?: boolean; // mcp：仅本机可用；导入确认框据此提醒
 }
 
 // ---- 协作：项目与任务（internal/task/types.go；协作设计 2026-12-03 §5.2/§12.6）----
