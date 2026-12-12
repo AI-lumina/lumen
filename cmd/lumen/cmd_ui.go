@@ -159,6 +159,14 @@ func cmdUi(args []string) error {
 		return nil
 	}
 
+	// 分离子进程没有控制台：代理失败、登录后拉起采集失败这些日志接到文件上，
+	// 否则全是不可见的 stderr（与 watch 的分离子进程同一处理）。
+	if *detachChild {
+		if f := redirectLogToStateDir(stateDir, "ui.log"); f != nil {
+			defer f.Close()
+		}
+	}
+
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 	// 打开客户端就保证采集在跑（已登录时）；未登录时登录成功会再调一次。

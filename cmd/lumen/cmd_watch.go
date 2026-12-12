@@ -51,6 +51,16 @@ func cmdWatch(args []string) error {
 		return nil
 	}
 
+	// 分离子进程没有控制台：尽早把日志接到文件上，后面登录态之类的启动失败
+	// 也才有迹可查。
+	if *detachChild {
+		if stateDir, err := watcher.StateDir(); err == nil {
+			if f := redirectLogToStateDir(stateDir, "watch.log"); f != nil {
+				defer f.Close()
+			}
+		}
+	}
+
 	host, token, err := client.LoadAuth()
 	if err != nil {
 		return errors.New("尚未登录，无法启动采集：请先运行 lumen login <服务器地址>（调试/CI 可改用 LUMEN_TOKEN 环境变量）")
@@ -59,22 +69,6 @@ func cmdWatch(args []string) error {
 	home, err := os.UserHomeDir()
 	if err != nil {
 		return errors.New("无法定位家目录：" + err.Error())
-	}
-
-	if *detachChild {
-		// 分离子进程没有控制台：错误日志落到文件（追加）。
-		stateDir, err := watcher.StateDir()
-		if err == nil {
-			logDir := filepath.Join(stateDir, "logs")
-			if os.MkdirAll(logDir, 0o755) == nil {
-				if f, ferr := os.OpenFile(filepath.Join(logDir, "watch.log"),
-					os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o644); ferr == nil {
-					defer f.Close()
-					os.Stdout = f
-					os.Stderr = f
-				}
-			}
-		}
 	}
 
 	cfg := watcher.Config{
