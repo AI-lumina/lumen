@@ -10,6 +10,7 @@
 // GET /api/shares/drafts（草稿确认卡）、GET /api/shares、GET /api/devices。
 
 import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
 import { api, apiPost, ApiError, fetchMe, type SessionUser } from "../api";
 import { formatRelativeTime } from "../lib/format";
@@ -245,24 +246,14 @@ export default function Shares() {
     initTab === "shared" || initTab === "devices" ? initTab : "mine",
   );
   const [me, setMe] = useState<SessionUser | null | undefined>(undefined);
-  const [view, setView] = useState<CatalogView | null>(null);
-  const [catalogFailed, setCatalogFailed] = useState(false);
-  const [devices, setDevices] = useState<Device[]>([]);
-  const [devicesFailed, setDevicesFailed] = useState(false);
-  const [shares, setShares] = useState<ShareRow[]>([]);
-  const [sharesFailed, setSharesFailed] = useState(false);
-  const [drafts, setDrafts] = useState<DraftRow[]>([]);
-  const [draftsFailed, setDraftsFailed] = useState(false);
-  // 任一查询报 endpoint_missing（服务端版本旧、缺接口）时置位：统一提示升级，
-  // 而不是各 tab 各自「刷新重试」。
-  const [oldServer, setOldServer] = useState(false);
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
-  const [installs, setInstalls] = useState<Record<string, InstallStatus[]>>({});
   const [importTarget, setImportTarget] = useState<ShareRow | null>(null);
   // agent id → 证据级别（/api/agents 的 skillsTier/mcpTier）：assumed 的通道在
   // 设备行上带一个「≈」，提示路径是推断的、未在真机验证。
   const [agentTiers, setAgentTiers] = useState<Record<string, string>>({});
+
+  const qc = useQueryClient();
 
   useEffect(() => {
     api<{ agents: { id: string; skillsTier: string; mcpTier: string }[] }>("/api/agents")
@@ -282,48 +273,57 @@ export default function Shares() {
       .catch(() => setMe(null));
   }, []);
 
-  function reload() {
-    const fail = (set: (v: boolean) => void) => (err: unknown) => {
-      set(true);
-      if (err instanceof ApiError && err.code === "endpoint_missing") setOldServer(true);
-    };
-    api<CatalogView>("/api/shares/catalog")
-      .then((v) => {
-        setView(v);
-        setCatalogFailed(false);
-      })
-      .catch(fail(setCatalogFailed));
-    api<{ devices: Device[] }>("/api/devices")
-      .then((r) => {
-        setDevices(r.devices ?? []);
-        setDevicesFailed(false);
-      })
-      .catch(fail(setDevicesFailed));
-    api<{ shares: ShareRow[]; installs?: Record<string, InstallStatus[]> }>("/api/shares")
-      .then((r) => {
-        setShares(r.shares ?? []);
-        setInstalls(r.installs ?? {});
-        setSharesFailed(false);
-      })
-      .catch(fail(setSharesFailed));
-    api<{ drafts: DraftRow[] }>("/api/shares/drafts")
-      .then((r) => {
-        setDrafts(r.drafts ?? []);
-        setDraftsFailed(false);
-      })
-      .catch(fail(setDraftsFailed));
-  }
-  useEffect(reload, []);
+  // 四个接口走 react-query：数据与错误状态都从查询缓存派生；mutation 后的
+  // reload() 只做失效（invalidate 不看 staleTime，活动查询立即重取）。
+  // 草稿打包要等设备的 60s 取指令循环：存在 pending 草稿时每 8s 轮询（原
+  // setInterval 的节奏；refetchIntervalInBackground 默认 false，窗口隐藏时
+  // 自动暂停，也不会像裸 setInterval 那样在请求变慢时叠加）。全部非 pending
+  // 时轮询自动停。
+  const draftsQ = useQuery({
+    queryKey: ["shares-drafts"],
+    queryFn: () => api<{ drafts: DraftRow[] }>("/api/shares/drafts"),
+    refetchInterval: (q) =>
+      (q.state.data?.drafts ?? []).some((d) => d.state === "pending") ? 8000 : false,
+  });
+  const hasPendingDrafts = (draftsQ.data?.drafts ?? []).some((d) => d.state === "pending");
+  const catalogQ = useQuery({
+    queryKey: ["shares-catalog"],
+    queryFn: () => api<CatalogView>("/api/shares/catalog"),
+    refetchInterval: hasPendingDrafts ? 8000 : false,
+  });
+  const devicesQ = useQuery({
+    queryKey: ["shares-devices"],
+    queryFn: () => api<{ devices: Device[] }>("/api/devices"),
+    refetchInterval: hasPendingDrafts ? 8000 : false,
+  });
+  const sharesQ = useQuery({
+    queryKey: ["shares"],
+    queryFn: () =>
+      api<{ shares: ShareRow[]; installs?: Record<string, InstallStatus[]> }>("/api/shares"),
+    refetchInterval: hasPendingDrafts ? 8000 : false,
+  });
 
-  // 打包中的草稿要等设备的 60s 取指令循环，单次 reload 很少赶上：存在
-  // pending 草稿时每 8s 轮询，reload 里的 setDrafts 换新数组会清理重建
-  // 本 effect，全部非 pending 时清掉。
-  useEffect(() => {
-    if (!drafts.some((d) => d.state === "pending")) return;
-    const t = setInterval(reload, 8000);
-    return () => clearInterval(t);
-    // reload 故意不进依赖：它只调 setState，重建 interval 靠 drafts 新数组触发。
-  }, [drafts]);
+  const view = catalogQ.data ?? null;
+  const devices = devicesQ.data?.devices ?? [];
+  const shares = sharesQ.data?.shares ?? [];
+  const installs = sharesQ.data?.installs ?? {};
+  const drafts = draftsQ.data?.drafts ?? [];
+  const catalogFailed = catalogQ.isError;
+  const devicesFailed = devicesQ.isError;
+  const sharesFailed = sharesQ.isError;
+  const draftsFailed = draftsQ.isError;
+  // 任一查询报 endpoint_missing（服务端版本旧、缺接口）时统一提示升级，
+  // 而不是各 tab 各自「刷新重试」。
+  const oldServer = [catalogQ.error, devicesQ.error, sharesQ.error, draftsQ.error].some(
+    (e) => e instanceof ApiError && e.code === "endpoint_missing",
+  );
+
+  function reload() {
+    void qc.invalidateQueries({ queryKey: ["shares-catalog"] });
+    void qc.invalidateQueries({ queryKey: ["shares-devices"] });
+    void qc.invalidateQueries({ queryKey: ["shares"] });
+    void qc.invalidateQueries({ queryKey: ["shares-drafts"] });
+  }
 
   const now = Date.now();
   const myShares = shares.filter((s) => s.ownerUsername === me?.username);

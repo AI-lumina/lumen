@@ -644,10 +644,12 @@ function SessionRow({
   onUnlink: () => void;
 }) {
   // 展开时才拉会话详情（懒加载，一次拉了就进缓存）。
+  // 与详情页共用 ["transcript", id]：同样是最重的查询，staleTime 对齐 60s。
   const q = useQuery({
     queryKey: ["transcript", link.transcriptId],
     queryFn: () => api<TranscriptDetail>(`/api/transcripts/${link.transcriptId}`),
     enabled: open,
+    staleTime: 60_000,
   });
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-900/60">

@@ -35,6 +35,8 @@ export default function Detail() {
     queryKey: ["transcript", id],
     queryFn: () => api<TranscriptDetail>(`/api/transcripts/${id}`),
     enabled: !!id,
+    // 全站最重的查询（整条会话，可达数 MB）：比全局 staleTime 更宽，来回切页不重复拉取。
+    staleTime: 60_000,
   });
   // 这条会话挂到了哪些任务。数据键与「关联任务」弹窗共用：弹窗里的改动会同步到这一行。
   const tasksQ = useQuery({
