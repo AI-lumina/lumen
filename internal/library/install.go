@@ -19,6 +19,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 
@@ -140,16 +141,19 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 			return "", "", err
 		}
 	}
-	// 步骤 3：逐落点冲突检查（共享目录只读，不参与）。同名条目不是 lumen 装的
-	// → 该落点跳过，其余落点照装（25 家后按部分成功处理）。
+	// 步骤 3：逐落点冲突检查（共享目录只读，不参与）。同名条目不是这个分享的
+	// → 该落点跳过，其余落点照装（25 家后按部分成功处理）。「不是这个分享的」
+	// 有两种：用户自己的内容；lumen 为另一个分享装的链接——后者也在 library
+	// 里，但那是别人的安装，不能借重装之名改指向。
 	dirAgents := map[string][]string{}
 	for _, a := range detected {
 		for _, dir := range s.cfg.Agents.OwnSkillsDirs(a) {
 			dirAgents[dir] = appendUnique(dirAgents[dir], a)
 		}
 	}
+	shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", shareID)
 	conflictDirs := map[string]bool{}
-	var conflicts []string
+	var conflicts, foreign []string
 	for dir := range dirAgents {
 		p := filepath.Join(dir, ver.Name)
 		_, err := os.Lstat(p)
@@ -159,13 +163,17 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 		if err != nil {
 			return "", "", err
 		}
-		if agentcfg.IsOurSkillLink(p, s.cfg.LibraryDir) {
+		if agentcfg.SkillLinkPointsInto(p, shareRoot) {
 			continue
 		}
 		conflictDirs[dir] = true
 		conflicts = append(conflicts, p)
+		if agentcfg.IsOurSkillLink(p, s.cfg.LibraryDir) {
+			foreign = append(foreign, p)
+		}
 	}
 	sort.Strings(conflicts)
+	sort.Strings(foreign)
 	// 幂等：同版本同内容已装、所有 detected agent 的链接都完好 → 直接成功。
 	if old != nil && old.Version == ver.Version && old.ContentSHA == ver.ContentSHA &&
 		old.State == "ok" && s.skillIntact(old) && sameAgentSet(old.Agents, detected) {
@@ -173,7 +181,7 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 	}
 	// 步骤 4：实体入库 + 各落点建链接。单个落点失败只记该落点，不撤回其他
 	// （部分成功；下一轮对账按 content_sha 相同再试）。
-	entity := filepath.Join(s.cfg.LibraryDir, "skills", shareID, fmt.Sprint(ver.Version))
+	entity := filepath.Join(shareRoot, fmt.Sprint(ver.Version))
 	if err := os.RemoveAll(entity); err != nil {
 		return "", "", err
 	}
@@ -192,7 +200,7 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 			failed = append(failed, agents...)
 			continue
 		}
-		if err := agentcfg.LinkSkill(dir, ver.Name, entity, s.cfg.LibraryDir); err != nil {
+		if err := agentcfg.LinkSkill(dir, ver.Name, entity); err != nil {
 			if errors.Is(err, agentcfg.ErrConflict) {
 				conflicts = append(conflicts, filepath.Join(dir, ver.Name))
 			}
@@ -210,12 +218,11 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 	if len(created) == 0 {
 		os.RemoveAll(entity)
 		if len(conflicts) > 0 {
-			return "conflict", "同名条目不是 lumen 装的：" + strings.Join(conflicts, "; "), nil
+			return "conflict", skillConflictDetail(conflicts, foreign), nil
 		}
 		return "failed", "没有可写的 skills 落点", nil
 	}
 	// 旧版本实体清理（library 内的递归删除）。
-	shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", shareID)
 	if entries, err := os.ReadDir(shareRoot); err == nil {
 		for _, e := range entries {
 			if e.Name() != fmt.Sprint(ver.Version) {
@@ -230,7 +237,7 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 		state = "partial"
 		var parts []string
 		if len(conflicts) > 0 {
-			parts = append(parts, "冲突："+strings.Join(conflicts, "; "))
+			parts = append(parts, "冲突："+skillConflictDetail(conflicts, foreign))
 		}
 		if len(failed) > 0 {
 			parts = append(parts, "未装："+strings.Join(uniqueStrings(failed), ", "))
@@ -249,22 +256,40 @@ func (s *Syncer) installFromContent(shareID string, ver *share.ShareVersion, arc
 	return state, detail, nil
 }
 
-// skillIntact 校验记账里的实体与链接都还在、链接仍指向 library（幂等判定）。
-// 检测到的 agent 集可能比记账时少（用户卸了 agent），语义按"各自仍是我们
-// 的链接且存在"判，不要求与本轮 detected 完全一致。
+// skillIntact 校验记账里的实体与链接都还在、链接仍指向这个分享（幂等判定）。
+// 检测到的 agent 集可能比记账时少（用户卸了 agent），语义按"各自仍是这个
+// 分享的链接且存在"判，不要求与本轮 detected 完全一致。链接被用户换了指向、
+// 或被别的同名分享占了，都不算在。
 func (s *Syncer) skillIntact(rec *InstallRecord) bool {
 	if fi, err := os.Stat(rec.EntityDir); err != nil || !fi.IsDir() {
 		return false
 	}
+	shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", rec.ShareID)
 	for _, p := range rec.LinkPaths {
-		if _, err := os.Lstat(p); err != nil {
-			return false
-		}
-		if !agentcfg.IsOurSkillLink(p, s.cfg.LibraryDir) {
+		if !agentcfg.SkillLinkPointsInto(p, shareRoot) {
 			return false
 		}
 	}
 	return true
+}
+
+// skillConflictDetail 把冲突落点按来源分开说：用户自己的内容，和 lumen 为
+// 另一个分享装的链接（foreign 是 conflicts 里属于后者的那部分）。
+func skillConflictDetail(conflicts, foreign []string) string {
+	var own []string
+	for _, p := range conflicts {
+		if !slices.Contains(foreign, p) {
+			own = append(own, p)
+		}
+	}
+	var parts []string
+	if len(own) > 0 {
+		parts = append(parts, "同名条目不是 lumen 装的："+strings.Join(own, "; "))
+	}
+	if len(foreign) > 0 {
+		parts = append(parts, "同名条目是 lumen 为另一个分享装的："+strings.Join(foreign, "; "))
+	}
+	return strings.Join(parts, "；")
 }
 
 // installMCP 实现 §7.6 的 MCP 四步的取输入段，落地交给 InstallMCPFromContent。

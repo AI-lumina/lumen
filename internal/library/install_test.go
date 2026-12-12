@@ -397,3 +397,40 @@ func TestInstallBadTargetKind(t *testing.T) {
 		t.Fatalf("detail = %s", detail)
 	}
 }
+
+// 两个不同的分享带同一个名字：后装的不能改掉先装的链接，按冲突回报（§7.6
+// 「不覆盖用户的东西」对别的分享同样成立）。修复前这里返回 ok，链接被悄悄
+// 改指向，先装的记账却还报正常。
+func TestInstallSkillConflictsWithOtherShareLink(t *testing.T) {
+	mux := http.NewServeMux()
+	serveSkillVersion(mux, "share-a", 1, map[string][]byte{"SKILL.md": []byte("---\ndescription: a\n---\n")})
+	serveSkillVersion(mux, "share-b", 1, map[string][]byte{"SKILL.md": []byte("---\ndescription: b\n---\n")})
+	f := newInstallFixture(t, mux)
+	ctx := context.Background()
+	if status, detail, err := f.s.runInstall(ctx, installJob("share-a", 1, "skill")); err != nil || status != "ok" {
+		t.Fatalf("install a: status=%s detail=%s err=%v", status, detail, err)
+	}
+
+	status, detail, err := f.s.runInstall(ctx, installJob("share-b", 1, "skill"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if status != "conflict" || !strings.Contains(detail, "s3demo") {
+		t.Fatalf("install b: status=%s detail=%q; want conflict", status, detail)
+	}
+	recA, _ := f.s.cfg.Ledger.Get("share-a")
+	if recA == nil {
+		t.Fatal("install a did not record")
+	}
+	for _, p := range recA.LinkPaths {
+		if !agentcfg.SkillLinkPointsInto(p, filepath.Dir(recA.EntityDir)) {
+			t.Errorf("share-a 的链接被改指向了：%s", p)
+		}
+	}
+	if got := f.s.currentInstallState(*recA); got != "ok" {
+		t.Errorf("share-a 报 %s；want ok", got)
+	}
+	if recB, _ := f.s.cfg.Ledger.Get("share-b"); recB != nil {
+		t.Errorf("冲突时不该留下 share-b 的记账：%+v", recB)
+	}
+}

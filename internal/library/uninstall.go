@@ -38,16 +38,21 @@ func (s *Syncer) uninstallRecord(rec InstallRecord) (string, error) {
 	var report []string
 	switch rec.Kind {
 	case share.KindSkill:
-		// 1) 删链接：换指向的不动，报告出来
+		// 1) 删链接：不是这个分享的不动，报告出来——用户换了指向的，和被
+		//    别的同名分享占了的（修复前的安装会留下这种状态）
+		shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", rec.ShareID)
 		for _, p := range rec.LinkPaths {
-			removed, repointed, err := agentcfg.RemoveSkillLink(p, s.cfg.LibraryDir)
+			removed, repointed, err := agentcfg.RemoveSkillLink(p, shareRoot)
 			if err != nil {
 				return "", err
 			}
-			if repointed {
-				report = append(report, p+" 已被换指向，未删除")
-			} else if removed {
+			switch {
+			case removed:
 				report = append(report, "已删链接 "+p)
+			case repointed && agentcfg.IsOurSkillLink(p, s.cfg.LibraryDir):
+				report = append(report, p+" 已属于另一个分享，未删除")
+			case repointed:
+				report = append(report, p+" 已被换指向，未删除")
 			}
 		}
 		// 2) 实体：没被改过就删；改过移 backup

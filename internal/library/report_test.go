@@ -247,3 +247,17 @@ func TestReportInstallsSkipsUnchangedPut(t *testing.T) {
 		t.Fatalf("与上次被接受的一致时不应重复 PUT，实际 %d", puts)
 	}
 }
+
+// 链接被别的同名分享占了：这条安装实际已经不在 agent 目录里，要报 missing，
+// 不能因为路径上还有个链接就报 ok。
+func TestCurrentInstallStateForeignLinkIsMissing(t *testing.T) {
+	f, rec := installSkillForUninstall(t, "fl1")
+	p := filepath.Join(f.agents.SkillsDir("claude"), "s3demo")
+	if err := os.Remove(p); err != nil {
+		t.Fatal(err)
+	}
+	linkDir(t, filepath.Join(f.libDir, "skills", "share-b", "1"), p)
+	if got := f.s.currentInstallState(*rec); got != "missing" {
+		t.Fatalf("state = %s; want missing", got)
+	}
+}

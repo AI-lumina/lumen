@@ -8,8 +8,10 @@ import (
 	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"lumen/internal/agentcfg"
 	"lumen/internal/client"
 	"lumen/internal/share"
 )
@@ -164,8 +166,11 @@ func (s *Syncer) currentInstallState(rec InstallRecord) string {
 		if _, err := os.Stat(rec.EntityDir); err != nil {
 			return "missing"
 		}
+		// 链接得还是这个分享的：被用户换了指向、或被别的同名分享占了，这条
+		// 安装在 agent 目录里就已经不在了，不能因为路径上还有个链接就报 ok。
+		shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", rec.ShareID)
 		for _, p := range rec.LinkPaths {
-			if _, err := os.Lstat(p); err != nil {
+			if !agentcfg.SkillLinkPointsInto(p, shareRoot) {
 				return "missing"
 			}
 		}

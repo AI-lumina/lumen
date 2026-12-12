@@ -186,7 +186,7 @@ func (r *Reconciler) Reconcile(ctx context.Context) (Result, error) {
 	if idle {
 		for _, entry := range skills {
 			rec, ok := byID[ShareID(slug, entry.Name)]
-			if !ok || rec.State != "ok" || !skillIntact(&rec) {
+			if !ok || rec.State != "ok" || !skillIntact(&rec, r.LibraryDir) {
 				idle = false
 				break
 			}
@@ -275,7 +275,7 @@ func (r *Reconciler) reconcileSkill(syncer *library.Syncer, old library.InstallR
 		// 同内容：完好 → no-op（不动版本号）；实体或链接被删（用户清理、
 		// 同步盘搞坏）→ 同版本重装自愈。完好判定比 library 的幂等检查宽：
 		// 链接被用户换指向不算坏，对账不抢用户改过的东西（卸载语义同样保留）。
-		if old.State == "ok" && skillIntact(&old) {
+		if old.State == "ok" && skillIntact(&old, r.LibraryDir) {
 			return
 		}
 		ver.Version = old.Version
@@ -383,16 +383,22 @@ func bucketAttemptFailure(res *Result, name, status string) {
 }
 
 // skillIntact 检查账本记录指向的实体与链接都还在。比 library 的幂等判定宽：
-// 链接被用户换指向不算坏（Lstat 成功即可），对账不覆盖用户改过的链接。
-func skillIntact(rec *library.InstallRecord) bool {
+// 链接被用户换指向不算坏，对账不覆盖用户改过的链接。但链接被 library 里的
+// 另一个分享占了不算完好——这条安装实际没生效，要让对账走完整路径、按冲突
+// 报出来，不能因为路径上还有个链接就当成没事。
+func skillIntact(rec *library.InstallRecord, libraryDir string) bool {
 	if rec.EntityDir == "" {
 		return false
 	}
 	if fi, err := os.Stat(rec.EntityDir); err != nil || !fi.IsDir() {
 		return false
 	}
+	shareRoot := filepath.Join(libraryDir, "skills", rec.ShareID)
 	for _, p := range rec.LinkPaths {
 		if _, err := os.Lstat(p); err != nil {
+			return false
+		}
+		if agentcfg.IsOurSkillLink(p, libraryDir) && !agentcfg.SkillLinkPointsInto(p, shareRoot) {
 			return false
 		}
 	}

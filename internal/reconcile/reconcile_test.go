@@ -587,3 +587,49 @@ func TestReconcileUnconfiguredSkips(t *testing.T) {
 		t.Fatal("跳过的轮不得建检出")
 	}
 }
+
+// 链接被别的同名分享占了不算完好：这条安装实际没生效，要让对账走完整路径并
+// 按冲突报出来。用户自己换了指向仍然算完好（对账不抢用户改过的链接）。
+func TestSkillIntactForeignShareLink(t *testing.T) {
+	agents := agentcfg.Config{ClaudeDir: filepath.Join(t.TempDir(), "claude")}
+	libDir := filepath.Join(t.TempDir(), "library")
+	mine := filepath.Join(libDir, "skills", "git/x/demo", "1")
+	theirs := filepath.Join(libDir, "skills", "share-b", "1")
+	for _, e := range []string{agents.SkillsDir("claude"), mine, theirs} {
+		if err := os.MkdirAll(e, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	link := filepath.Join(agents.SkillsDir("claude"), "demo")
+	rec := library.InstallRecord{ShareID: "git/x/demo", EntityDir: mine, LinkPaths: []string{link}}
+
+	if err := agentcfg.LinkSkill(agents.SkillsDir("claude"), "demo", theirs); err != nil {
+		t.Fatal(err)
+	}
+	if skillIntact(&rec, libDir) {
+		t.Error("被别的分享占了的链接不该算完好")
+	}
+	// 链接指回自己的实体（LinkSkill 不肯改指向别人的链接，先手工删掉）
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentcfg.LinkSkill(agents.SkillsDir("claude"), "demo", mine); err != nil {
+		t.Fatal(err)
+	}
+	if !skillIntact(&rec, libDir) {
+		t.Error("指回自己的实体应该算完好")
+	}
+	userDir := filepath.Join(t.TempDir(), "user-copy")
+	if err := os.MkdirAll(userDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(link); err != nil {
+		t.Fatal(err)
+	}
+	if err := agentcfg.LinkSkill(agents.SkillsDir("claude"), "demo", userDir); err != nil {
+		t.Fatal(err)
+	}
+	if !skillIntact(&rec, libDir) {
+		t.Error("用户换了指向的链接应该仍然算完好")
+	}
+}

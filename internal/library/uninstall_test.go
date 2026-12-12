@@ -89,8 +89,8 @@ func TestUninstallSkillModifiedEntityGoesToBackup(t *testing.T) {
 func TestUninstallSkillRepointedLinkUntouched(t *testing.T) {
 	f, _ := installSkillForUninstall(t, "u3")
 
-	// 用户把 claude 的链接换指向到自己的目录（经 LinkSkill 以别的 libraryRoot
-	// 建链——相对 f.libDir 它就不是"我们的"链接）
+	// 用户把 claude 的链接换指向到自己的目录（直接用 LinkSkill 建链——指向
+	// library 之外，就不是这个分享的链接）
 	other := filepath.Join(t.TempDir(), "other-skill")
 	if err := os.MkdirAll(other, 0o755); err != nil {
 		t.Fatal(err)
@@ -102,8 +102,7 @@ func TestUninstallSkillRepointedLinkUntouched(t *testing.T) {
 	if err := os.Remove(linkPath); err != nil {
 		t.Fatal(err)
 	}
-	if err := agentcfg.LinkSkill(filepath.Dir(linkPath), "s3demo", other,
-		filepath.Join(t.TempDir(), "notlib")); err != nil {
+	if err := agentcfg.LinkSkill(filepath.Dir(linkPath), "s3demo", other); err != nil {
 		t.Fatal(err)
 	}
 	status, detail, err := f.s.runUninstall(context.Background(),
@@ -183,5 +182,38 @@ func TestUninstallMCPCleanRemovesBothAgents(t *testing.T) {
 	}
 	if got, _ := f.s.cfg.Ledger.Get("um2"); got != nil {
 		t.Fatal("ledger should be cleared")
+	}
+}
+
+// 修复前留下的状态：链接已经被另一个同名分享改指向。卸载旧分享时不能把
+// 别人的链接删掉。
+func TestUninstallKeepsOtherShareLink(t *testing.T) {
+	f, _ := installSkillForUninstall(t, "ua")
+	theirs := filepath.Join(f.libDir, "skills", "share-b", "1")
+	if err := os.MkdirAll(theirs, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	var links []string
+	for _, dir := range []string{f.agents.SkillsDir("claude"), f.agents.SkillsDir("codex")} {
+		p := filepath.Join(dir, "s3demo")
+		if err := os.Remove(p); err != nil {
+			t.Fatal(err)
+		}
+		linkDir(t, theirs, p)
+		links = append(links, p)
+	}
+
+	status, detail, err := f.s.runUninstall(context.Background(),
+		share.Job{ID: "ju", Kind: "uninstall", ShareID: "ua"})
+	if err != nil || status != "ok" {
+		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
+	}
+	for _, p := range links {
+		if _, err := os.Lstat(p); err != nil {
+			t.Errorf("别的分享的链接被删了：%s", p)
+		}
+	}
+	if !strings.Contains(detail, "未删除") {
+		t.Errorf("报告里要说明链接没删：%s", detail)
 	}
 }
