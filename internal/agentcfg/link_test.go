@@ -46,6 +46,39 @@ func TestResolveRelativeLink(t *testing.T) {
 	}
 }
 
+// TestResolveFollowsChain 覆盖本机实测到的形态：agent 目录 → 工具的 library
+// 目录 → 共享目录，中间那个链接自己也是链接。真实目录是最后一跳，不是中间
+// 那个——拿链接当根去走目录什么都走不到。
+func TestResolveFollowsChain(t *testing.T) {
+	root := t.TempDir()
+	real := filepath.Join(root, "shared", "real")
+	mkdir(t, real)
+	mid := filepath.Join(root, "library", "mid")
+	mkdir(t, filepath.Dir(mid))
+	makeDirLink(t, real, mid)
+	link := filepath.Join(root, "link")
+	makeDirLink(t, mid, link)
+
+	got, isLink, err := Resolve(link)
+	if err != nil || !isLink || !samePath(got, real) {
+		t.Errorf("两跳链接 = %q, %v, %v；want %q, true", got, isLink, err, real)
+	}
+	if got, isLink, err := Resolve(mid); err != nil || !isLink || !samePath(got, real) {
+		t.Errorf("一跳链接 = %q, %v, %v；want %q, true", got, isLink, err, real)
+	}
+}
+
+// 成环的链接要报错停下来，不能死循环。
+func TestResolveStopsOnLoop(t *testing.T) {
+	root := t.TempDir()
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	makeDirLink(t, b, a)
+	makeDirLink(t, a, b)
+	if _, _, err := Resolve(a); err == nil {
+		t.Error("成环的链接应当报错")
+	}
+}
+
 // TestListSkillDirs 覆盖本机实测到的形态：junction 形式的 skill 必须被列出来，
 // 解析出真实目录；点开头的名字、普通文件、悬空的链接都不算。
 func TestListSkillDirs(t *testing.T) {

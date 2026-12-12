@@ -30,9 +30,31 @@ type SkillEntry struct {
 	IsLink  bool
 }
 
-// Resolve 判断 path 是不是目录链接，是则返回它的真实目标（绝对路径）。
-// 不是链接时返回 path 本身。
+// maxLinkHops 是 Resolve 最多跟几跳链接。两跳在真实环境里就有（agent 目录 →
+// 工具的 library 目录 → 共享目录）；上限是为了在成环时停下来。
+const maxLinkHops = 32
+
+// Resolve 判断 path 是不是目录链接，是则返回它的真实目标（绝对路径）。目标自己
+// 也是链接时继续跟下去，返回最后一跳：只有它才是磁盘上的目录，拿链接当根去走
+// 目录什么都走不到。不是链接时返回 path 本身。
 func Resolve(path string) (real string, isLink bool, err error) {
+	real, isLink, err = resolveLink(path)
+	if err != nil || !isLink {
+		return real, isLink, err
+	}
+	for hops := 1; isLink; hops++ {
+		if hops >= maxLinkHops {
+			return "", false, fmt.Errorf("%s: 目录链接超过 %d 跳，可能成环", path, maxLinkHops)
+		}
+		if real, isLink, err = resolveLink(real); err != nil {
+			return "", false, err
+		}
+	}
+	return real, true, nil
+}
+
+// resolveLink 只跟一跳链接：path 是目录链接时返回它的目标（绝对路径）。
+func resolveLink(path string) (real string, isLink bool, err error) {
 	fi, err := os.Lstat(path)
 	if err != nil {
 		return "", false, err
