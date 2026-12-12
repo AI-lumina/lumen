@@ -1,5 +1,6 @@
 // Grep 工具渲染：pattern 头部 + 结果 pre（非字符串结果退回 pretty JSON）。
 
+import { memo } from "react";
 import type { Message } from "../../types";
 import { clampOutput, MAX_RENDER_CHARS } from "../../lib/format";
 import { JsonView } from "./json";
@@ -10,7 +11,8 @@ function inputObj(m: Message): Record<string, unknown> {
     : {};
 }
 
-export function GrepView({ m }: { m: Message }) {
+// memo：m 来自会话数据（引用稳定），父级因轮询/状态重渲染时不重新截断输出。
+export const GrepView = memo(function GrepView({ m }: { m: Message }) {
   const inp = inputObj(m);
   const pattern = typeof inp.pattern === "string" ? inp.pattern : "";
   const path = typeof inp.path === "string" ? inp.path : "";
@@ -42,4 +44,4 @@ export function GrepView({ m }: { m: Message }) {
       ) : null}
     </div>
   );
-}
+});

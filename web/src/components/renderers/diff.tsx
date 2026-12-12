@@ -10,8 +10,9 @@
 //   - 若 diff 带完整 "@@ -a,b +c,d @@" 头（有来源透传 unified diff 时），按头解析、
 //     跨 hunk 单调编号；count 为 0 时语义是"在第 a 行之后"，故 a+1 起编号。
 
-import type { ReactNode } from "react";
+import { memo, type ReactNode } from "react";
 import type { Message } from "../../types";
+import { ShowAllRowsButton, useBoundedRows } from "./bounded";
 
 function inputObj(m: Message): Record<string, unknown> {
   return m.input && typeof m.input === "object"
@@ -251,13 +252,17 @@ function rowContent(r: Row): ReactNode {
   );
 }
 
-export function DiffView({ m }: { m: Message }) {
+// memo：m 来自会话数据（引用稳定），父级因轮询/状态重渲染时不重算行模型、不重建 DOM。
+export const DiffView = memo(function DiffView({ m }: { m: Message }) {
   const inp = inputObj(m);
   const filePath = typeof inp.file_path === "string" ? inp.file_path : "";
   const lineOffset = typeof inp.lineOffset === "number" ? inp.lineOffset : null;
   const { rows, hasGutter } = buildRows(diffLinesOf(m), lineOffset);
   const added = rows.filter((r) => r.t === "code" && r.line.startsWith("+")).length;
   const removed = rows.filter((r) => r.t === "code" && r.line.startsWith("-")).length;
+  // 行数上不设防的大 diff（整文件 Write 等）一样会撑爆 DOM：先渲染前 MAX_ROWS 行。
+  // +added/−removed 统计仍按全量行算，与截断前一致。
+  const bounded = useBoundedRows(rows);
 
   return (
     <div className="mt-1 overflow-hidden rounded-md border border-zinc-800 bg-zinc-950">
@@ -274,7 +279,7 @@ export function DiffView({ m }: { m: Message }) {
         {rows.length === 0 && (
           <p className="px-2 py-1 text-xs text-zinc-600">（空 diff）</p>
         )}
-        {rows.map((r, i) => {
+        {bounded.shown.map((r, i) => {
           const cell = r.t === "code" ? r.cell : null;
           const oldN = cell?.old ?? "";
           const newN = cell?.new ?? "";
@@ -305,6 +310,7 @@ export function DiffView({ m }: { m: Message }) {
           );
         })}
       </div>
+      {bounded.clipped && <ShowAllRowsButton total={bounded.total} onExpand={bounded.expand} />}
       {lineOffset !== null && (
         <div className="border-t border-zinc-800 px-2 py-1 text-[10px] text-zinc-600">
           旧起始行 {lineOffset}
@@ -312,4 +318,4 @@ export function DiffView({ m }: { m: Message }) {
       )}
     </div>
   );
-}
+});

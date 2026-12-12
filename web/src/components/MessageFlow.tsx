@@ -77,6 +77,22 @@ function MsgImages({ m }: { m: Message }) {
   return m.images && m.images.length > 0 ? <ImagesView imgs={m.images} /> : null;
 }
 
+// 历史压缩摘要：折叠的 <details>。正文 markdown 与 ThinkingBlock 同理——折叠时不挂载
+//（压缩摘要往往很长），首次展开才挂载、之后保持挂载。
+function CompactionBlock({ text }: { text: string }) {
+  const [opened, setOpened] = useState(false);
+  return (
+    <details onToggle={(e) => setOpened(e.currentTarget.open)}>
+      <summary className="cursor-pointer select-none text-xs text-zinc-500 hover:text-zinc-300">
+        ⏏ 历史压缩摘要
+      </summary>
+      <div className="mt-1 border-l-2 border-zinc-800 pl-3 text-xs text-zinc-500">
+        {opened && <Markdown text={text} />}
+      </div>
+    </details>
+  );
+}
+
 // 工具卡头部的一句话摘要（能提取就提，提取不到只显示工具名）。
 function toolBrief(m: Message): string {
   const inp = m.input && typeof m.input === "object" ? (m.input as Record<string, unknown>) : {};
@@ -175,14 +191,7 @@ const SegmentView = memo(function SegmentView({ seg, si, messages, isOpen, onTog
       return (
         <div className={segmentVisibility}>
           <div id={`m-${seg.msgs[0]}`} className="px-3">
-            <details>
-              <summary className="cursor-pointer select-none text-xs text-zinc-500 hover:text-zinc-300">
-                ⏏ 历史压缩摘要
-              </summary>
-              <div className="mt-1 border-l-2 border-zinc-800 pl-3 text-xs text-zinc-500">
-                <Markdown text={first.text ?? ""} />
-              </div>
-            </details>
+            <CompactionBlock text={first.text ?? ""} />
           </div>
         </div>
       );
@@ -232,7 +241,7 @@ const SegmentView = memo(function SegmentView({ seg, si, messages, isOpen, onTog
                           <span className="ml-2 font-normal text-zinc-500">{toolBrief(m)}</span>
                         )}
                       </p>
-                      {RenderTool(m)}
+                      <RenderTool m={m} />
                       {m.error && (
                         <pre className="mt-1 rounded-md border border-red-900/60 bg-red-950/40 px-2 py-1.5 font-mono text-xs whitespace-pre-wrap break-all text-red-300">
                           {m.error}
@@ -272,7 +281,9 @@ function MoreSentinel({ remaining, onNear }: { remaining: number; onNear: () => 
   return <div ref={ref} style={{ height: remaining * segmentEstHeight }} aria-hidden="true" />;
 }
 
-export default function MessageFlow({ messages }: { messages: Message[] }) {
+// memo：messages 引用在轮询/父级状态变化间保持稳定（来自查询缓存），父级重渲染时
+// 整条消息流（分段、markdown、工具卡）整体跳过。
+export default memo(function MessageFlow({ messages }: { messages: Message[] }) {
   const [expanded, setExpanded] = useState<Set<number>>(new Set());
   const segments = useMemo(() => segment(messages), [messages]);
   const [limit, setLimit] = useState(initialSegments);
@@ -311,4 +322,4 @@ export default function MessageFlow({ messages }: { messages: Message[] }) {
       {limit < total && <MoreSentinel remaining={total - limit} onNear={renderMore} />}
     </div>
   );
-}
+});

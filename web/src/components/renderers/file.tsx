@@ -2,8 +2,10 @@
 // Claude Code 的 Read 结构化结果常带 cat -n 风格 "   12\t" 前缀——检测到就剥掉前缀、
 // 用行号槽重绘，避免双重编号；没有前缀则自增编号。
 
+import { memo } from "react";
 import type { Message } from "../../types";
 import { JsonView } from "./json";
+import { ShowAllRowsButton, useBoundedRows } from "./bounded";
 
 function inputObj(m: Message): Record<string, unknown> {
   return m.input && typeof m.input === "object"
@@ -61,10 +63,12 @@ function renderLines(m: Message): { n: number; text: string }[] | null {
   return lines.map((text, i) => ({ n: start + i, text }));
 }
 
-export function FileView({ m }: { m: Message }) {
+// memo：m 来自会话数据（引用稳定），父级因轮询/状态重渲染时不重新分行、不重建 DOM。
+export const FileView = memo(function FileView({ m }: { m: Message }) {
   const inp = inputObj(m);
   const filePath = typeof inp.file_path === "string" ? inp.file_path : "";
   const lines = renderLines(m);
+  const bounded = useBoundedRows(lines ?? []);
 
   if (lines === null) {
     // 非文本输出（错误对象等）退回 JSON
@@ -80,7 +84,7 @@ export function FileView({ m }: { m: Message }) {
     <div className="mt-1 overflow-hidden rounded-md border border-zinc-800 bg-zinc-950">
       <FileHeader path={filePath} />
       <div className="max-h-96 overflow-auto py-1">
-        {lines.map((l, i) => (
+        {bounded.shown.map((l, i) => (
           <div key={i} className="flex font-mono text-xs leading-5">
             <span className="w-12 shrink-0 select-none pr-2 text-right text-zinc-600">
               {l.n > 0 ? l.n : ""}
@@ -91,9 +95,12 @@ export function FileView({ m }: { m: Message }) {
           </div>
         ))}
       </div>
+      {bounded.clipped && (
+        <ShowAllRowsButton total={bounded.total} onExpand={bounded.expand} />
+      )}
     </div>
   );
-}
+});
 
 function FileHeader({ path }: { path: string }) {
   return (
