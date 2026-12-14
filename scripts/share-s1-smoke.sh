@@ -2,17 +2,20 @@
 # Lumen 分享 S1「设备与清单」的进程级冒烟：真实的 lumen-server 与 lumen 两个进程。
 #
 # 用法：bash share-s1-smoke.sh <lumen 仓库目录> <工作目录>
-# 前提：没有别的 lumen watcher 在跑——它占着单例锁端口 49731，冒烟用的 watcher 起不来。
+# 单例锁端口默认换成 49872（LUMEN_SINGLETON_PORT 可再覆盖）：成员机器上常驻着真实的
+# watcher，它占着 49731；不换端口的话冒烟用的 watcher 起不来，表现为「设备数是 0」。
 #
 # 全部数据都在工作目录里：假的家目录、配置目录、服务端数据目录。
 # 不读真实的 ~/.claude、~/.codex、~/.agents，不碰 OS keyring（token 走 LUMEN_TOKEN 兜底），
 # 不影响别的 lumen-server（用的是 PORT，默认 34567）。
 # 仅限 Windows Git Bash（依赖 cygpath、cmd 的 mklink junction）；类 Unix 的 S3 是另一套行为。
 set -euo pipefail
+source "$(dirname "${BASH_SOURCE[0]}")/lib/smoke-bin.sh" # LUMEN_PREBUILT：发行包验收时拷包里的二进制
 
 REPO="${1:?用法：bash share-s1-smoke.sh <lumen 仓库目录> <工作目录>}"
 WORK="${2:?用法：bash share-s1-smoke.sh <lumen 仓库目录> <工作目录>}"
 PORT="${PORT:-34567}"
+LUMEN_SINGLETON_PORT="${LUMEN_SINGLETON_PORT:-49872}"
 # / 与各盘符根（C:、C:/、C:\）都不能当工作目录——后面有 rm -rf "$WORK"。
 case "$WORK" in /|[A-Za-z]:|[A-Za-z]:/|[A-Za-z]:\\) echo "工作目录不能是根目录：$WORK"; exit 2;; esac
 export PATH="$PATH:/c/Program Files/Go/bin"
@@ -26,8 +29,8 @@ mkdir -p "$WORK/home/.claude/skills" "$WORK/home/.codex/skills/codex-only" \
   "$WORK/home/.agents/skills/shared" "$WORK/config" "$WORK/data"
 
 cd "$REPO"
-go build -o "$WORK/lumen-server.exe" ./cmd/lumen-server
-go build -o "$WORK/lumen.exe" ./cmd/lumen
+build_bin "$WORK/lumen-server.exe" ./cmd/lumen-server
+build_bin "$WORK/lumen.exe" ./cmd/lumen
 BUN="$(command -v bun 2>/dev/null || true)"; [ -n "$BUN" ] || BUN="$HOME/.bun/bin/bun.exe" # 先存下来：下面要改 HOME
 [ -x "$BUN" ] || { echo "需要 bun（PATH 里没有，兜底 $HOME/.bun/bin/bun.exe 也不存在）"; exit 2; }
 
@@ -36,6 +39,7 @@ BUN="$(command -v bun 2>/dev/null || true)"; [ -n "$BUN" ] || BUN="$HOME/.bun/bi
 # 这三个变量决定客户端读哪个家目录、哪份配置、哪份登录态。少导出一个，watcher
 # 就会去读真实的 ~/.claude，并用真实的登录态向真实的服务器上报。
 export USERPROFILE="$WORK/home" HOME="$WORK/home" LUMEN_CONFIG_DIR="$WORK/config"
+export LUMEN_SINGLETON_PORT
 
 # 假的家目录：一个实体 skill（Claude 的目录里是它的 junction）、一个只在 Codex
 # 目录里的 skill、一个带密钥的 MCP。
@@ -85,16 +89,24 @@ printf '{"host":"%s"}' "$BASE" > "$WORK/config/server.json"
   echo "隔离没有生效，不启动 watcher（USERPROFILE=$USERPROFILE，LUMEN_CONFIG_DIR=$LUMEN_CONFIG_DIR）"
   exit 2
 }
-# 分享循环启动后立刻跑第一轮，等它几秒就够。
+# 分享循环启动后立刻跑第一轮；轮询等设备登记（最多 30 秒）——发行包验收里各冒烟
+# 背靠背跑，机器忙时固定 sleep 8 秒会偶发不够（2026-12-09 验收踩过：设备数 0）。
 LUMEN_TOKEN="$CLI_TOKEN" "$WORK/lumen.exe" watch --quiet > "$WORK/watch.log" 2>&1 &
 WATCH_PID=$!
-sleep 8
+REGISTERED=""
+for _ in $(seq 1 60); do
+  REGISTERED=$(curl -sf -H "Authorization: Bearer $WEB_TOKEN" "$BASE/api/shares/catalog" 2>/dev/null |
+    python -c 'import json,sys; print(len(json.load(sys.stdin).get("devices", [])))' 2>/dev/null || echo 0)
+  [ "$REGISTERED" = "1" ] && break
+  sleep 0.5
+done
 kill "$WATCH_PID" 2>/dev/null || true
 wait "$WATCH_PID" 2>/dev/null || true
 WATCH_PID=""
 
 curl -sf -H "Authorization: Bearer $WEB_TOKEN" "$BASE/api/shares/catalog" > "$WORK/catalog.json"
 if [ -s "$WORK/watch.log" ]; then echo "--- watcher 日志 ---"; cat "$WORK/watch.log"; fi
+[ "$REGISTERED" = "1" ] || echo "注意：等待期内设备没有登记上来（watcher 可能没起来）"
 
 CATALOG="$WORK/catalog.json" "$BUN" -e '
 const v = JSON.parse(require("fs").readFileSync(process.env.CATALOG, "utf8"));

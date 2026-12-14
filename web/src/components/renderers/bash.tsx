@@ -1,6 +1,7 @@
 // Bash 渲染：命令 code block；输出 pre；剥离 ANSI 转义序列。
 // output 形态：字符串、{stdout, stderr} 或其他 JSON。
 
+import { memo } from "react";
 import type { Message } from "../../types";
 import { clampOutput, MAX_RENDER_CHARS } from "../../lib/format";
 import { JsonView } from "./json";
@@ -20,7 +21,8 @@ function inputObj(m: Message): Record<string, unknown> {
     : {};
 }
 
-export function BashView({ m }: { m: Message }) {
+// memo：m 来自会话数据（引用稳定），父级因轮询/状态重渲染时不重跑 ANSI 剥离与截断。
+export const BashView = memo(function BashView({ m }: { m: Message }) {
   const inp = inputObj(m);
   const command = typeof inp.command === "string" ? inp.command : "";
   const out = m.output;
@@ -88,4 +90,4 @@ export function BashView({ m }: { m: Message }) {
       )}
     </div>
   );
-}
+});

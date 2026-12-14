@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"errors"
+	"fmt"
 	"io"
+	"math"
 	"mime/multipart"
 	"net/http"
 	"sort"
 	"strings"
+	"time"
 
 	"lumen/internal/share"
 )
@@ -52,6 +55,26 @@ func PullJobs(ctx context.Context, host, token string) (*share.JobsResponse, err
 		return nil, err
 	}
 	return &res, nil
+}
+
+// PullJobsWait 取指令；没有指令时服务端最多挂起 wait 再回空，有指令立刻返回。
+// 返回的 held 报告服务端是否认等待式（响应头里有 share.LongPollHeader）：旧
+// 服务端忽略 wait、立刻返回，调用方据此退回每轮取一次。wait 按整秒报，
+// 不足一秒按一秒。
+func PullJobsWait(ctx context.Context, host, token string, wait time.Duration) (*share.JobsResponse, bool, error) {
+	seconds := int(math.Ceil(wait.Seconds()))
+	if seconds < 1 {
+		seconds = 1
+	}
+	// 请求要等得住：时限 = 服务端最多挂起的时长 + 普通请求的余量。
+	var res share.JobsResponse
+	held, err := doJSONHeader(ctx, time.Duration(seconds)*time.Second+requestTimeout,
+		http.MethodGet, host, fmt.Sprintf("/api/device/jobs?wait=%d", seconds), nil, token, &res,
+		share.LongPollHeader)
+	if err != nil {
+		return nil, false, err
+	}
+	return &res, held, nil
 }
 
 // PutCatalog 整体替换本机的清单。

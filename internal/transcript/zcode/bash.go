@@ -22,7 +22,16 @@ func BashOutputs(dbPath, sessionID string) ([]BashCall, error) {
 	}
 	defer db.Close()
 
-	rows, err := db.Query(`SELECT data, time_created FROM part WHERE session_id = ? ORDER BY time_created, id`, sessionID)
+	// 查询里的预筛只决定哪些行要取出来解析，不参与判定——下面的 Go 侧检查原样
+	// 保留，是唯一的标准。依据：一个 part 的 tool 是 "Bash"，它的 JSON 文本里就
+	// 有 "Bash" 这几个字节；写成转义形式（\u0042ash）的除外，所以带 \u 转义的行
+	// 一律照取。会话里绝大多数 part 都不是 Bash 调用，原先却要全部从库里读出来、
+	// 逐个解析成结构体（转换那一步已经读过解析过一遍）。
+	rows, err := db.Query(`SELECT data, time_created FROM part
+		WHERE session_id = ?
+		  AND (instr(CAST(data AS BLOB), CAST('"Bash"' AS BLOB)) > 0
+		    OR instr(CAST(data AS BLOB), CAST('\u' AS BLOB)) > 0)
+		ORDER BY time_created, id`, sessionID)
 	if err != nil {
 		return nil, err
 	}

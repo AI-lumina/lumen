@@ -113,6 +113,87 @@ func TestScanCodexCommitsFailureIgnored(t *testing.T) {
 	}
 }
 
+// 一次 git commit 的调用在 .zst 归档段里、它的输出在下一段 .jsonl 里：线程的各段
+// 合并后才配得上对。归档段要解压后再扫——直接读压缩字节会一个 commit 都找不到。
+func TestScanCodexCommitsAcrossSegments(t *testing.T) {
+	dir := t.TempDir()
+	call := writeTestFile(t, filepath.Join(dir, "rollout-a.jsonl.zst"), string(readFixture(t, "codex-commit.jsonl.zst")))
+	out := writeTemp(t, []string{
+		`{"timestamp":"2026-11-19T08:00:06Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c-zst","output":"[main beefcafe] feat: zst\n 1 file changed"}}`,
+	})
+
+	for _, tc := range []struct {
+		paths []string
+		want  int
+	}{
+		{[]string{call}, 0},
+		{[]string{out}, 0},
+		{[]string{call, out}, 1},
+	} {
+		commits, err := ScanCodexCommits(tc.paths...)
+		if err != nil {
+			t.Fatalf("ScanCodexCommits(%v): %v", tc.paths, err)
+		}
+		if len(commits) != tc.want {
+			t.Fatalf("ScanCodexCommits(%v) = %+v, want %d commit(s)", tc.paths, commits, tc.want)
+		}
+		if tc.want == 1 {
+			if c := commits[0]; c.Sha != "beefcafe" || c.Branch != "main" || c.Title != "feat: zst" {
+				t.Fatalf("commit = %+v", c)
+			}
+		}
+	}
+}
+
+// 行级预筛的等价性：类型值用 \u 转义写出时，行里没有逐字节的 "tool_ / "function_call，
+// 预筛必须靠「行里有 \u 就老实解析」放行——漏掉这一支，commit 关联会静默丢失。
+func TestScanCommitsEscapedTypes(t *testing.T) {
+	claude := writeTemp(t, []string{
+		`{"uuid":"a","type":"assistant","message":{"content":[{"type":"tool_use","id":"t1","name":"Bash","input":{"command":"git status"}}]}}`,
+		`{"uuid":"b","type":"assistant","message":{"content":[{"type":"\u0074ool_use","id":"t2","name":"Bash","input":{"command":"git commit -m \"x\""}}]}}`,
+		`{"uuid":"c","type":"user","message":{"content":[{"type":"\u0074ool_result","tool_use_id":"t2","content":"[main abc1234] x"}]}}`,
+	})
+	commits, err := ScanClaudeCommits(claude)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commits) != 1 || commits[0].Sha != "abc1234" {
+		t.Fatalf("claude: commits = %+v, want the escaped tool_use/tool_result pair", commits)
+	}
+
+	codex := writeTemp(t, []string{
+		`{"timestamp":"2026-11-19T10:00:00Z","type":"response_item","payload":{"type":"\u0066unction_call","call_id":"c1","arguments":"{\"cmd\":\"git commit -m 'x'\"}"}}`,
+		`{"timestamp":"2026-11-19T10:00:01Z","type":"response_item","payload":{"type":"function_call_output","call_id":"c1","output":"[main abc1234] x"}}`,
+	})
+	commits, err = ScanCodexCommits(codex)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(commits) != 1 || commits[0].Sha != "abc1234" {
+		t.Fatalf("codex: commits = %+v, want the escaped function_call pair", commits)
+	}
+}
+
+// mayHold 的快路径：与 commit 无关的行（没有工具块 / 函数调用，也没有转义）不解析。
+func TestMayHold(t *testing.T) {
+	for _, tc := range []struct {
+		line   string
+		marker string
+		want   bool
+	}{
+		{`{"type":"assistant","message":{"content":[{"type":"text","text":"all good"}]}}`, claudeToolMarker, false},
+		{`{"type":"user","message":{"content":"fix the bug"}}`, claudeToolMarker, false},
+		{`{"type":"user","message":{"content":"fix \u4e2d\u6587"}}`, claudeToolMarker, true},
+		{`{"message":{"content":[{"type":"tool_result","content":"x"}]}}`, claudeToolMarker, true},
+		{`{"payload":{"type":"message","content":"done"}}`, codexCallMarker, false},
+		{`{"payload":{"type":"function_call_output","output":"x"}}`, codexCallMarker, true},
+	} {
+		if got := mayHold([]byte(tc.line), tc.marker); got != tc.want {
+			t.Errorf("mayHold(%s) = %v, want %v", tc.line, got, tc.want)
+		}
+	}
+}
+
 // ReportCommits：每条 commit 一次 POST /api/commit-track（Bearer + 协议字段），
 // 成功后 AddCommit；重复上报被 KnownCommit 去重。
 func TestReportCommits(t *testing.T) {

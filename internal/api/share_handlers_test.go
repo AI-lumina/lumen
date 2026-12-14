@@ -125,7 +125,7 @@ func TestDeviceRegister(t *testing.T) {
 		{Name: "", Platform: "windows"},
 		{Name: strings.Repeat("x", 101), Platform: "windows"},
 		{Name: "pc", Platform: ""},
-		{Name: "pc", Platform: "windows", Agents: []string{"cursor"}},
+		{Name: "pc", Platform: "windows", Agents: []string{"nope"}},
 		{Name: "pc", Platform: "windows", Version: strings.Repeat("x", 65)},
 	}
 	for _, in := range bad {

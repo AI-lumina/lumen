@@ -3,10 +3,15 @@ package library
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
 	"net/http"
 	"os"
+	"path/filepath"
 	"strings"
 
+	"lumen/internal/agentcfg"
 	"lumen/internal/client"
 	"lumen/internal/share"
 )
@@ -102,6 +107,13 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 	}
 	reports := make([]share.InstallReport, 0, len(recs))
 	for _, rec := range recs {
+		// git/ 前缀是团队仓库对账（stage-2 设计 §1）的本地事实：服务端
+		// ReplaceDeviceInstalls 只认已知 share_id（WHERE EXISTS shares），
+		// 这些行发上去会被整体丢弃——跳过。舰队可见性走现有清单扫描
+		// （对账装的 junction 就是 skill，设备页自然可见）。
+		if strings.HasPrefix(rec.ShareID, "git/") {
+			continue
+		}
 		state := rec.State
 		if state != "source_revoked" && state != "conflict" {
 			state = s.currentInstallState(rec)
@@ -111,9 +123,40 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 			Agents: rec.Agents, Detail: rec.Detail,
 		})
 	}
-	if err := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, reports); err != nil {
-		s.errorf("put installs: %v", err)
+	// §8 是整表替换：服务端已经接受过同一份就不再发——闲置轮的 PUT 是纯开销。
+	// 指纹只在 PUT 成功后记下；失败的这轮不记，下一轮自然重试。
+	digest := installDigest(reports)
+	if digest != "" && digest == s.installsDigest {
+		return
 	}
+	if err := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, reports); err != nil {
+		// 旧服务端只认 claude/codex：整批 400 时把 agents 过滤成子集重试一次。
+		if st, rejected := client.IsRejected(err); rejected && st == http.StatusBadRequest {
+			legacy := make([]share.InstallReport, 0, len(reports))
+			for _, r := range reports {
+				r.Agents = legacyAgents(r.Agents)
+				legacy = append(legacy, r)
+			}
+			if retryErr := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, legacy); retryErr == nil {
+				s.installsDigest = digest
+				return
+			}
+		}
+		s.errorf("put installs: %v", err)
+		return
+	}
+	s.installsDigest = digest
+}
+
+// installDigest 是安装上报载荷的指纹。InstallReport 全是定长字段，序列化是
+// 确定的；失败返回 ""——空指纹永不命中缓存，按每次都上报处理（宁多发不漏发）。
+func installDigest(reports []share.InstallReport) string {
+	b, err := json.Marshal(reports)
+	if err != nil {
+		return ""
+	}
+	sum := sha256.Sum256(b)
+	return hex.EncodeToString(sum[:])
 }
 
 // currentInstallState 核对本机现状（记账之外的真实状态）。
@@ -123,12 +166,15 @@ func (s *Syncer) currentInstallState(rec InstallRecord) string {
 		if _, err := os.Stat(rec.EntityDir); err != nil {
 			return "missing"
 		}
+		// 链接得还是这个分享的：被用户换了指向、或被别的同名分享占了，这条
+		// 安装在 agent 目录里就已经不在了，不能因为路径上还有个链接就报 ok。
+		shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", rec.ShareID)
 		for _, p := range rec.LinkPaths {
-			if _, err := os.Lstat(p); err != nil {
+			if !agentcfg.SkillLinkPointsInto(p, shareRoot) {
 				return "missing"
 			}
 		}
-		manifest, found, err := scanSkill(rec.EntityDir)
+		manifest, found, err := scanSkill(rec.EntityDir, s.shaCache)
 		if err != nil || !found || manifest.ContentSHA() != rec.ContentSHA {
 			return "modified"
 		}

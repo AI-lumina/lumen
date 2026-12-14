@@ -3,6 +3,8 @@ package api
 import (
 	"encoding/json"
 	"errors"
+	"io"
+	"log"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -24,13 +26,34 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleListTranscripts 分页列出当前用户可见的 transcripts。
-// query: repo（repo id，可选）、cursor（keyset 游标）、limit（1..100，默认 20）。
+// query: repo（repo id，可选）、folder（cwd，可选；空值 = 未归类）、mine（1 = 只列本人）、
+// project（项目 id，可选：只列归属该项目的会话，行上带在本项目里已挂到的任务）、
+// cursor（keyset 游标）、limit（1..100，默认 20）。
 func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
 	q := r.URL.Query()
 	var repoID *string
 	if repo := q.Get("repo"); repo != "" {
 		repoID = &repo
+	}
+	var folder *string
+	if q.Has("folder") {
+		v := q.Get("folder")
+		folder = &v
+	}
+	var projectID *string
+	if project := q.Get("project"); project != "" {
+		// 归属项目的会话只给看得到项目的人：行上还带着项目里的任务，不能让圈外人按项目 id 枚举。
+		seen, err := s.DB.CanSeeProject(user.ID, project)
+		if err != nil {
+			writeCollabErr(w, err)
+			return
+		}
+		if !seen {
+			writeErr(w, 404, "not_found")
+			return
+		}
+		projectID = &project
 	}
 	limit := 20
 	if v := q.Get("limit"); v != "" {
@@ -44,7 +67,7 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		}
 		limit = n
 	}
-	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, q.Get("cursor"), limit)
+	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, folder, projectID, q.Get("mine") == "1", q.Get("cursor"), limit)
 	if errors.Is(err, db.ErrBadCursor) {
 		writeErr(w, 400, "bad_request")
 		return
@@ -53,11 +76,48 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
+	if projectID != nil && len(rows) > 0 {
+		ids := make([]string, 0, len(rows))
+		for _, row := range rows {
+			ids = append(ids, row.ID)
+		}
+		links, err := s.DB.TaskLinksInProject(*projectID, ids)
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		for i := range rows {
+			rows[i].Tasks = links[rows[i].ID]
+		}
+	}
 	next := ""
 	if len(rows) == limit {
 		next = db.TranscriptCursor(&rows[len(rows)-1])
 	}
 	writeJSON(w, 200, map[string]any{"transcripts": rows, "nextCursor": next})
+}
+
+// handleTranscriptTasks 返回会话「关联任务」要的状态：调用者是不是上传者、当前关联且看得见的
+// 任务、可挑选的「项目 → 任务」。不可见与不存在统一 404。
+func (s *Server) handleTranscriptTasks(w http.ResponseWriter, r *http.Request) {
+	user := UserFrom(r)
+	out, err := s.DB.TranscriptTasks(user.ID, chi.URLParam(r, "id"))
+	if err != nil {
+		writeCollabErr(w, err)
+		return
+	}
+	writeJSON(w, 200, out)
+}
+
+// handleListFolders 列出当前用户可见会话的工作目录分组（会话页左侧项目栏）。
+// 按最后活动倒序；NULL/” cwd 合并为未归类（key 为空串）。
+func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
+	folders, err := s.DB.ListVisibleFolders(UserFrom(r).ID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"folders": folders})
 }
 
 // commitJSON 是详情页侧栏的 commit 视图。
@@ -84,8 +144,14 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	raw, err := os.ReadFile(filepath.Join(s.BlobDir, "transcripts", row.UserID, row.ID+".json"))
+	f, err := os.Open(filepath.Join(s.BlobDir, "transcripts", row.UserID, row.ID+".json"))
 	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	defer f.Close()
+	info, err := f.Stat()
+	if err != nil || !info.Mode().IsRegular() {
 		writeErr(w, 500, "internal")
 		return
 	}
@@ -94,11 +160,43 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	writeJSON(w, 200, struct {
-		*db.TranscriptRow
-		Transcript json.RawMessage `json:"transcript"`
-		Commits    []commitJSON    `json:"commits"`
-	}{row, json.RawMessage(raw), commits})
+	writeTranscriptDetail(w, row, f, info.Size(), commits)
+}
+
+// writeTranscriptDetail 把「行字段 + 落盘的 transcript JSON 原文 + commits」流式写出：
+// {<行字段>…,"transcript":<原文>,"commits":[…]}。
+//
+// 原文不再交给 encoding/json：作为 json.RawMessage 编码时它会被重新紧凑化一遍（整份
+// JSON 再拷贝、再转义一次，大体积会话上百毫秒、几十 MB 内存），而原文在 ingest 时
+// 已经校验过。这里只有行字段与 commits 两个小对象经编码器，正文从磁盘直接流向响应。
+func writeTranscriptDetail(w http.ResponseWriter, row *db.TranscriptRow, body io.Reader, size int64, commits []commitJSON) {
+	head, err := json.Marshal(row) // {...}，结尾的 } 摘掉接后续字段
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	tail, err := json.Marshal(commits)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	const (
+		keyTranscript = `,"transcript":`
+		keyCommits    = `,"commits":`
+	)
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("Content-Length", strconv.FormatInt(
+		size+int64(len(head)-1+len(keyTranscript)+len(keyCommits)+len(tail)+len("}\n")), 10))
+	w.WriteHeader(http.StatusOK)
+	w.Write(head[:len(head)-1])
+	io.WriteString(w, keyTranscript)
+	if n, err := io.Copy(w, body); err != nil {
+		// 状态行已发出，响应改不了了；留一条痕迹，否则「正文被截断」在服务端无从查起。
+		log.Printf("transcript detail %s: sent %d/%d bytes: %v", row.ID, n, size, err)
+	}
+	io.WriteString(w, keyCommits)
+	w.Write(tail)
+	io.WriteString(w, "}\n")
 }
 
 func (s *Server) listCommits(transcriptRowID string) ([]commitJSON, error) {

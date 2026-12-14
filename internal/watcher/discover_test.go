@@ -3,6 +3,7 @@ package watcher
 import (
 	"database/sql"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"testing"
@@ -13,78 +14,162 @@ import (
 	"lumen/internal/transcript/zcode/zcodetest"
 )
 
-// 造两家假目录：<dir>/codex/sessions/2026/11/19/rollout-*.jsonl（含一个 .zst 干扰项）
-// 与 <dir>/claude/projects/P/s.jsonl，验证发现数量、来源、SessionID 提取与 mtime 倒序。
+// 造两家假目录验证 Codex 的线程模型与 mtime 倒序。
+// <dir>/codex/sessions/2026/11/19/ 下有：线程 A 的两个 rollout 段（段一按
+// session_meta 时间在前、mtime 却更晚——段的顺序不能看 mtime）、线程 B 的一个 .zst
+// 归档（文件名里的 uuid 与 session_meta.id 无关）、三种写法的 subagent 线程（mtime
+// 最新，若没被跳过会排在最前）；<dir>/claude/projects/P/s.jsonl 是 Claude 会话。
 func TestDiscoverFindsFiles(t *testing.T) {
+	resetCodexMetaCache(t)
 	dir := t.TempDir()
 	codexDir := filepath.Join(dir, "codex")
 	claudeDir := filepath.Join(dir, "claude")
 
 	sessDir := filepath.Join(codexDir, "sessions", "2026", "11", "19")
 	projDir := filepath.Join(claudeDir, "projects", "P")
-	if err := os.MkdirAll(sessDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.MkdirAll(projDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-
-	codexUUID := "7f9d3a2b-1c2d-3e4f-5a6b-7c8d9e0f1a2b"
-	codexPath := filepath.Join(sessDir, "rollout-2026-11-19T10-30-00-"+codexUUID+".jsonl")
-	codexBody := `{"timestamp":"2026-11-19T10:30:00Z","type":"session_meta","payload":{"id":"` + codexUUID + `","cwd":"C:/work/repo"}}` + "\n"
-	if err := os.WriteFile(codexPath, []byte(codexBody), 0o644); err != nil {
-		t.Fatal(err)
+	for _, d := range []string{sessDir, projDir} {
+		if err := os.MkdirAll(d, 0o755); err != nil {
+			t.Fatal(err)
+		}
 	}
 
-	claudePath := filepath.Join(projDir, "s.jsonl")
+	const (
+		threadA  = "7f9d3a2b-1c2d-3e4f-5a6b-7c8d9e0f1a2b"
+		threadB  = "8a9b0c1d-2e3f-4a5b-8c7d-9e0f1a2b3c4d" // testdata 归档里的 session_meta.id
+		subJSONL = "0f1e2d3c-4b5a-4968-8777-66554433a2b1"
+		subFlag  = "11111111-2222-3333-4444-555555555555"
+	)
+	metaA := func(ts string) string {
+		return `{"timestamp":"` + ts + `","type":"session_meta","payload":{"id":"` + threadA + `","cwd":"C:/work/repo","source":"vscode"}}` + "\n"
+	}
+
+	seg1 := writeTestFile(t, filepath.Join(sessDir, "rollout-2026-11-19T09-30-00-"+threadA+".jsonl"), metaA("2026-11-19T09:30:00Z"))
+	seg2 := writeTestFile(t, filepath.Join(sessDir, "rollout-2026-11-19T10-30-00-"+threadA+"_01a1aaaa-0000-7000-8000-000000000001.jsonl"), metaA("2026-11-19T10:30:00Z"))
+	topZst := readFixture(t, "codex-top.jsonl.zst")
+	archive := writeTestFile(t, filepath.Join(sessDir, "rollout-2026-11-19T08-00-00-deadbeef-0000-0000-0000-000000000000.jsonl.zst"), string(topZst))
+
+	// subagent 的三种写法：source 是对象、thread_source 标记、归档里的 subagent。
+	sub1 := writeTestFile(t, filepath.Join(sessDir, "rollout-2026-11-19T11-00-00-"+subJSONL+".jsonl"),
+		`{"timestamp":"2026-11-19T11:00:00Z","type":"session_meta","payload":{"id":"`+subJSONL+`","session_id":"`+threadA+`","cwd":"C:/work/repo","source":{"subagent":{"thread_spawn":{"parent_thread_id":"`+threadA+`","depth":1}}}}}`+"\n")
+	sub2 := writeTestFile(t, filepath.Join(sessDir, "rollout-2026-11-19T11-10-00-"+subFlag+".jsonl"),
+		`{"timestamp":"2026-11-19T11:10:00Z","type":"session_meta","payload":{"id":"`+subFlag+`","cwd":"C:/work/repo","source":"vscode","thread_source":"subagent"}}`+"\n")
+	sub3 := writeTestFile(t, filepath.Join(sessDir, "rollout-2026-11-19T11-20-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl.zst"),
+		string(readFixture(t, "codex-subagent.jsonl.zst")))
+
 	claudeBody := `{"uuid":"a","type":"user","cwd":"C:/work/repo","message":{"role":"user","content":"hi"}}` + "\n"
-	if err := os.WriteFile(claudePath, []byte(claudeBody), 0o644); err != nil {
-		t.Fatal(err)
-	}
+	claudePath := writeTestFile(t, filepath.Join(projDir, "s.jsonl"), claudeBody)
 
-	// .zst 压缩归档应被排除（不是 *.jsonl）
-	zstPath := filepath.Join(sessDir, "rollout-2026-11-19T09-00-00-aaaaaaaa-bbbb-cccc-dddd-eeeeeeeeeeee.jsonl.zst")
-	if err := os.WriteFile(zstPath, []byte("compressed"), 0o644); err != nil {
-		t.Fatal(err)
-	}
-
-	// 固定 mtime 保证顺序确定：zst 最旧 < codex < claude 最新
+	// 固定 mtime：claude 最新，其后 A（取两段的最大值）、B；subagent 比谁都新。
 	base := time.Date(2026, 11, 19, 9, 0, 0, 0, time.UTC)
-	setMtime(t, codexPath, base.Add(90*time.Minute))
+	setMtime(t, seg1, base.Add(100*time.Minute))
+	setMtime(t, seg2, base.Add(90*time.Minute))
+	setMtime(t, archive, base.Add(80*time.Minute))
 	setMtime(t, claudePath, base.Add(2*time.Hour))
-	setMtime(t, zstPath, base)
+	setMtime(t, sub1, base.Add(3*time.Hour))
+	setMtime(t, sub2, base.Add(3*time.Hour+10*time.Minute))
+	setMtime(t, sub3, base.Add(3*time.Hour+20*time.Minute))
 
 	files, err := Discover(DiscoverConfig{CodexDir: codexDir, ClaudeDir: claudeDir})
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 2 {
-		t.Fatalf("found %d files, want 2 (.zst excluded): %+v", len(files), files)
+	if len(files) != 3 {
+		t.Fatalf("found %d entries, want 3 (claude + 线程 A + 线程 B；subagent 不算): %+v", len(files), files)
 	}
 
 	// mtime 倒序：claude 最新在前
-	first, second := files[0], files[1]
-	if first.Source != transcript.SourceClaudeCode {
-		t.Fatalf("first source = %q, want claude-code", first.Source)
+	first := files[0]
+	if first.Source != transcript.SourceClaudeCode || first.Path != claudePath {
+		t.Fatalf("first = %+v, want claude %s", first, claudePath)
 	}
-	if first.Path != claudePath {
-		t.Fatalf("first path = %q, want %q", first.Path, claudePath)
+	if first.SessionID != "s" || first.Cwd != "C:/work/repo" {
+		t.Fatalf("claude = %+v", first)
 	}
-	if first.SessionID != "s" {
-		t.Fatalf("claude sessionID = %q, want %q (文件名去扩展名)", first.SessionID, "s")
-	}
-	if first.Cwd != "C:/work/repo" {
-		t.Fatalf("claude cwd = %q, want %q", first.Cwd, "C:/work/repo")
+	if first.State != nil || first.Segments != nil || first.Key() != claudePath {
+		t.Fatalf("claude should stay a plain file entry: %+v", first)
 	}
 
-	if second.Source != transcript.SourceCodex {
-		t.Fatalf("second source = %q, want codex", second.Source)
+	// 线程 A：两段合成一个条目。段顺序按 session_meta 时间（Path 是较早的段一，
+	// 尽管 mtime 是段二更早）；指纹状态覆盖两段。
+	a := files[1]
+	if a.Source != transcript.SourceCodex || a.SessionID != threadA || a.Cwd != "C:/work/repo" {
+		t.Fatalf("thread A = %+v", a)
 	}
-	if second.SessionID != codexUUID {
-		t.Fatalf("codex sessionID = %q, want %q (文件名 UUID 段)", second.SessionID, codexUUID)
+	if a.Path != seg1 || len(a.Segments) != 2 || a.Segments[0] != seg1 || a.Segments[1] != seg2 {
+		t.Fatalf("thread A segments = %+v, path = %q; want [%s %s]", a.Segments, a.Path, seg1, seg2)
 	}
-	if second.Cwd != "C:/work/repo" {
-		t.Fatalf("codex cwd = %q, want %q (session_meta payload.cwd)", second.Cwd, "C:/work/repo")
+	wantState := FileState{
+		MtimeMs: base.Add(100 * time.Minute).UnixMilli(),
+		Size:    int64(len(metaA("2026-11-19T09:30:00Z")) + len(metaA("2026-11-19T10:30:00Z"))),
+	}
+	if a.State == nil || *a.State != wantState {
+		t.Fatalf("thread A state = %+v, want %+v (各段 mtime 最大值 + 体积之和)", a.State, wantState)
+	}
+	if got := a.Key(); got != "codex:"+threadA {
+		t.Errorf("thread A key = %q", got)
+	}
+	if got := a.Label(); got != filepath.Base(seg1)+" (+1 segments)" {
+		t.Errorf("thread A label = %q", got)
+	}
+
+	// 线程 B：.zst 归档也能发现；id / cwd 取自解压后的 session_meta，不看文件名。
+	b := files[2]
+	if b.Source != transcript.SourceCodex || b.Path != archive || b.SessionID != threadB || b.Cwd != "C:/work/archive" {
+		t.Fatalf("thread B = %+v", b)
+	}
+	if b.Segments != nil {
+		t.Errorf("single-segment thread should not set Segments: %+v", b.Segments)
+	}
+	if b.State == nil || b.State.MtimeMs != base.Add(80*time.Minute).UnixMilli() || b.State.Size != int64(len(topZst)) {
+		t.Errorf("thread B state = %+v", b.State)
+	}
+	if got := b.Key(); got != "codex:"+threadB {
+		t.Errorf("thread B key = %q", got)
+	}
+	if got := b.Label(); got != filepath.Base(archive) {
+		t.Errorf("thread B label = %q", got)
+	}
+}
+
+// Limit 按「线程」而不是按 rollout 文件截断：3 个线程各 2 段，Limit 2 → 最近活动的
+// 2 个线程（6 个文件里出 2 个条目）；All（backfill）不截断。
+func TestDiscoverCodexLimitCountsThreads(t *testing.T) {
+	resetCodexMetaCache(t)
+	codexDir := filepath.Join(t.TempDir(), "codex")
+	sessDir := filepath.Join(codexDir, "sessions", "2026", "12", "01")
+	if err := os.MkdirAll(sessDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	base := time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC)
+	for i := 0; i < 3; i++ {
+		id := fmt.Sprintf("0000000%d-0000-7000-8000-000000000000", i)
+		meta := `{"timestamp":"2026-12-01T00:00:00Z","type":"session_meta","payload":{"id":"` + id + `","cwd":"C:/p"}}` + "\n"
+		p1 := writeTestFile(t, filepath.Join(sessDir, fmt.Sprintf("rollout-2026-12-01T00-00-0%d-%s.jsonl", i, id)), meta)
+		p2 := writeTestFile(t, filepath.Join(sessDir, fmt.Sprintf("rollout-2026-12-01T00-00-0%d-%s_00000001-0000-7000-8000-000000000000.jsonl", i, id)), meta)
+		setMtime(t, p1, base.Add(time.Duration(i)*time.Minute))
+		setMtime(t, p2, base.Add(time.Duration(10+i)*time.Minute))
+	}
+
+	files, err := Discover(DiscoverConfig{CodexDir: codexDir, Limit: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 2 {
+		t.Fatalf("limit 2: found %d entries, want 2 threads: %+v", len(files), files)
+	}
+	for i, want := range []string{"00000002-0000-7000-8000-000000000000", "00000001-0000-7000-8000-000000000000"} {
+		if files[i].SessionID != want || len(files[i].Segments) != 2 {
+			t.Errorf("files[%d] = %+v, want thread %s with 2 segments", i, files[i], want)
+		}
+	}
+
+	all, err := Discover(DiscoverConfig{CodexDir: codexDir, Limit: 2, All: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(all) != 3 {
+		t.Fatalf("backfill: found %d entries, want 3", len(all))
 	}
 }
 

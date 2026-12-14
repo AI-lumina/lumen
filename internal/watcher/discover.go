@@ -1,10 +1,12 @@
 package watcher
 
 import (
+	"bufio"
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
 	"sort"
 	"strings"
 
@@ -14,34 +16,57 @@ import (
 
 const defaultDiscoverLimit = 100
 
-// cwdHeadScanBytes 是提取 cwd 时读取文件头部的上限：session_meta / cwd 字段
-// 总在文件前部，读够即止，避免为大文件付全量 I/O。
+// cwdHeadScanBytes 是提取 cwd 时查看文件头部的上限：session_meta / cwd 字段
+// 总在文件前部，超过它的行不再看，避免为大文件付全量 I/O。
 const cwdHeadScanBytes = 512 << 10
 
-// DiscoveredFile 是发现到的一个会话文件，或一个 zcode 会话。
+// headReadBuf 是读文件头的块大小：绝大多数文件第一行就有 cwd，一次读够。
+const headReadBuf = 16 << 10
+
+// DiscoveredFile 是发现到的一个会话文件，或一个 zcode 会话，
+// 或一个由多个 rollout 段组成的 Codex 线程。
 type DiscoveredFile struct {
 	Path      string
 	Source    transcript.Source
 	SessionID string
 	Cwd       string
-	// State 是非文件来源自带的指纹状态（zcode 用会话的更新时间与消息数）；
-	// nil 表示来源是文件，按 Path 做 os.Stat 取 mtime/size。
+	// Segments 是 Codex 线程的全部 rollout 段路径（时间顺序，Segments[0] == Path）。
+	// 只有会话分散在多段时非空；其余情况会话就在 Path 这一个文件里。
+	Segments []string
+	// State 是自带指纹状态的来源（zcode 用会话的更新时间与消息数；Codex 线程用
+	// 各段 mtime 的最大值与体积之和）；nil 表示来源是单文件，按 Path os.Stat。
 	State *FileState
 }
 
+// Paths 返回该条目要读取的全部文件：Codex 多段线程是全部 rollout 段，其余即 Path。
+func (f DiscoveredFile) Paths() []string {
+	if len(f.Segments) > 0 {
+		return f.Segments
+	}
+	return []string{f.Path}
+}
+
 // Key 是去抖状态与指纹持久化的键。文件来源用路径（已有指纹的键不能变）；
-// zcode 的 Path 是同一个库文件，必须用会话 id 区分。
+// zcode 的 Path 是同一个库文件、Codex 线程的会话分散在多个 rollout 段，
+// 都必须用会话 id 区分。
 func (f DiscoveredFile) Key() string {
-	if f.Source == transcript.SourceZcode {
+	switch {
+	case f.Source == transcript.SourceZcode:
 		return "zcode:" + f.SessionID
+	case f.Source == transcript.SourceCodex && f.SessionID != "":
+		return "codex:" + f.SessionID
 	}
 	return f.Path
 }
 
-// Label 是日志里的显示名：文件用文件名，zcode 用会话 id。
+// Label 是日志里的显示名：文件用文件名，zcode 用会话 id，Codex 多段线程
+// 用首段文件名加段数。
 func (f DiscoveredFile) Label() string {
-	if f.Source == transcript.SourceZcode {
+	switch {
+	case f.Source == transcript.SourceZcode:
 		return "zcode:" + f.SessionID
+	case f.Source == transcript.SourceCodex && len(f.Segments) > 1:
+		return fmt.Sprintf("%s (+%d segments)", filepath.Base(f.Path), len(f.Segments)-1)
 	}
 	return filepath.Base(f.Path)
 }
@@ -71,8 +96,10 @@ type DiscoverConfig struct {
 	All bool
 }
 
-// Discover 扫描三家会话来源，按 mtime 倒序返回（新文件优先）。
-// Codex 只收集 rollout-*.jsonl（.zst 压缩归档自然被后缀过滤排除）；
+// Discover 扫描三家会话来源，按 mtime 倒序返回（新会话优先）。
+// Codex 以线程为单位：收集 rollout-*.jsonl 与压缩归档 rollout-*.jsonl.zst，把同一线程
+// （session_meta.id 相同）的各段合成一个条目；subagent 线程不算用户会话，跳过
+// （组织方式详见 codexmeta.go）。
 // Claude 收集 projects 下全部 *.jsonl。目录不存在或不可读返回空结果。
 // zcode 来源出错时（库打不开、结构不符），其余来源的结果照常返回，
 // 同时把错误带回——由调用方决定如何记录。
@@ -132,33 +159,62 @@ type fileWithMtime struct {
 	mtimeMs int64
 }
 
-// candidate 是排序阶段的中间产物：路径 + mtime。
+// candidate 是排序阶段的中间产物：路径 + mtime + 体积。
 type candidate struct {
 	path    string
 	mtimeMs int64
+	size    int64
 }
 
-// discoverCodex 收集 sessions/ 子树下的 rollout-*.jsonl，mtime 倒序截断后
-// 逐个提取 SessionID（文件名 UUID 段）与 cwd（首个 session_meta payload.cwd），
-// 追加到 out 并返回追加数量。
+// discoverCodex 收集 sessions/ 子树下的 rollout 段，按线程合成条目，mtime 倒序。
+// 逐个读文件头 session_meta：subagent 线程跳过；同一线程的各段合成一个条目，
+// 指纹状态取各段 mtime 的最大值与体积之和（任何一段变动 / 新增段都会触发重传）。
+// limit 按「线程」截断，名额不会被同一会话的多个 rollout 段占满。
 func discoverCodex(codexDir string, limit int, all bool, out *[]fileWithMtime) int {
-	sessions := filepath.Join(codexDir, "sessions")
-	cands := walkJSONL(sessions, func(name string) bool {
-		return strings.HasPrefix(name, "rollout-") && strings.HasSuffix(name, ".jsonl")
-	}, limit, all)
+	cands := walkJSONL(filepath.Join(codexDir, "sessions"), isCodexRollout, 0, true)
+	pruneCodexMetaCache(cands)
 
+	threads := map[string][]codexSegment{}
 	for _, c := range cands {
-		*out = append(*out, fileWithMtime{
-			DiscoveredFile: DiscoveredFile{
-				Path:      c.path,
-				Source:    transcript.SourceCodex,
-				SessionID: codexSessionIDFromName(filepath.Base(c.path)),
-				Cwd:       scanCodexCwd(c.path),
-			},
-			mtimeMs: c.mtimeMs,
-		})
+		meta, ok := cachedCodexMeta(c)
+		if !ok || meta.ID == "" || meta.Subagent {
+			continue
+		}
+		threads[meta.ID] = append(threads[meta.ID], codexSegment{c: c, meta: meta})
 	}
-	return len(cands)
+
+	picked := make([]fileWithMtime, 0, len(threads))
+	for id, segs := range threads {
+		sortCodexSegments(segs)
+		st := FileState{}
+		for _, s := range segs {
+			st.Size += s.c.size
+			st.MtimeMs = max(st.MtimeMs, s.c.mtimeMs)
+		}
+		df := DiscoveredFile{
+			Path:      segs[0].c.path,
+			Source:    transcript.SourceCodex,
+			SessionID: id,
+			Cwd:       segs[0].meta.Cwd,
+			State:     &st,
+		}
+		if len(segs) > 1 {
+			df.Segments = codexThreadPaths(segs)
+		}
+		picked = append(picked, fileWithMtime{DiscoveredFile: df, mtimeMs: st.MtimeMs})
+	}
+	// map 遍历无序：按最后活动倒序，并列按线程 id，保证每轮顺序确定。
+	sort.Slice(picked, func(i, j int) bool {
+		if picked[i].mtimeMs != picked[j].mtimeMs {
+			return picked[i].mtimeMs > picked[j].mtimeMs
+		}
+		return picked[i].SessionID < picked[j].SessionID
+	})
+	if !all && len(picked) > limit {
+		picked = picked[:limit]
+	}
+	*out = append(*out, picked...)
+	return len(picked)
 }
 
 // discoverClaude 收集 projects/ 子树下的 *.jsonl，mtime 倒序截断后逐个提取
@@ -198,7 +254,7 @@ func walkJSONL(root string, match func(name string) bool, limit int, all bool) [
 		if err != nil {
 			return nil
 		}
-		cands = append(cands, candidate{path: path, mtimeMs: info.ModTime().UnixMilli()})
+		cands = append(cands, candidate{path: path, mtimeMs: info.ModTime().UnixMilli(), size: info.Size()})
 		return nil
 	})
 
@@ -214,73 +270,65 @@ func walkJSONL(root string, match func(name string) bool, limit int, all bool) [
 	return cands
 }
 
-var reSessionUUID = regexp.MustCompile(`(?i)([0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12})`)
-
-// codexSessionIDFromName 从 rollout 文件名提取 UUID 段（fork 文件名约定
-// rollout-<时间戳>-<uuid>.jsonl）；无 UUID 时退化为去前缀/扩展名的全名。
-func codexSessionIDFromName(name string) string {
-	stem := strings.TrimSuffix(strings.TrimPrefix(name, "rollout-"), ".jsonl")
-	if m := reSessionUUID.FindAllStringSubmatch(stem, -1); len(m) > 0 {
-		return m[len(m)-1][1] // 最右侧 UUID（时间戳段不构成 UUID 形态）
-	}
-	return stem
-}
-
-// scanCodexCwd 读文件头，取首个 session_meta 的 payload.cwd；找不到为空。
-func scanCodexCwd(path string) string {
-	for _, line := range headLines(path) {
-		var rec struct {
-			Type    string `json:"type"`
-			Payload struct {
-				Cwd string `json:"cwd"`
-			} `json:"payload"`
-		}
-		if !jsonLine(line, &rec) {
-			continue
-		}
-		if rec.Type == "session_meta" {
-			return rec.Payload.Cwd
-		}
-	}
-	return ""
-}
-
 // scanClaudeCwd 读文件头，取首个含字符串 cwd 字段的记录；找不到为空。
+// 按原始键解码（不用结构体：encoding/json 的结构体解码对键名大小写不敏感）。
 func scanClaudeCwd(path string) string {
-	for _, line := range headLines(path) {
-		var rec map[string]any
-		if !jsonLine(line, &rec) {
-			continue
+	cwd := ""
+	scanHeadLines(path, func(line []byte) bool {
+		var r map[string]json.RawMessage
+		if jsonLineBytes(line, &r) {
+			var s string
+			if json.Unmarshal(r["cwd"], &s) == nil && s != "" {
+				cwd = s
+				return true
+			}
 		}
-		if cwd, ok := rec["cwd"].(string); ok && cwd != "" {
-			return cwd
-		}
-	}
-	return ""
+		return false
+	})
+	return cwd
 }
 
-// headLines 读文件头部（cwdHeadScanBytes 内），只返回完整行。
-func headLines(path string) []string {
-	data, err := os.ReadFile(path)
+// scanHeadLines 逐行读文件头部，对每一行调用 fn；fn 返回 true 即停。只看起始偏移在
+// cwdHeadScanBytes 以内的行（与旧行为一致：超过上限的文件只看前 cwdHeadScanBytes 字节
+// 里完整的行）。
+//
+// 每轮发现都要对全部候选文件重新提取 cwd，所以这里必须是真正的「读够即止」：
+// 按块读、拿到即返回，不再整文件读取。实测 300 个 1MB 的会话文件一轮从 872ms / 606MB
+// 分配降到毫秒级（BenchmarkDiscover）。
+func scanHeadLines(path string, fn func(line []byte) bool) {
+	f, err := os.Open(path)
 	if err != nil {
-		return nil
+		return
 	}
-	if len(data) > cwdHeadScanBytes {
-		// 截断到最后一个换行，避免解析被截断的半行 JSON
-		if cut := strings.LastIndexByte(string(data[:cwdHeadScanBytes]), '\n'); cut > 0 {
-			data = data[:cut]
-		} else {
-			return nil
+	defer f.Close()
+	r := bufio.NewReaderSize(f, headReadBuf)
+	var offset int64
+	for offset < cwdHeadScanBytes {
+		line, rerr := r.ReadBytes('\n')
+		if len(line) == 0 {
+			return
+		}
+		offset += int64(len(line))
+		if offset > cwdHeadScanBytes {
+			return // 这一行跨出了上限
+		}
+		if fn(line) {
+			return
+		}
+		if rerr != nil { // io.EOF：文件读完
+			return
 		}
 	}
-	return strings.Split(strings.TrimRight(string(data), "\r\n"), "\n")
 }
 
 // jsonLine 容错解析一行 JSON（空行/坏行静默跳过，发现阶段不因个别坏行失败）。
-func jsonLine(line string, v any) bool {
-	line = strings.TrimSpace(line)
-	if line == "" {
+func jsonLine(line string, v any) bool { return jsonLineBytes([]byte(line), v) }
+
+// jsonLineBytes 是 jsonLine 的字节版：文件头的行直接按字节解析，不为每行拷贝字符串。
+func jsonLineBytes(line []byte, v any) bool {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
 		return false
 	}
-	return json.Unmarshal([]byte(line), v) == nil
+	return json.Unmarshal(line, v) == nil
 }

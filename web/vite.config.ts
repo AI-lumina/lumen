@@ -15,10 +15,11 @@ export default defineConfig({
     },
   },
   build: {
-    // 产出直接进 go:embed 目录。注意 emptyOutDir 会删除提交的占位
-    // internal/api/webdist/index.html —— 属预期（生产流程 = bun run build
-    // 后再 go build；git 里占位文件会显示为修改，不要提交它）。
-    outDir: "../internal/api/webdist",
+    // 产出直接进 go:embed 目录（internal/webdist：服务端与 lumen ui 共用的一
+    // 份界面）。注意 emptyOutDir 会删除提交的占位 internal/webdist/dist/index.html
+    // —— 属预期（生产流程 = bun run build 后再 go build；git 里占位文件会显示
+    // 为修改，不要提交它）。
+    outDir: "../internal/webdist/dist",
     emptyOutDir: true,
     rollupOptions: {
       output: {

@@ -3,16 +3,21 @@
 //   { ...TranscriptRow 平铺字段, transcript: UnifiedTranscript, commits: [...] }
 
 import { useQuery } from "@tanstack/react-query";
+import { useState } from "react";
 import type { ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, ApiError } from "../api";
-import type { TranscriptDetail } from "../types";
+import { api, ApiError, fetchMe } from "../api";
+import type { TranscriptDetail, TranscriptTasks } from "../types";
 import MessageFlow from "../components/MessageFlow";
+import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
+import LinkTaskDialog from "../components/LinkTaskDialog";
+import PullDialog from "../components/PullDialog";
+import { inShell } from "../shell";
 import { formatCost, formatDateTime, formatTokens } from "../lib/format";
 
 function HeaderMeta({ label, children }: { label: string; children: ReactNode }) {
   return (
-    <div>
+    <div className="min-w-0">
       <p className="text-[10px] uppercase tracking-wider text-zinc-600">{label}</p>
       <div className="mt-0.5 text-xs text-zinc-300">{children}</div>
     </div>
@@ -21,9 +26,22 @@ function HeaderMeta({ label, children }: { label: string; children: ReactNode })
 
 export default function Detail() {
   const { id } = useParams<{ id: string }>();
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [pullOpen, setPullOpen] = useState(false);
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meName = meQ.data?.user.username ?? "";
   const q = useQuery({
     queryKey: ["transcript", id],
     queryFn: () => api<TranscriptDetail>(`/api/transcripts/${id}`),
+    enabled: !!id,
+    // 全站最重的查询（整条会话，可达数 MB）：比全局 staleTime 更宽，来回切页不重复拉取。
+    staleTime: 60_000,
+  });
+  // 这条会话挂到了哪些任务。数据键与「关联任务」弹窗共用：弹窗里的改动会同步到这一行。
+  const tasksQ = useQuery({
+    queryKey: ["transcript-tasks", id],
+    queryFn: () => api<TranscriptTasks>(`/api/transcripts/${id}/tasks`),
     enabled: !!id,
   });
 
@@ -75,11 +93,42 @@ export default function Detail() {
           </h1>
           <span className="text-xs text-zinc-600">by</span>
           <span className="text-xs text-zinc-400">@{d.username}</span>
+          {meName !== "" && d.username === meName && (
+            <button
+              type="button"
+              onClick={() =>
+                setShareTarget({
+                  scope: "session",
+                  transcriptId: d.id,
+                  folder: d.cwd ?? "",
+                  label: `${d.model ?? "未知模型"} · ${d.cwd ?? "未归类"}`,
+                })
+              }
+              title="分享这个会话（可只分享这一个，或整个文件夹）"
+              className="ml-auto rounded-md border border-zinc-700 px-2 py-1 text-xs text-sky-400 transition-colors hover:border-sky-700 hover:text-sky-300"
+            >
+              分享
+            </button>
+          )}
+          {inShell && d.source === "codex" && (
+            <button
+              type="button"
+              onClick={() => setPullOpen(true)}
+              title="把这条会话写进本机的 Codex，接着聊"
+              className={`rounded-md border border-zinc-700 px-2 py-1 text-xs text-sky-400 transition-colors hover:border-sky-700 hover:text-sky-300 ${
+                meName !== "" && d.username === meName ? "" : "ml-auto"
+              }`}
+            >
+              同步到本地
+            </button>
+          )}
         </div>
         <div className="mt-3 grid grid-cols-2 gap-3 sm:grid-cols-3 lg:grid-cols-6">
           <HeaderMeta label="仓库">
             {git?.repo ? (
-              <span className="truncate font-mono">
+              // truncate 必须落在块级元素上：行内 span 上 overflow 不生效，长仓库名会
+              // 直接压到右边的「Tokens」格上。
+              <span className="block truncate font-mono">
                 {git.repo}
                 {git.branch ? <span className="text-zinc-500">:{git.branch}</span> : null}
               </span>
@@ -97,6 +146,36 @@ export default function Detail() {
           </HeaderMeta>
           <HeaderMeta label="开始">{formatDateTime(d.createdAt)}</HeaderMeta>
           <HeaderMeta label="最后活动">{formatDateTime(d.updatedAt)}</HeaderMeta>
+        </div>
+
+        {/* 关联任务：这条会话挂到了哪些任务；本人上传的会话在这里改 */}
+        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-zinc-800 pt-2 text-xs">
+          <span className="shrink-0 text-zinc-600">关联任务</span>
+          {tasksQ.isLoading && <span className="text-zinc-600">加载中…</span>}
+          {tasksQ.error && <span className="text-zinc-600">加载失败</span>}
+          {tasksQ.data && tasksQ.data.tasks.length === 0 && (
+            <span className="text-zinc-600">暂无</span>
+          )}
+          {tasksQ.data?.tasks.map((t) => (
+            <Link
+              key={t.id}
+              to={`/tasks/${t.id}`}
+              title={`${t.projectName} · ${t.title}`}
+              className="max-w-[18rem] truncate rounded border border-emerald-800 bg-emerald-950/40 px-1.5 py-0.5 text-[11px] text-emerald-300 hover:border-emerald-600"
+            >
+              <span className="font-mono">{t.id}</span> {t.title}
+            </Link>
+          ))}
+          {meName !== "" && d.username === meName && (
+            <button
+              type="button"
+              onClick={() => setLinkOpen(true)}
+              title="把这条会话挂到任务上（或从任务上摘下来）"
+              className="ml-auto shrink-0 rounded-md border border-zinc-700 px-2 py-1 text-xs text-emerald-400 transition-colors hover:border-emerald-700 hover:text-emerald-300"
+            >
+              关联任务
+            </button>
+          )}
         </div>
       </div>
 
@@ -129,6 +208,18 @@ export default function Detail() {
           </div>
         </aside>
       </div>
+
+      {shareTarget && (
+        <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
+      )}
+      {linkOpen && (
+        <LinkTaskDialog
+          transcriptId={d.id}
+          label={`${d.model ?? "未知模型"} · ${d.cwd ?? "未归类"}`}
+          onClose={() => setLinkOpen(false)}
+        />
+      )}
+      {pullOpen && <PullDialog transcriptId={d.id} onClose={() => setPullOpen(false)} />}
     </div>
   );
 }

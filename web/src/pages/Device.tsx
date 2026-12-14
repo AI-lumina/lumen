@@ -2,12 +2,25 @@ import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { Link, useNavigate, useSearchParams } from "react-router-dom";
 import { apiPost, ApiError, fetchMe, type SessionUser } from "../api";
+import TopNav from "../components/TopNav";
 
 type Outcome = "idle" | "approved" | "denied";
 
 const CODE_RE = /^[A-HJ-NP-Z2-9]{8}$/; // 服务端生成的 8 位无歧义字符集
 
 export default function Device() {
+  // 顶部导航 + 原有居中卡片（页面逻辑不变，只是把导航抽到 TopNav）。
+  return (
+    <>
+      <div className="mx-auto max-w-4xl px-4 pt-6">
+        <TopNav />
+      </div>
+      <DeviceBody />
+    </>
+  );
+}
+
+function DeviceBody() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
   const [me, setMe] = useState<SessionUser | null | undefined>(undefined);
@@ -72,7 +85,7 @@ export default function Device() {
           </p>
           <Link
             to={`/login?next=${encodeURIComponent(backPath)}`}
-            className="inline-block rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:bg-white"
+            className="inline-block rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:brightness-110"
           >
             去登录
           </Link>
@@ -124,7 +137,7 @@ export default function Device() {
           <button
             onClick={() => act("approve")}
             disabled={!codeValid || busy}
-            className="flex-1 rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:bg-white disabled:opacity-40"
+            className="flex-1 rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 hover:brightness-110 disabled:opacity-40"
           >
             批准
           </button>
@@ -142,7 +155,12 @@ export default function Device() {
 }
 
 function Centered({ children }: { children: ReactNode }) {
-  return <div className="flex min-h-screen items-center justify-center px-4">{children}</div>;
+  // 导航占了顶部一行，居中区域按剩余视口高度算。
+  return (
+    <div className="flex min-h-[calc(100vh-6rem)] items-center justify-center px-4">
+      {children}
+    </div>
+  );
 }
 
 function Card({ children }: { children: ReactNode }) {

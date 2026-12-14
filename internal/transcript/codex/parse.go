@@ -1,20 +1,25 @@
-// Package codex 把 Codex CLI 的 ~/.codex/sessions/**/rollout-*.jsonl 事件流
-// 转换为统一的 UnifiedTranscript。语义对照 agentlogs packages/shared/src/codex.ts，
-// 按 M2 计划裁剪：shell 重建仅覆盖 cat→Read / heredoc→Write / rg→Grep /
-// apply_patch→Edit（custom_tool_call），其余保持 Bash；usage 取 event_msg
-// token_count 的 last_token_usage 增量累加（缺 last 用 total 差分）。
 package codex
 
 import (
 	"encoding/json"
-	"strings"
 )
 
 // event 是 rollout JSONL 的一行。
 type event struct {
-	Timestamp string          `json:"timestamp"`
-	Type      string          `json:"type"`
-	Payload   json.RawMessage `json:"payload"`
+	Timestamp string `json:"timestamp"`
+	Type      string `json:"type"`
+	Payload   rawRef `json:"payload"`
+}
+
+// rawRef 是不拷贝的 json.RawMessage：只记下这段 JSON 在输入行里的位置
+// （json.RawMessage 会把内容拷一份，一个几百 MB 的线程光这一项就要拷一遍）。
+// 它只在处理当前这一行期间有效——转换器不把任何指向输入的引用留在事件之外：
+// 留进消息的 Input / Output 都是重新序列化或解码出来的新字节。
+type rawRef []byte
+
+func (r *rawRef) UnmarshalJSON(data []byte) error {
+	*r = rawRef(data)
+	return nil
 }
 
 // payload 是各事件 payload 的字段超集，按 Type 取用（json 缺字段即为零值）。
@@ -62,21 +67,4 @@ type tokenUsageRaw struct {
 	OutputTokens          *int64 `json:"output_tokens"`
 	ReasoningOutputTokens *int64 `json:"reasoning_output_tokens"`
 	TotalTokens           *int64 `json:"total_tokens"`
-}
-
-// parseJSONL 逐行解析事件流，坏行与空行跳过。
-func parseJSONL(data []byte) []event {
-	var events []event
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		var ev event
-		if err := json.Unmarshal([]byte(line), &ev); err != nil || ev.Type == "" {
-			continue
-		}
-		events = append(events, ev)
-	}
-	return events
 }

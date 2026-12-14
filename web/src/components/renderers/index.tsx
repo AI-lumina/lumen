@@ -1,7 +1,7 @@
 // 渲染注册表：按 toolName 命中特化渲染器，未命中退回 JSON 兜底。
 // 新工具支持 = 在 renderers 表里加一行（不散落 if/else）。
 
-import type { ReactElement } from "react";
+import { memo, type ReactElement } from "react";
 import type { Message } from "../../types";
 import { DiffView } from "./diff";
 import { BashView } from "./bash";
@@ -77,7 +77,8 @@ const renderers: Record<string, ToolRenderer> = {
 // hasOwn 守卫：toolName 来自上传数据（不受约束），裸索引会命中 Object.prototype
 // 上的 "constructor"/"valueOf" 等键导致详情页崩溃。
 // 工具输出区尾部追加消息级图片（如随工具结果上传的截图）。
-export function RenderTool(m: Message): ReactElement {
+// memo：m 来自会话数据（引用稳定），父级因轮询/状态重渲染时整块工具卡不重渲染。
+export const RenderTool = memo(function RenderTool({ m }: { m: Message }): ReactElement {
   const r = m.toolName && Object.hasOwn(renderers, m.toolName) ? renderers[m.toolName] : undefined;
   const body = r ? r(m) : <JsonView m={m} />;
   return m.images && m.images.length > 0 ? (
@@ -88,4 +89,4 @@ export function RenderTool(m: Message): ReactElement {
   ) : (
     body
   );
-}
+});

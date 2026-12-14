@@ -28,13 +28,18 @@ export PATH="$PATH:/c/Program Files/Go/bin:$HOME/.bun/bin"
 bash scripts/release.sh
 ```
 
-脚本会跑全量测试 → 构建前端 → 交叉编译 → 在 `dist/` 产出：
+脚本会跑全量测试 → 构建前端 → 交叉编译 → 在 `dist/` 产出，随后自动做一遍发行包验收（解包核对
+sha256，用包里的二进制跑全部冒烟，并把 Linux 服务端在本机 WSL 里真跑一遍全流程；没有 WSL 的机器加
+`--skip-linux`，只打包加 `--no-verify`）：
 
 ```
 lumen-server-<版本>-linux64.zip      ← 本文档要用的（内含 lumen-server-linux + Dockerfile + DEPLOY.md）
-lumen-<版本>-win64.zip               ← 同事的 Windows 采集端
+lumen-<版本>-win64.zip               ← 同事的 Windows 客户端
 lumen-<版本>.sha256
 ```
+
+（本机自己试用走另一套 `dist-local/`：Windows 客户端 + Windows 服务端，见 DEPLOY.md §3。）
+版本号带 `-dirty` 后缀 = 工作树有未提交的改动，这种包别当正式版部署。
 
 记下 `<版本>`（git describe，形如 `ce756ea`），后面路径会用。
 
@@ -59,8 +64,9 @@ mkdir -p /www/lumen/data
 
 ## 3. 初始化管理员（要在公网可访问之前做）
 
-裸库状态下**第一个成功登录的用户自动成为 admin**——如果先把站点公开再建号，等于把
-admin 名额开放给任何碰巧先注册的人。所以顺序必须是：先预置管理员，再开放访问。
+系统**没有自助注册入口**：空库必须先 `-seed-admin` 建出第一个管理员，否则谁都登不进来。
+所以顺序必须是：先预置管理员，再开放访问。`-seed-admin` 只建号、打印角色后退出；正式起服务
+要用同一个数据目录（`LUMEN_DATA`）。
 
 ```bash
 cd /www/lumen
@@ -165,10 +171,11 @@ curl -s -X POST https://lumen.example.com/api/auth/password/login \
 
 ## 9. 客户端接入（同事电脑）
 
-1. 把本地 `dist/lumen-<版本>-win64.zip` 发给同事，解压得到 `lumen.exe`。
-2. 双击 `lumen.exe`（或命令行 `lumen login https://lumen.example.com`）→ 浏览器弹出授权页
-   → 用 admin 建好的账号登录并批准 → token 存入系统凭据管理器。
-3. `lumen install`：复制到稳定路径 + 注册开机自启 + 立即拉起后台采集。
+1. 把本地 `dist/lumen-<版本>-win64.zip` 发给同事，解压得到 `lumen.exe` 与 `defaults.json`（放同一目录）。
+   包里的 `defaults.json` 已写团队服务器地址；要改默认登录目标就编辑它，不必重装。
+2. 双击 `lumen.exe`，登录页已预填 `defaults.json` 里的地址（不对可直接改这一栏），用 admin 建好的账号
+   登录（或命令行 `lumen login https://lumen.example.com`，浏览器设备码授权）→ token 存入系统凭据管理器。
+3. `lumen install`：复制到稳定路径（`defaults.json` 一并拷过去）+ 注册开机自启 + 立即拉起后台采集。
 
 > **分享 S1 提醒**：当前版本客户端默认把本机 skill / MCP 的**元数据**（名称/描述/指纹，
 > 无内容、无密钥）上报到服务端。如不想要，`lumen share off` 一条命令关掉。
@@ -208,6 +215,6 @@ find /www/backup -name 'lumen-*.tar.gz' -mtime +14 -delete   # 保留 14 天
 | 大会话上传中途断开 | `proxy_read_timeout` / `proxy_send_timeout` 未放宽 |
 | 502 Bad Gateway | `systemctl status lumen` 看进程；多半是 LUMEN_SECRET 没配（服务启动即退出）或端口/地址不符 |
 | 登录报会话失效 | `LUMEN_SECRET` 换过——所有旧会话作废是预期行为，重新登录即可 |
-| 所有人都登不进且没有 admin | 用 `-seed-admin` 再预置一个（users 表非空时建出来的是普通成员，先删掉全部用户或直接改库） |
+| 所有人都登不进且没有 admin | 先停服务并备份数据目录；若还有已知密码的账号，用 sqlite3 把该账号提升为 admin（`UPDATE users SET role='admin' WHERE username='…';`）再登录改密码。**不要删全部用户**——会级联清掉会话与 ACL；`-seed-admin` 在非空库只会建出普通成员 |
 | 客户端 `lumen login` 后角色是 member 看不到东西 | 正常：ACL 默认不可见，admin 在权限矩阵里分配仓库后才可见；自己上传的永远自己可见 |
 | 卸载 | `systemctl disable --now lumen`，删 `/www/lumen` 和 unit 文件；宝塔里删站点 |

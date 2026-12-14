@@ -392,3 +392,62 @@ func TestPrepareUploadRejected(t *testing.T) {
 		t.Fatalf("status = %s detail = %s; want failed 服务端拒绝", status, detail)
 	}
 }
+
+// item_key 是多级链接的中间一跳（旧版本客户端把链接当成了真实路径上报）时，
+// 也要按最终目录里的文件打包：WalkDir 不进入作为根的链接，不解析到底就是
+// 空目录，指令会被当成环境错误一直重试到过期。
+func TestPrepareDraftFromLinkChain(t *testing.T) {
+	real, agents := skillFixture(t)
+	// real 是 ~/.claude/skills/demo；在它旁边造一个指向它的链接当 item_key。
+	mid := filepath.Join(filepath.Dir(filepath.Dir(real)), "library", "demo")
+	mkdir(t, filepath.Dir(mid))
+	linkDir(t, real, mid)
+	srv, captured := captureDraftServer(t)
+	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
+	job := share.Job{ID: "j11", Kind: "prepare", DraftID: "d11", ItemKey: mid, TargetKind: share.KindSkill}
+	status, detail, err := s.runPrepare(context.Background(), job, agents)
+	if err != nil {
+		t.Fatalf("链接形式的 item_key 应能打包，不是环境错误：%v", err)
+	}
+	if status != "ok" {
+		t.Fatalf("status = %s detail = %s; want ok", status, detail)
+	}
+	reqs := captured()
+	if len(reqs) != 1 {
+		t.Fatalf("requests = %d; want 1", len(reqs))
+	}
+	_, contents, err := share.InspectArchive(archivePart(t, reqs[0]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if body, ok := contents["SKILL.md"]; !ok || !strings.Contains(string(body), "description: d") {
+		t.Fatalf("包里没有实体目录里的 SKILL.md：%v", contents)
+	}
+}
+
+// archivePart 取出 multipart 请求里 archive 文件部件的字节。
+func archivePart(t *testing.T, c capturedRequest) []byte {
+	t.Helper()
+	_, params, err := mime.ParseMediaType(c.contentType)
+	if err != nil {
+		t.Fatal(err)
+	}
+	mr := multipart.NewReader(strings.NewReader(c.body), params["boundary"])
+	for {
+		p, err := mr.NextPart()
+		if errors.Is(err, io.EOF) {
+			t.Fatal("请求里没有 archive 部件")
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		if p.FormName() != "archive" {
+			continue
+		}
+		b, err := io.ReadAll(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+}

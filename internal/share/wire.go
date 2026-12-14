@@ -34,6 +34,9 @@ type CatalogItem struct {
 	ContentSHA string   `json:"contentSha"`          // skill：文件清单的指纹；mcp：换成密钥槽之后的定义的指纹
 	Agents     []string `json:"agents"`              // 哪些 agent 能看到它
 	NameClash  bool     `json:"nameClash,omitempty"` // 另有一份不同内容的同名条目
+	// Problem 非空表示这个条目进不了清单（目录里有链接、超过体积上限……）。
+	// 列出它只为让用户在网页上看到原因：此时 ContentSHA 为空，不能发起发布。
+	Problem string `json:"problem,omitempty"`
 
 	// skill
 	Description string `json:"description,omitempty"`
@@ -45,6 +48,7 @@ type CatalogItem struct {
 	Command     string   `json:"command,omitempty"`     // 只报可执行文件名
 	Secrets     []string `json:"secrets,omitempty"`     // 密钥槽名
 	HasLeftover bool     `json:"hasLeftover,omitempty"` // 有像密钥、却没有任何规则能把它变成槽的值
+	LocalOnly   bool     `json:"localOnly,omitempty"`   // 仅本机可用：地址是回环地址，或命令是绝对路径（MCPLocalOnly）
 }
 
 // CatalogReport 是设备整体上报的清单（PUT /api/device/catalog）。两个切片由
@@ -65,6 +69,10 @@ func (r CatalogReport) SHA() string {
 
 // 指令（GET /api/device/jobs 的响应）。S2 起返回 pending 的 prepare 指令；
 // Revoked/Updates 在 S3 之前保持为空。类型一次定义好，后面的里程碑不再改。
+
+// LongPollHeader 是服务端支持等待式取指令（GET /api/device/jobs?wait=N）时带的
+// 响应头。设备端据它判断服务端认不认 wait：旧服务端忽略 wait、立刻返回。
+const LongPollHeader = "X-Lumen-Long-Poll"
 
 // Job 是服务端下发给设备的一条指令。只带分享的 ID 与版本号，不带内容；
 // ItemKey 是例外（主设计 §10 有意为之）：prepare 要按它定位设备上的真实文件。
@@ -119,7 +127,7 @@ func ValidJobStatus(s string) bool { return slices.Contains(JobStatuses, s) }
 
 // InstallStates 是设备能上报的安装状态（device_installs.state 的 CHECK 白名单，
 // 迁移 0002）。上报与记账都以它为准。
-var InstallStates = []string{"ok", "modified", "missing", "needs_secret", "conflict", "source_revoked"}
+var InstallStates = []string{"ok", "partial", "modified", "missing", "needs_secret", "conflict", "source_revoked"}
 
 // ValidInstallState 报告 state 是否合法。
 func ValidInstallState(s string) bool { return slices.Contains(InstallStates, s) }
@@ -145,6 +153,9 @@ type ShareVersion struct {
 	Definition string   `json:"definition"`
 	Secrets    []string `json:"secrets"`
 	Size       int64    `json:"size"`
+	// LocalOnly：仅本机可用的 MCP（share.MCPLocalOnly 按定义算出，服务端填）。
+	// 导入确认框看不到设备清单，靠它提醒「装到别的设备上大概率不能用」。
+	LocalOnly bool `json:"localOnly,omitempty"`
 }
 
 // DeviceJobStatus 是一条指令的状态（GET /api/jobs/{id}，前端导入轮询用）。
@@ -169,6 +180,9 @@ type ShareRow struct {
 	Visibility     string `json:"visibility"`
 	Shared         bool   `json:"shared"`
 	CurrentVersion int    `json:"currentVersion"`
+	// ContentSHA 是当前版本的内容指纹：网页靠它判断设备上这一份是不是已经发过
+	// （一致 = 已是最新，不一致 = 可以发新版本）。还没有已发布的版本时为空。
+	ContentSHA string `json:"contentSha,omitempty"`
 	CreatedAt      int64  `json:"createdAt"`
 	UpdatedAt      int64  `json:"updatedAt"`
 }

@@ -212,28 +212,6 @@ func (d *DB) ReplaceCatalog(deviceID string, rows []CatalogRow) error {
 	return tx.Commit()
 }
 
-// ListCatalogForUser 列出用户所有设备的清单行，供跨设备归并。返回顺序由本查询
-// 的 ORDER BY 决定；api.handleShareCatalog 的归并顺序与展示顺序依赖这个契约。
-func (d *DB) ListCatalogForUser(userID string) ([]CatalogEntry, error) {
-	rows, err := d.Query(`SELECT c.device_id, c.kind, c.item_key, c.name, c.content_sha, c.meta, c.updated_at
-		FROM device_catalog c JOIN devices d ON d.id = c.device_id
-		WHERE d.user_id=?
-		ORDER BY c.kind, c.name, c.content_sha, c.device_id`, userID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []CatalogEntry{}
-	for rows.Next() {
-		var e CatalogEntry
-		if err := rows.Scan(&e.DeviceID, &e.Kind, &e.ItemKey, &e.Name, &e.ContentSHA, &e.Meta, &e.UpdatedAt); err != nil {
-			return nil, err
-		}
-		out = append(out, e)
-	}
-	return out, rows.Err()
-}
-
 func nonNil(s []string) []string {
 	if s == nil {
 		return []string{}
@@ -267,6 +245,12 @@ var ErrDraftNotReady = errors.New("share: draft not ready")
 // ErrBadVisibility 表示可见性取值非法（不是 team/private）。请求体错误：
 // writeDBErr 映射 400。
 var ErrBadVisibility = errors.New("share: bad visibility")
+
+// ErrNameInUse 表示要发布的草稿与发布者已有的一个分享同名、内容却不同，而草稿
+// 不是冲着那个分享来的（没带 shareId）：发出去会变成那个分享的新版本、替换掉
+// 正在用的内容，所以要用户确认（replace=true）才发。草稿保留，等确认后重发。
+// 冲突类错误：writeDBErr 映射 409。
+var ErrNameInUse = errors.New("share: name already used, replacing needs confirmation")
 
 // DraftRow 是草稿的库行投影。
 type DraftRow struct {
@@ -319,9 +303,11 @@ func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) 
 	if err != nil {
 		return "", "", err
 	}
+	// 进不了清单的条目（带着原因、没有内容指纹）也列在清单里，但没有可打包
+	// 的内容：按「条目已不在清单里」处理。
 	var catName, contentSHA string
 	err = d.QueryRow(`SELECT name, content_sha FROM device_catalog
-		WHERE device_id = ? AND kind = ? AND item_key = ?`, deviceID, kind, itemKey).
+		WHERE device_id = ? AND kind = ? AND item_key = ? AND content_sha != ''`, deviceID, kind, itemKey).
 		Scan(&catName, &contentSHA)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", "", fmt.Errorf("%w: %s", ErrCatalogMismatch, itemKey)
@@ -503,6 +489,21 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	return out, rows.Err()
 }
 
+// HasPendingJob 报告设备有没有待取的指令。等待式取指令（GET /api/device/jobs?wait=）
+// 挂起期间每秒问一次：一次走索引的单行查询。只问「有没有」，取明细仍走
+// ListPendingJobs（它顺带做过期清扫，不必每秒做）。
+func (d *DB) HasPendingJob(deviceID string) (bool, error) {
+	var one int
+	err := d.QueryRow(`SELECT 1 FROM jobs WHERE device_id = ? AND state = 'pending' LIMIT 1`, deviceID).Scan(&one)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SetJobResult 记录指令结果：share.JobStatuses（§7.5，状态白名单唯一来源）里
 // 只有 failed 落 failed 终态，其余合法状态都落 done；白名单外的值不该到达
 // 这里（API 层已拦），万一到达防御性也落 failed——未知结果不能记成成功。
@@ -552,9 +553,12 @@ func (d *DB) GetShareRow(userID, id string) (*ShareRow, error) {
 }
 
 func (d *DB) listShares(userID, id string) ([]ShareRow, error) {
+	// 当前版本的内容指纹经 LEFT JOIN 取出：版本行与分享行同事务写入，正常不会
+	// 缺；万一缺了按空串处理（网页显示成「可以发新版本」），不让整页列表失败。
 	q := `SELECT s.id, s.kind, s.name, s.owner_id, u.username, s.visibility, s.shared,
-		s.current_version, s.created_at, s.updated_at
+		s.current_version, COALESCE(v.content_sha, ''), s.created_at, s.updated_at
 		FROM shares s JOIN users u ON u.id = s.owner_id
+		LEFT JOIN share_versions v ON v.share_id = s.id AND v.version = s.current_version
 		WHERE (` + ShareCanSeeSQL + `)`
 	args := []any{userID}
 	if id != "" {
@@ -571,7 +575,7 @@ func (d *DB) listShares(userID, id string) ([]ShareRow, error) {
 	for rows.Next() {
 		var r ShareRow
 		if err := rows.Scan(&r.ID, &r.Kind, &r.Name, &r.OwnerID, &r.OwnerUsername,
-			&r.Visibility, &r.Shared, &r.CurrentVersion, &r.CreatedAt, &r.UpdatedAt); err != nil {
+			&r.Visibility, &r.Shared, &r.CurrentVersion, &r.ContentSHA, &r.CreatedAt, &r.UpdatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, r)
@@ -665,13 +669,16 @@ func (d *DB) SetShareFlag(shareID, callerID string, isAdmin bool, shared *bool, 
 // PublishDraft 把 ready 草稿发布为分享的新版本（事务）。
 // 校验：草稿 ready；设备清单条目与草稿同名（§7.4，设备把条目改名或删除后
 // 旧草稿拒绝发布）；已有分享且 content_sha 相同 → ErrContentUnchanged。
+// replace 是用户对「同名替换」的确认：草稿不带 shareId（点的是「开启分享」）
+// 而发布者已有同名、内容不同的分享时，没确认就返回 ErrNameInUse——发布等于
+// 把那份替换成新版本。带着 shareId 的草稿本来就是「发布新版本」，不需要确认。
 // 草稿归属（owner）由 API 层在发布前经 GetDraft 校验，本层以 draftID 为准。
 // 两条出路都消费草稿：发布成功删除；内容没变（无可发布之物）也删除，否则
-// 一份永远发不出去的 ready 草稿会卡住发布动作直到过期。
+// 一份永远发不出去的 ready 草稿会卡住发布动作直到过期。ErrNameInUse 不消费。
 // 错误映射建议（Task 4 的 writeDBErr）：ErrDraftNotReady → 409（发布先于设备
-// 上传，状态冲突）；ErrCatalogMismatch → 409（设备端改名/删除）；ErrBadVisibility
-// → 400（请求体取值非法）。
-func (d *DB) PublishDraft(draftID, visibility string, now int64) error {
+// 上传，状态冲突）；ErrCatalogMismatch → 409（设备端改名/删除）；ErrNameInUse
+// → 409（等用户确认）；ErrBadVisibility → 400（请求体取值非法）。
+func (d *DB) PublishDraft(draftID, visibility string, now int64, replace bool) error {
 	tx, err := d.Begin()
 	if err != nil {
 		return err
@@ -679,12 +686,12 @@ func (d *DB) PublishDraft(draftID, visibility string, now int64) error {
 	defer tx.Rollback()
 
 	var ownerID, deviceID, itemKey, kind, name, state string
-	var contentSHA, archiveSHA, definition, secrets sql.NullString
+	var contentSHA, archiveSHA, definition, secrets, draftShare sql.NullString
 	err = tx.QueryRow(`SELECT owner_id, device_id, item_key, kind, name, state,
-		content_sha, archive_sha, definition, secrets
+		content_sha, archive_sha, definition, secrets, share_id
 		FROM drafts WHERE id = ?`, draftID).
 		Scan(&ownerID, &deviceID, &itemKey, &kind, &name, &state,
-			&contentSHA, &archiveSHA, &definition, &secrets)
+			&contentSHA, &archiveSHA, &definition, &secrets, &draftShare)
 	if errors.Is(err, sql.ErrNoRows) {
 		return ErrNotFound
 	}
@@ -744,6 +751,11 @@ func (d *DB) PublishDraft(draftID, visibility string, now int64) error {
 			}
 			return ErrContentUnchanged
 		}
+		// 同名替换要确认：草稿不是冲着这个分享来的（没带 shareId），内容
+		// 又不同——发出去就是把这个分享换成另一份内容。
+		if !replace && !draftShare.Valid {
+			return ErrNameInUse
+		}
 	}
 
 	// share_versions 的 archive_sha：skill 从草稿带过来（blobs 主键），MCP 为 NULL
@@ -778,8 +790,10 @@ func (d *DB) PublishDraft(draftID, visibility string, now int64) error {
 	return tx.Commit()
 }
 
-// ListCatalogMerged 跨设备归并我的清单（资源库「我的」tab 的数据源）。
-// F9：catalog_enabled = 0 的设备不出现。G6：排序含 item_key 决胜（确定性）。
+// ListCatalogMerged 列出用户所有设备的清单行，供跨设备归并（资源库「我的」tab
+// 的数据源）。F9：catalog_enabled = 0 的设备不出现——它不再上传，库里留的是
+// 上次的快照。返回顺序由本查询的 ORDER BY 决定，api.handleShareCatalog 的
+// 归并顺序与展示顺序依赖这个契约；G6：排序含 item_key 决胜（确定性）。
 func (d *DB) ListCatalogMerged(userID string) ([]CatalogEntry, error) {
 	rows, err := d.Query(`SELECT c.device_id, c.kind, c.item_key, c.name, c.content_sha, c.meta, c.updated_at
 		FROM device_catalog c JOIN devices d ON d.id = c.device_id

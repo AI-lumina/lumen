@@ -4,7 +4,6 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -12,6 +11,7 @@ import (
 	"strings"
 	"time"
 
+	"lumen/internal/transcript"
 	"lumen/internal/transcript/zcode"
 )
 
@@ -52,6 +52,25 @@ func parseCommitFromOutput(output string, timestamp string) (Commit, bool) {
 	}, true
 }
 
+// commit 回读的行级预筛。上传之后整个文件还要再读一遍找 commit，而绝大多数行与
+// commit 无关：只有带工具块 / 函数调用的记录才可能产出 commit，其余行连 JSON 都不用
+// 解析。每次上传都会重扫，这笔钱省下来是纯赚。
+//
+//   - marker 必须逐字节出现在行里，解码出的类型才可能是目标类型（tool_use /
+//     tool_result / function_call / function_call_output）；
+//   - 行里带 \u 转义时不预筛：转义可以把这些字母拆开，老老实实解析。
+//
+// 两条合起来与「逐行解析」完全等价。
+const (
+	claudeToolMarker = `"tool_`
+	codexCallMarker  = `"function_call`
+	unicodeEscape    = `\u`
+)
+
+func mayHold(line []byte, marker string) bool {
+	return bytes.Contains(line, []byte(marker)) || bytes.Contains(line, []byte(unicodeEscape))
+}
+
 // claudeContentBlock 是 Claude 记录 message.content 数组的块超集。
 type claudeContentBlock struct {
 	Type  string `json:"type"`
@@ -67,50 +86,67 @@ type claudeContentBlock struct {
 // assistant 的 tool_use（command 含 git commit）与后续 user 的同 id tool_result
 // 配对，从结果文本解析 [branch sha] title。
 func ScanClaudeCommits(path string) ([]Commit, error) {
-	data, err := os.ReadFile(path)
+	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
 	}
-	var commits []Commit
-	pending := make(map[string]bool) // tool_use_id → 等待结果
+	defer f.Close()
+	s := &claudeCommitScanner{pending: make(map[string]bool)}
+	if err := transcript.FeedLines(f, s.feed); err != nil {
+		return nil, err
+	}
+	return s.commits, nil
+}
 
-	for _, line := range strings.Split(string(data), "\n") {
-		var rec struct {
-			Type      string `json:"type"`
-			Timestamp string `json:"timestamp"`
-			Message   struct {
-				Content json.RawMessage `json:"content"`
-			} `json:"message"`
-		}
-		if !jsonLine(line, &rec) {
-			continue
-		}
-		var blocks []claudeContentBlock
-		if json.Unmarshal(rec.Message.Content, &blocks) != nil {
-			continue // content 为字符串（普通消息）或坏块：与 commit 无关
-		}
+// claudeCommitScanner 逐行回读 commit（ScanClaudeCommits 的累积状态）。采集时
+// 它与转换器共用同一遍文件的读取，文件不用再读第二遍。
+type claudeCommitScanner struct {
+	pending map[string]bool // tool_use_id → 等待结果
+	commits []Commit
+}
 
-		switch rec.Type {
-		case "assistant":
-			for _, b := range blocks {
-				if b.Type == "tool_use" && b.ID != "" && reGitCommitCmd.MatchString(b.Input.Command) {
-					pending[b.ID] = true
-				}
+// feed 处理会话文件的一行。绝大多数行与 commit 无关，先做字节级预筛（mayHold），
+// 过得去的才解析。
+func (s *claudeCommitScanner) feed(line []byte) {
+	if !mayHold(line, claudeToolMarker) {
+		return
+	}
+	var rec struct {
+		Type      string `json:"type"`
+		Timestamp string `json:"timestamp"`
+		Message   struct {
+			Content json.RawMessage `json:"content"`
+		} `json:"message"`
+	}
+	if !jsonLineBytes(line, &rec) {
+		return
+	}
+	var blocks []claudeContentBlock
+	if json.Unmarshal(rec.Message.Content, &blocks) != nil {
+		return // content 为字符串（普通消息）或坏块：与 commit 无关
+	}
+
+	switch rec.Type {
+	case "assistant":
+		for _, b := range blocks {
+			if b.Type == "tool_use" && b.ID != "" && reGitCommitCmd.MatchString(b.Input.Command) {
+				s.pending[b.ID] = true
 			}
-		case "user":
-			for _, b := range blocks {
-				if b.Type != "tool_result" || !pending[b.ToolUseID] {
-					continue
-				}
-				delete(pending, b.ToolUseID) // 一次调用至多消费一个结果
-				if c, ok := parseCommitFromOutput(toolResultText(b.Content), recordTime(rec.Timestamp)); ok {
-					commits = append(commits, c)
-				}
+		}
+	case "user":
+		for _, b := range blocks {
+			if b.Type != "tool_result" || !s.pending[b.ToolUseID] {
+				continue
+			}
+			delete(s.pending, b.ToolUseID) // 一次调用至多消费一个结果
+			if c, ok := parseCommitFromOutput(toolResultText(b.Content), recordTime(rec.Timestamp)); ok {
+				s.commits = append(s.commits, c)
 			}
 		}
 	}
-	return commits, nil
 }
+
+func (s *claudeCommitScanner) finish() []Commit { return s.commits }
 
 // toolResultText 归一化 tool_result content：字符串直取；文本块数组拼接 text。
 func toolResultText(raw json.RawMessage) string {
@@ -148,44 +184,62 @@ func recordTime(ts string) string {
 // ScanCodexCommits 从 Codex rollout JSONL 回读成功的 git commit：
 // function_call（arguments 的 cmd/command 含 git commit）与同 call_id 的
 // function_call_output 配对解析。失败输出（fatal 等）不匹配即忽略。
-func ScanCodexCommits(path string) ([]Commit, error) {
-	data, err := os.ReadFile(path)
+// 传入一个线程的全部 rollout 段（.jsonl / .jsonl.zst）时按顺序合并后再扫描：
+// 一次调用与它的输出可能分落在相邻两段里。
+func ScanCodexCommits(paths ...string) ([]Commit, error) {
+	r, err := OpenCodexSegments(paths)
 	if err != nil {
 		return nil, err
 	}
-	var commits []Commit
-	pending := make(map[string]bool) // call_id → 等待结果
+	defer r.Close()
+	s := &codexCommitScanner{pending: make(map[string]bool)}
+	if err := transcript.FeedLines(r, s.feed); err != nil {
+		return nil, err
+	}
+	return s.commits, nil
+}
 
-	for _, line := range strings.Split(string(data), "\n") {
-		var rec struct {
-			Timestamp string `json:"timestamp"`
-			Payload   struct {
-				Type      string          `json:"type"`
-				CallID    string          `json:"call_id"`
-				Arguments string          `json:"arguments"`
-				Output    json.RawMessage `json:"output"`
-			} `json:"payload"`
-		}
-		if !jsonLine(line, &rec) {
-			continue
-		}
-		p := rec.Payload
+// codexCommitScanner 逐行回读 commit（ScanCodexCommits 的累积状态）；采集时
+// 与转换器共用同一遍读取。
+type codexCommitScanner struct {
+	pending map[string]bool // call_id → 等待结果
+	commits []Commit
+}
 
-		if p.Type == "function_call" && p.CallID != "" && p.Arguments != "" {
-			if reGitCommitCmd.MatchString(execCommandText(p.Arguments)) {
-				pending[p.CallID] = true
-			}
-			continue
+// feed 处理 rollout 的一行（先做字节级预筛，见 mayHold）。
+func (s *codexCommitScanner) feed(line []byte) {
+	if !mayHold(line, codexCallMarker) {
+		return
+	}
+	var rec struct {
+		Timestamp string `json:"timestamp"`
+		Payload   struct {
+			Type      string          `json:"type"`
+			CallID    string          `json:"call_id"`
+			Arguments string          `json:"arguments"`
+			Output    json.RawMessage `json:"output"`
+		} `json:"payload"`
+	}
+	if !jsonLineBytes(line, &rec) {
+		return
+	}
+	p := rec.Payload
+
+	if p.Type == "function_call" && p.CallID != "" && p.Arguments != "" {
+		if reGitCommitCmd.MatchString(execCommandText(p.Arguments)) {
+			s.pending[p.CallID] = true
 		}
-		if p.Type == "function_call_output" && p.CallID != "" && pending[p.CallID] {
-			delete(pending, p.CallID) // 一次调用至多消费一个结果
-			if c, ok := parseCommitFromOutput(codexOutputText(p.Output), recordTime(rec.Timestamp)); ok {
-				commits = append(commits, c)
-			}
+		return
+	}
+	if p.Type == "function_call_output" && p.CallID != "" && s.pending[p.CallID] {
+		delete(s.pending, p.CallID) // 一次调用至多消费一个结果
+		if c, ok := parseCommitFromOutput(codexOutputText(p.Output), recordTime(rec.Timestamp)); ok {
+			s.commits = append(s.commits, c)
 		}
 	}
-	return commits, nil
 }
+
+func (s *codexCommitScanner) finish() []Commit { return s.commits }
 
 // execCommandText 从 function_call arguments JSON 取 cmd/command 字符串。
 func execCommandText(arguments string) string {
@@ -311,7 +365,7 @@ func postCommitTrack(ctx context.Context, serverURL, token, sessionID, repoPath 
 	defer resp.Body.Close()
 	if resp.StatusCode != http.StatusOK {
 		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 256))
-		return fmt.Errorf("commit-track %s: status %d: %s", c.Sha, resp.StatusCode, strings.TrimSpace(string(snippet)))
+		return &statusError{label: "commit-track " + c.Sha, code: resp.StatusCode, body: strings.TrimSpace(string(snippet))}
 	}
 	return nil
 }

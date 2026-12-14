@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"strings"
 	"testing"
+	"time"
 )
 
 func TestUnmarshalTopLevel(t *testing.T) {
@@ -45,5 +46,68 @@ func TestZcodeSourceRoundtrip(t *testing.T) {
 	out, err := json.Marshal(tr)
 	if err != nil || !strings.Contains(string(out), `"source":"zcode"`) {
 		t.Fatalf("marshal = %s, %v", out, err)
+	}
+}
+
+func TestSessionTimes(t *testing.T) {
+	at := func(s string) *time.Time {
+		ts, err := time.Parse(time.RFC3339, s)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return &ts
+	}
+	cases := []struct {
+		name      string
+		top       time.Time
+		msgTimes  []*time.Time
+		wantStart string
+		wantLast  string
+	}{
+		{
+			// claude-code / codex：顶层是收尾时间，起点从最早消息取。
+			name:      "top-level is last activity",
+			top:       *at("2026-11-19T10:30:00Z"),
+			msgTimes:  []*time.Time{at("2026-11-19T10:00:00Z"), nil, at("2026-11-19T10:20:00Z")},
+			wantStart: "2026-11-19T10:00:00Z",
+			wantLast:  "2026-11-19T10:30:00Z",
+		},
+		{
+			// zcode / hook：顶层是会话创建时间，最后活动从最晚消息取。
+			name:      "top-level is session start",
+			top:       *at("2026-11-19T09:59:00Z"),
+			msgTimes:  []*time.Time{at("2026-11-19T10:00:00Z"), at("2026-11-19T10:20:00Z")},
+			wantStart: "2026-11-19T09:59:00Z",
+			wantLast:  "2026-11-19T10:20:00Z",
+		},
+		{
+			// 消息没有时间戳：退化为顶层时间。
+			name:      "messages without timestamps",
+			top:       *at("2026-11-19T10:00:00Z"),
+			msgTimes:  []*time.Time{nil, nil},
+			wantStart: "2026-11-19T10:00:00Z",
+			wantLast:  "2026-11-19T10:00:00Z",
+		},
+		{
+			name:      "no time information",
+			msgTimes:  nil,
+			wantStart: "0001-01-01T00:00:00Z",
+			wantLast:  "0001-01-01T00:00:00Z",
+		},
+	}
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			tr := UnifiedTranscript{Timestamp: c.top}
+			for _, ts := range c.msgTimes {
+				tr.Messages = append(tr.Messages, Message{Type: MsgUser, Timestamp: ts})
+			}
+			start, last := tr.SessionTimes()
+			if got := start.UTC().Format(time.RFC3339); got != c.wantStart {
+				t.Errorf("start = %s, want %s", got, c.wantStart)
+			}
+			if got := last.UTC().Format(time.RFC3339); got != c.wantLast {
+				t.Errorf("last = %s, want %s", got, c.wantLast)
+			}
+		})
 	}
 }

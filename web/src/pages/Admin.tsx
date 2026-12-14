@@ -1,19 +1,20 @@
-// /admin 管理后台：用户管理 + ACL 权限矩阵（本地 state 切换 tab）。
+// /admin 管理后台：用户管理 + ACL 权限矩阵 + 查看范围（本地 state 切换 tab）。
 // 页面级守卫：me.role !== "admin" 时渲染友好 403 页（服务端仍有 requireAdmin 兜底）。
 // 用户 tab 交互（internal/api/admin_handlers.go）：
 //   角色内联下拉（PUT role，乐观更新 + 失败回滚）、创建用户（409/400 展示）、
 //   行内重置密码小表单（客户端也校验 ≥8）、删除（confirm 后 DELETE，错误码透出）。
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link } from "react-router-dom";
 import { api, ApiError, fetchMe } from "../api";
-import type { AdminUserRow } from "../types";
+import type { AdminUserRow, VisibilityWindowInfo } from "../types";
 import { formatDateTime } from "../lib/format";
 import AclMatrix from "../components/AclMatrix";
+import TopNav from "../components/TopNav";
 
-type Tab = "users" | "acl";
+type Tab = "users" | "acl" | "window";
 
 export default function Admin() {
   const [tab, setTab] = useState<Tab>("users");
@@ -42,6 +43,7 @@ export default function Admin() {
 
   return (
     <div className="mx-auto max-w-4xl px-4 py-6">
+      <TopNav />
       <div className="mb-4 flex items-end justify-between gap-4">
         <h1 className="text-xl font-semibold tracking-tight">管理后台</h1>
         <Link to="/" className="text-xs text-zinc-500 hover:text-zinc-300">
@@ -56,9 +58,12 @@ export default function Admin() {
         <TabButton active={tab === "acl"} onClick={() => setTab("acl")}>
           权限矩阵
         </TabButton>
+        <TabButton active={tab === "window"} onClick={() => setTab("window")}>
+          查看范围
+        </TabButton>
       </div>
 
-      {tab === "users" ? <UsersTab /> : <AclMatrix />}
+      {tab === "users" ? <UsersTab /> : tab === "acl" ? <AclMatrix /> : <VisibilityWindowTab />}
     </div>
   );
 }
@@ -401,7 +406,7 @@ function CreateUserForm({
       <button
         type="submit"
         disabled={mut.isPending}
-        className="rounded-md bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-900 hover:bg-white disabled:opacity-50"
+        className="rounded-md bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-900 hover:brightness-110 disabled:opacity-50"
       >
         {mut.isPending ? "创建中…" : "创建用户"}
       </button>
@@ -475,7 +480,7 @@ function ResetPasswordForm({
         <button
           type="submit"
           disabled={mut.isPending}
-          className="rounded-md bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-900 hover:bg-white disabled:opacity-50"
+          className="rounded-md bg-zinc-100 px-3 py-2 text-sm font-medium text-zinc-900 hover:brightness-110 disabled:opacity-50"
         >
           {mut.isPending ? "保存中…" : "保存"}
         </button>
@@ -490,4 +495,135 @@ function ResetPasswordForm({
       {localError && <p className="mt-2 text-sm text-red-400">{localError}</p>}
     </div>
   );
+}
+
+// 查看范围 tab：设置查看时间下限（internal/api/visibility_handlers.go）。
+// 设置后普通用户只能看到「最后活动」在该时间之后的会话（含自己上传的旧会话）；
+// 管理员不受影响；清除 = 全部可见。影响面计数由服务端返回。
+function VisibilityWindowTab() {
+  const qc = useQueryClient();
+  const q = useQuery({
+    queryKey: ["visibility-window"],
+    queryFn: () => api<VisibilityWindowInfo>("/api/admin/visibility-window"),
+  });
+  // datetime-local 输入值（本地时间）；null = 服务端数据还没到、不回填。
+  const [value, setValue] = useState<string | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (value === null && q.data) {
+      setValue(q.data.sinceMs ? msToLocalInput(q.data.sinceMs) : "");
+    }
+  }, [q.data, value]);
+
+  const mut = useMutation({
+    mutationFn: (sinceMs: number | null) =>
+      api("/api/admin/visibility-window", {
+        method: "PUT",
+        body: JSON.stringify({ sinceMs }),
+      }),
+    onSuccess: () => {
+      setError(null);
+      setNotice("已保存");
+      void qc.invalidateQueries({ queryKey: ["visibility-window"] });
+      // 成员端的提示条来自 /api/me 的 visibilitySince。
+      void qc.invalidateQueries({ queryKey: ["me"] });
+    },
+    onError: (err) => {
+      setNotice(null);
+      setError(describeActionError(err));
+    },
+  });
+
+  function save() {
+    if (!value) {
+      mut.mutate(null); // 清空输入 = 清除限制
+      return;
+    }
+    const ms = new Date(value).getTime();
+    if (!Number.isFinite(ms) || ms < 0) {
+      setError("时间无效");
+      return;
+    }
+    mut.mutate(ms);
+  }
+
+  const hidden =
+    q.data == null ? null : q.data.totalSessions - q.data.visibleSessions;
+
+  return (
+    <div className="rounded-xl border border-zinc-800 bg-zinc-900/50 p-4">
+      <p className="text-sm font-medium text-zinc-200">查看时间下限</p>
+      <p className="mt-1 text-xs leading-5 text-zinc-500">
+        设置后，普通用户只能看到「最后活动」在该时间之后的会话——
+        <span className="text-amber-300">包括成员自己上传的旧会话</span>；管理员不受影响。
+        清除后恢复全部可见。
+      </p>
+
+      <div className="mt-3 flex flex-wrap items-center gap-2">
+        <input
+          type="datetime-local"
+          value={value ?? ""}
+          onChange={(e) => {
+            setValue(e.target.value);
+            setError(null);
+            setNotice(null);
+          }}
+          className={SELECT_CLS}
+          aria-label="查看时间下限"
+        />
+        <button
+          type="button"
+          onClick={save}
+          disabled={mut.isPending || value === null}
+          className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 hover:brightness-110 disabled:opacity-50"
+        >
+          {mut.isPending ? "保存中…" : "保存"}
+        </button>
+        <button
+          type="button"
+          onClick={() => {
+            setValue("");
+            mut.mutate(null);
+          }}
+          disabled={mut.isPending || q.data?.sinceMs == null}
+          className="rounded-md border border-zinc-700 px-3 py-1.5 text-sm text-zinc-400 hover:text-zinc-200 disabled:opacity-50"
+        >
+          清除（全部可见）
+        </button>
+      </div>
+
+      {q.data && (
+        <p className="mt-3 text-xs text-zinc-500">
+          {q.data.sinceMs ? (
+            <>
+              当前设置：仅显示 {formatDateTime(q.data.sinceMs)} 之后活跃的会话——可见{" "}
+              {q.data.visibleSessions} / 共 {q.data.totalSessions} 条（隐藏 {hidden} 条）。
+            </>
+          ) : (
+            <>当前未设置：全部 {q.data.totalSessions} 条会话对普通用户可见。</>
+          )}
+        </p>
+      )}
+
+      {error && (
+        <p className="mt-3 rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-sm text-red-300">
+          {error}
+        </p>
+      )}
+      {!error && notice && (
+        <p className="mt-3 rounded-md border border-emerald-900 bg-emerald-950/50 px-3 py-2 text-sm text-emerald-300">
+          {notice}
+        </p>
+      )}
+    </div>
+  );
+}
+
+// unix 毫秒 → datetime-local 输入值（本地时间，分钟精度）。
+function msToLocalInput(ms: number): string {
+  const d = new Date(ms);
+  const pad = (n: number) => String(n).padStart(2, "0");
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}T${pad(d.getHours())}:${pad(d.getMinutes())}`;
 }

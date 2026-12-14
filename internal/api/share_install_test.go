@@ -409,7 +409,7 @@ func TestDeviceInstallsReport(t *testing.T) {
 	for i, bad := range [][]share.InstallReport{
 		{{ShareID: teamID, Version: 1, State: "hacked", Agents: []string{"claude"}}},
 		{{ShareID: teamID, Version: 0, State: "ok", Agents: []string{"claude"}}},
-		{{ShareID: teamID, Version: 1, State: "ok", Agents: []string{"cursor"}}},
+		{{ShareID: teamID, Version: 1, State: "ok", Agents: []string{"nope"}}},
 		{{ShareID: teamID, Version: 1, State: "ok", Agents: []string{"claude"}, Detail: strings.Repeat("x", 2001)}},
 	} {
 		if code, _ := jsonRequest(t, tsrv, http.MethodPut, "Bearer "+env.otherToken, "/api/device/installs", bad); code != 400 {

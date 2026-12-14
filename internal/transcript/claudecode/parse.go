@@ -5,9 +5,9 @@
 package claudecode
 
 import (
+	"bytes"
 	"encoding/json"
 	"sort"
-	"strings"
 )
 
 // record 是一行会话记录的解析结果（仅保留转换关心的字段）。
@@ -109,63 +109,83 @@ type imageSource struct {
 //
 // 返回按 timestamp 升序（同刻按 uuid）扁平化的主链记录。
 func parseJSONL(data []byte) []record {
-	byUUID := make(map[string]record)
-	var order []string // 保留首次出现顺序，供排序 tie-break 稳定
+	p := newParser()
+	for line := range bytes.SplitSeq(data, []byte("\n")) {
+		p.feed(line)
+	}
+	return p.finish()
+}
 
-	for _, raw := range strings.Split(string(data), "\n") {
-		line := strings.TrimSpace(raw)
-		if line == "" {
-			continue
-		}
-		var rl rawLine
-		if err := json.Unmarshal([]byte(line), &rl); err != nil {
-			continue // 坏行跳过
-		}
-		if rl.Type == "summary" || rl.UUID == "" || rl.IsSidechain {
-			continue
-		}
+// parser 是 parseJSONL 的累积状态：输入已经在内存里时按 "\n" 切分喂入，输入是
+// 文件时由 transcript.FeedLines 逐行喂入（ConvertReader），两边走同一份逻辑。
+// 记录要全量按时间排序、按 uuid 去重，所以记录本身得都留着；留下的是解码器
+// 拷贝出来的字段（字符串、json.RawMessage），不指向输入的行缓冲。
+type parser struct {
+	byUUID map[string]record
+	order  []string // 保留首次出现顺序，供排序 tie-break 稳定
+}
 
-		rec := record{
-			uuid:             rl.UUID,
-			typ:              rl.Type,
-			timestamp:        rl.Timestamp,
-			isSidechain:      rl.IsSidechain,
-			isMeta:           rl.IsMeta,
-			isCompactSummary: rl.IsCompactSummary,
-			sessionID:        rl.SessionID,
-			cwd:              rl.Cwd,
-			gitBranch:        rl.GitBranch,
-			requestID:        rl.RequestID,
-			costUSD:          rl.CostUSD,
-			toolUseResult:    rl.ToolUseResult,
-		}
-		if rl.Message != nil {
-			rec.msgID = rl.Message.ID
-			rec.role = rl.Message.Role
-			rec.model = rl.Message.Model
-			rec.content = rl.Message.Content
-			var u rawUsage
-			if len(rl.Message.Usage) > 0 && json.Unmarshal(rl.Message.Usage, &u) == nil {
-				rec.usage = claudeUsage{
-					Input:         deref(u.InputTokens),
-					CacheCreation: deref(u.CacheCreationTokens),
-					CacheRead:     deref(u.CacheReadTokens),
-					Output:        deref(u.OutputTokens),
-					Reasoning:     deref(u.ReasoningOutputTokens),
-					present:       true,
-				}
-			}
-		}
+func newParser() *parser {
+	return &parser{byUUID: make(map[string]record)}
+}
 
-		if _, seen := byUUID[rec.uuid]; !seen {
-			order = append(order, rec.uuid)
-		}
-		byUUID[rec.uuid] = rec // 同 uuid 后写覆盖（fork 语义）
+// feed 解析一行。line 只在这次调用期间有效。
+func (p *parser) feed(line []byte) {
+	line = bytes.TrimSpace(line)
+	if len(line) == 0 {
+		return
+	}
+	var rl rawLine
+	if err := json.Unmarshal(line, &rl); err != nil {
+		return // 坏行跳过
+	}
+	if rl.Type == "summary" || rl.UUID == "" || rl.IsSidechain {
+		return
 	}
 
-	flat := make([]record, 0, len(order))
-	for _, id := range order {
-		flat = append(flat, byUUID[id])
+	rec := record{
+		uuid:             rl.UUID,
+		typ:              rl.Type,
+		timestamp:        rl.Timestamp,
+		isSidechain:      rl.IsSidechain,
+		isMeta:           rl.IsMeta,
+		isCompactSummary: rl.IsCompactSummary,
+		sessionID:        rl.SessionID,
+		cwd:              rl.Cwd,
+		gitBranch:        rl.GitBranch,
+		requestID:        rl.RequestID,
+		costUSD:          rl.CostUSD,
+		toolUseResult:    rl.ToolUseResult,
+	}
+	if rl.Message != nil {
+		rec.msgID = rl.Message.ID
+		rec.role = rl.Message.Role
+		rec.model = rl.Message.Model
+		rec.content = rl.Message.Content
+		var u rawUsage
+		if len(rl.Message.Usage) > 0 && json.Unmarshal(rl.Message.Usage, &u) == nil {
+			rec.usage = claudeUsage{
+				Input:         deref(u.InputTokens),
+				CacheCreation: deref(u.CacheCreationTokens),
+				CacheRead:     deref(u.CacheReadTokens),
+				Output:        deref(u.OutputTokens),
+				Reasoning:     deref(u.ReasoningOutputTokens),
+				present:       true,
+			}
+		}
+	}
+
+	if _, seen := p.byUUID[rec.uuid]; !seen {
+		p.order = append(p.order, rec.uuid)
+	}
+	p.byUUID[rec.uuid] = rec // 同 uuid 后写覆盖（fork 语义）
+}
+
+// finish 把累积的记录按 timestamp 升序（同刻按 uuid）扁平化。
+func (p *parser) finish() []record {
+	flat := make([]record, 0, len(p.order))
+	for _, id := range p.order {
+		flat = append(flat, p.byUUID[id])
 	}
 	sort.SliceStable(flat, func(i, j int) bool {
 		ti, tj := tsMillis(flat[i].timestamp), tsMillis(flat[j].timestamp)
@@ -175,6 +195,15 @@ func parseJSONL(data []byte) []record {
 		return flat[i].uuid < flat[j].uuid
 	})
 	return flat
+}
+
+// dedupeKey 是消息去重键。原先是把各部分拼成一个字符串——等于把正文再拷一份
+// 留在 map 里；结构体键的字符串字段直接引用正文，不多占内存。
+type dedupeKey struct {
+	msgID    string // assistant 块所在消息的 id；user 消息留空
+	ts       string
+	text     string
+	thinking bool // assistant：thinking 块与 text 块正文相同时也要分开算
 }
 
 func deref(p *int64) int64 {

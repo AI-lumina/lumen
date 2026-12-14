@@ -23,6 +23,7 @@ func New(d *db.DB, secret string) *Server {
 	s.router = chi.NewRouter()
 	s.router.Use(middleware.RequestID, middleware.Recoverer, middleware.Logger)
 	s.router.Use(securityHeaders)
+	s.router.Use(compressResponses)
 	s.router.Route("/api", func(r chi.Router) {
 		r.Post("/auth/password/login", s.handlePasswordLogin)
 		r.Post("/auth/logout", s.handleLogout)
@@ -31,16 +32,90 @@ func New(d *db.DB, secret string) *Server {
 		r.Group(func(prot chi.Router) {
 			prot.Use(s.requireAuth)
 			prot.Get("/me", s.handleMe)
+			prot.Get("/agents", s.handleAgents)
 			prot.Post("/device/approve", s.handleDeviceApprove)
 			prot.Post("/device/deny", s.handleDeviceDeny)
 			prot.Get("/repos", s.handleListRepos)
 			prot.Get("/transcripts", s.handleListTranscripts)
+			prot.Get("/transcripts/folders", s.handleListFolders)
+			prot.Post("/transcripts/prune", s.handlePruneTranscripts)
 			prot.Get("/transcripts/{id}", s.handleGetTranscript)
+			// 会话侧「关联任务」：已挂的任务 + 可挑选的项目与任务。
+			prot.Get("/transcripts/{id}/tasks", s.handleTranscriptTasks)
+			// 普通成员分享自己的会话：单会话/整文件夹，指定成员/全体成员。
+			// 与技能/MCP 的 /api/shares 分开命名，避免两套「分享」混淆。
+			prot.Get("/users/directory", s.handleUserDirectory)
+			prot.Get("/session-shares", s.handleListSessionShares)
+			prot.Post("/session-shares", s.handleCreateSessionShare)
+			prot.Delete("/session-shares/{id}", s.handleDeleteSessionShare)
 			prot.Get("/stats/overview", s.handleStatsOverview)
+			// 统计页（AI 使用观察）：一页汇总 + 两个下钻列表。
+			prot.Get("/stats/usage", s.handleUsageOverview)
+			prot.Get("/stats/usage/sessions", s.handleUsageSessions)
+			prot.Get("/stats/usage/tasks", s.handleUsageTasks)
 			prot.Get("/blobs/{sha}", s.handleBlobServe)
 			prot.Head("/blobs/{sha}", s.handleBlobServe)
+			prot.Post("/blobs/exists", s.handleBlobExists)
 			prot.Post("/ingest", s.handleIngest)
 			prot.Post("/commit-track", s.handleCommitTrack)
+			// 协作：项目（设计文档 2026-12-03-lumen-collaboration-design.md §11）。
+			prot.Get("/projects", s.handleProjectsList)
+			prot.Post("/projects", s.handleProjectCreate)
+			prot.Get("/projects/{id}", s.handleProjectGet)
+			prot.Patch("/projects/{id}", s.handleProjectUpdate)
+			prot.Post("/projects/{id}/archive", s.handleProjectArchive)
+			prot.Delete("/projects/{id}", s.handleProjectDelete)
+			// 协作：项目的成员与仓库。
+			prot.Post("/projects/{id}/members", s.handleMemberAdd)
+			prot.Patch("/projects/{id}/members/{userId}", s.handleMemberRole)
+			prot.Delete("/projects/{id}/members/{userId}", s.handleMemberRemove)
+			prot.Post("/projects/{id}/repos", s.handleProjectRepoAdd)
+			prot.Delete("/projects/{id}/repos/{repoId}", s.handleProjectRepoRemove)
+			// 项目的目录关联：成员把自己的工作目录关联到项目，目录下的会话归属项目。
+			prot.Post("/projects/{id}/folders", s.handleProjectFolderAdd)
+			prot.Delete("/projects/{id}/folders/{folderId}", s.handleProjectFolderRemove)
+			// 团队工作台：计划、资产、专家、技能。
+			prot.Get("/projects/{id}/todos", s.handleTodosList)
+			prot.Post("/projects/{id}/todos", s.handleTodoCreate)
+			prot.Patch("/projects/{id}/todos/{todoId}", s.handleTodoUpdate)
+			prot.Delete("/projects/{id}/todos/{todoId}", s.handleTodoDelete)
+			prot.Get("/projects/{id}/assets", s.handleAssetsList)
+			prot.Post("/projects/{id}/assets", s.handleAssetCreate)
+			prot.Patch("/projects/{id}/assets/{assetId}", s.handleAssetUpdate)
+			prot.Delete("/projects/{id}/assets/{assetId}", s.handleAssetDelete)
+			prot.Get("/projects/{id}/experts", s.handleExpertsList)
+			prot.Post("/projects/{id}/experts", s.handleExpertCreate)
+			prot.Patch("/projects/{id}/experts/{expertId}", s.handleExpertUpdate)
+			prot.Delete("/projects/{id}/experts/{expertId}", s.handleExpertDelete)
+			prot.Get("/projects/{id}/skills", s.handleSkillsList)
+			prot.Post("/projects/{id}/skills", s.handleSkillCreate)
+			prot.Patch("/projects/{id}/skills/{skillId}", s.handleSkillUpdate)
+			prot.Delete("/projects/{id}/skills/{skillId}", s.handleSkillDelete)
+			// 协作：任务与简报。
+			prot.Get("/tasks", s.handleTasksList)
+			prot.Post("/projects/{id}/tasks", s.handleTaskCreate)
+			prot.Get("/tasks/{id}", s.handleTaskGet)
+			prot.Patch("/tasks/{id}", s.handleTaskUpdate)
+			prot.Delete("/tasks/{id}", s.handleTaskDelete)
+			prot.Post("/tasks/{id}/restore", s.handleTaskRestore)
+			prot.Get("/tasks/{id}/brief", s.handleTaskBrief)
+			// 协作：评论与动态。
+			prot.Post("/tasks/{id}/comments", s.handleCommentAdd)
+			prot.Patch("/comments/{id}", s.handleCommentEdit)
+			prot.Delete("/comments/{id}", s.handleCommentDelete)
+			prot.Get("/events", s.handleEventsList)
+			// 协作：附件。
+			prot.Post("/tasks/{id}/attachments", s.handleAttachmentUpload)
+			prot.Get("/attachments/{id}", s.handleAttachmentDownload)
+			prot.Delete("/attachments/{id}", s.handleAttachmentDelete)
+			// 协作：任务的关联会话。
+			prot.Get("/tasks/{id}/sessions", s.handleTaskSessions)
+			prot.Post("/tasks/{id}/sessions", s.handleTaskSessionLink)
+			prot.Delete("/tasks/{id}/sessions/{transcriptId}", s.handleTaskSessionUnlink)
+			// 协作任务：显式参与人（不改变项目级任务可见性）。
+			prot.Get("/tasks/{id}/collaborators", s.handleTaskCollaboratorsList)
+			prot.Post("/tasks/{id}/collaborators", s.handleTaskCollaboratorSet)
+			prot.Delete("/tasks/{id}/collaborators/{userId}", s.handleTaskCollaboratorRemove)
 
 			// Skill / MCP 分享（设计文档 2026-11-27-lumen-share-design.md §8）。
 			// S2 发布：prepare、草稿确认、列表、详情、开关。静态段 /shares/catalog、
@@ -86,6 +161,9 @@ func New(d *db.DB, secret string) *Server {
 				admin.Delete("/admin/transcripts/{id}", s.handleAdminDeleteTranscript)
 				admin.Get("/admin/acl", s.handleAdminGetACL)
 				admin.Put("/admin/acl", s.handleAdminPutACL)
+				// 查看时间下限：设置后普通用户只看得到该时间之后活跃的会话。
+				admin.Get("/admin/visibility-window", s.handleGetVisibilityWindow)
+				admin.Put("/admin/visibility-window", s.handleSetVisibilityWindow)
 				admin.Post("/admin/users/{id}/reset-password", s.handleAdminResetPassword)
 				admin.Delete("/admin/users/{id}", s.handleAdminDeleteUser)
 			})

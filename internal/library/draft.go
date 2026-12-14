@@ -60,16 +60,22 @@ func (s *Syncer) runPrepare(ctx context.Context, job share.Job, agents agentcfg.
 // prepareSkill 打包一个 skill 目录：读文件（排除规则与扫描同源）→ 逐文件
 // redact 阻断 → 规范 tar.gz → 上传草稿。
 func (s *Syncer) prepareSkill(ctx context.Context, job share.Job, agents agentcfg.Config) (string, string, error) {
+	// item_key 是清单里的真实路径，但旧版本客户端会把多级链接的中间一跳当成
+	// 真实路径上报：解析到底再走目录，WalkDir 不进入作为根的链接。
+	src, _, err := agentcfg.Resolve(job.ItemKey)
+	if err != nil {
+		return "", "", err
+	}
 	files := map[string][]byte{}
 	exec := map[string]bool{}
-	err := filepath.WalkDir(job.ItemKey, func(p string, d os.DirEntry, err error) error {
+	err = filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
-		if p == job.ItemKey {
+		if p == src {
 			return nil
 		}
-		rel, rerr := filepath.Rel(job.ItemKey, p)
+		rel, rerr := filepath.Rel(src, p)
 		if rerr != nil {
 			return rerr
 		}

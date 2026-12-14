@@ -19,8 +19,9 @@ import (
 
 const defaultServerHost = "http://127.0.0.1:3000"
 
-// defaultHost 返回双击引导 / 缺省登录用的服务器地址：内嵌配置（defaults.json，
-// 随发行包打包）优先，回退本机 3000。显式 `lumen login <host>` / --host 永远可覆盖。
+// defaultHost 返回双击引导 / 缺省登录用的服务器地址：读可编辑的 defaults.json
+// （设备配置目录优先，其次可执行文件旁边；本地包带本机地址、服务器包带团队
+// 地址），都没有才回退本机 3000。显式 `lumen login <host>` / --host 永远可覆盖。
 func defaultHost() string {
 	if u := client.DefaultServerURL(); u != "" {
 		return u
@@ -29,17 +30,24 @@ func defaultHost() string {
 }
 
 var commands = map[string]func([]string) error{
-	"login":   cmdLogin,
-	"status":  cmdStatus,
-	"watch":   cmdWatch,
-	"install": cmdInstall,
-	"upload":  cmdUpload,
-	"allow":   cmdAllow,
-	"deny":    cmdDeny,
-	"share":   cmdShare,
-	"logout":  cmdLogout,
-	"secret":  cmdSecret,
-	"library": cmdLibrary,
+	"login":       cmdLogin,
+	"status":      cmdStatus,
+	"watch":       cmdWatch,
+	"install":     cmdInstall,
+	"upload":      cmdUpload,
+	"pull":        cmdPull,
+	"allow":       cmdAllow,
+	"deny":        cmdDeny,
+	"share":       cmdShare,
+	"logout":      cmdLogout,
+	"secret":      cmdSecret,
+	"library":     cmdLibrary,
+	"hook":        cmdHook,
+	"hooks":       cmdHooks,
+	"mcp":         cmdMcp,
+	"sync":        cmdSync,
+	"ui":          cmdUi,
+	"prune-codex": cmdPruneCodex,
 }
 
 func main() {
@@ -59,7 +67,9 @@ func main() {
 	}
 
 	if len(args) == 0 {
-		if err := guidedSetup(guidedHost); err != nil {
+		// 无参数（双击 exe）的入口按构建标签二选一：桌面窗口构建直接开壳，
+		// 浏览器构建走终端里的引导。
+		if err := runNoArgs(guidedHost); err != nil {
 			fmt.Fprintln(os.Stderr, "lumen:", err)
 			os.Exit(1)
 		}
@@ -68,18 +78,30 @@ func main() {
 
 	fn, ok := commands[args[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|allow|deny|share|secret|library|logout>\n", args[0])
+		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|pull|allow|deny|share|secret|library|hooks|sync|mcp|ui|prune-codex|logout>\n", args[0])
 		fmt.Fprintln(os.Stderr, "  login <host>   设备码登录（浏览器授权）")
 		fmt.Fprintln(os.Stderr, "  status         登录态 + watcher 运行状态")
 		fmt.Fprintln(os.Stderr, "  watch          启动会话采集循环 [--once|--backfill|--interval 10s|--quiet]")
 		fmt.Fprintln(os.Stderr, "  install        复制到稳定路径 + 注册开机自启 + 立即拉起")
 		fmt.Fprintln(os.Stderr, "  upload <file>  手动上传单个会话文件")
+		fmt.Fprintln(os.Stderr, "  pull <会话id>  把 Codex 会话同步到本机 Codex，接着聊 [--cwd <目录>]")
+		fmt.Fprintln(os.Stderr, "  prune-codex    清理历史误采的 Codex subagent 会话（按当前登录用户）")
 		fmt.Fprintln(os.Stderr, "  allow / deny   允许/禁止当前目录对应仓库上传")
 		fmt.Fprintln(os.Stderr, "  share on|off   打开/关闭 skill 与 MCP 清单的上报")
+		fmt.Fprintln(os.Stderr, "  hooks install|remove|status [--tool <id>]")
+		fmt.Fprintln(os.Stderr, "                 安装/卸载/查看各 agent 工具的 hook 采集条目（显式写配置）")
+		fmt.Fprintln(os.Stderr, "  mcp            运行 MCP server（由 agent 作为子进程启动）")
+		fmt.Fprintln(os.Stderr, "  mcp install|uninstall|status [--print]")
+		fmt.Fprintln(os.Stderr, "                 写入/移除/查看两家的 lumen MCP 条目；--print 只打印条目供手工粘贴")
 		fmt.Fprintln(os.Stderr, "  secret set|rm <MCP名> <槽名>")
 		fmt.Fprintln(os.Stderr, "                 录入/删除共享 MCP 的密钥（隐藏输入，存 OS keyring）")
 		fmt.Fprintln(os.Stderr, "  library list | uninstall <name>")
 		fmt.Fprintln(os.Stderr, "                 查看本机已装的分享 / 本地卸载")
+		fmt.Fprintln(os.Stderr, "  sync <仓库地址> [--ref main] | off | status")
+		fmt.Fprintln(os.Stderr, "                 团队仓库对账（skills/MCP 随仓库装/改/卸）：配置并立即拉一轮 / 关闭并卸载 / 查看状态")
+		fmt.Fprintln(os.Stderr, "  ui             lumen 图形界面：登录与登录后的全部业务（默认构建=浏览器窗口；")
+		fmt.Fprintln(os.Stderr, "                 -tags wails 构建=桌面窗口+托盘，双击 exe 直接进；已登录时自动拉起后台采集）")
+		fmt.Fprintln(os.Stderr, "                 [--addr 127.0.0.1:0] [--no-open] [--browser] [--detach 后台分离启动]")
 		fmt.Fprintln(os.Stderr, "  logout         退出登录（吊销服务端会话，清除本机凭据与采集指纹）")
 		os.Exit(2)
 	}
@@ -120,7 +142,7 @@ func guidedSetup(hostFlag string) error {
 		}
 		fmt.Println("欢迎使用 lumen —— AI 团队会话采集客户端")
 		if host == "" {
-			// 无内嵌默认（自定义构建清空了 defaults.json）：交互式输入服务器地址
+			// 默认配置里没有地址（defaultServerHost 也拿不到）：交互式输入服务器地址
 			fmt.Print("服务器地址：")
 			line, _ := in.ReadString('\n')
 			if host = strings.TrimSpace(line); host == "" {
@@ -151,9 +173,10 @@ func requireAuth() (host, token string, err error) {
 	return host, token, nil
 }
 
-// watcherRunning 用单例锁端口探测 watcher 是否在运行。
+// watcherRunning 用单例锁端口探测 watcher 是否在运行（地址经
+// watcher.SingletonProbeAddr：与锁本身同一来源，认 LUMEN_SINGLETON_PORT 覆盖）。
 func watcherRunning() bool {
-	conn, err := net.DialTimeout("tcp", watcher.SingletonAddr, 500*time.Millisecond)
+	conn, err := net.DialTimeout("tcp", watcher.SingletonProbeAddr(), 500*time.Millisecond)
 	if err != nil {
 		return false
 	}

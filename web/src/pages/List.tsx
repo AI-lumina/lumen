@@ -1,13 +1,20 @@
-// 会话列表：仓库筛选 + 防抖搜索（前端过滤已加载页）+ IntersectionObserver 无限滚动。
-// 列表行字段来自 TranscriptRow（queries.go）；repo 名称由 /api/repos 的 id 映射解析。
+// 会话列表：左侧项目文件夹栏（按 cwd 归类）+ 仓库次级筛选 + 防抖搜索 + 无限滚动。
+// folder 选择存 URL（?folder=<cwd>），统计卡片跟随；名称/父目录由 lib/folder 派生。
+// 本人会话的行上有「分享」与「关联任务」两个入口。
 
 import { useEffect, useMemo, useRef, useState } from "react";
-import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link, useNavigate } from "react-router-dom";
-import { api, apiPost, fetchMe } from "../api";
-import type { RepoRow, TranscriptRow } from "../types";
-import { formatCost, formatRelativeTime, formatTokens } from "../lib/format";
+import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
+import { Link, useSearchParams } from "react-router-dom";
+import { api, fetchMe } from "../api";
+import type { FolderGroup, RepoRow, TranscriptRow } from "../types";
+import { formatCost, formatDateTime, formatRelativeTime, formatTokens } from "../lib/format";
+import { folderName } from "../lib/folder";
 import StatsCards from "../components/StatsCards";
+import TopNav from "../components/TopNav";
+import FolderSidebar from "../components/FolderSidebar";
+import SourceBadge from "../components/SourceBadge";
+import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
+import LinkTaskDialog from "../components/LinkTaskDialog";
 
 const PAGE_SIZE = 20;
 
@@ -16,26 +23,30 @@ interface TranscriptsPage {
   nextCursor: string; // 空串 = 没有下一页（read_handlers.go）
 }
 
-function SourceBadge({ source }: { source: string }) {
-  const cls =
-    source === "claude-code"
-      ? "border-sky-800 bg-sky-950/60 text-sky-300"
-      : source === "codex"
-        ? "border-emerald-800 bg-emerald-950/60 text-emerald-300"
-        : source === "zcode"
-          ? "border-violet-800 bg-violet-950/60 text-violet-300"
-          : "border-zinc-700 bg-zinc-800 text-zinc-400";
-  return (
-    <span className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${cls}`}>
-      {source === "zcode" ? "ZCode" : source}
-    </span>
-  );
-}
-
 export default function List() {
+  const [searchParams, setSearchParams] = useSearchParams();
+  const folder = searchParams.has("folder") ? (searchParams.get("folder") ?? "") : null;
   const [repo, setRepo] = useState("");
   const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
+  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
+  const [linkTarget, setLinkTarget] = useState<{ id: string; label: string } | null>(null);
+  // 分享入口只对本人会话显示；wire 上没有 userId（Go json:"-"），按唯一的用户名判断。
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meName = meQ.data?.user.username ?? "";
+  const visibilitySince = meQ.data?.visibilitySince ?? null;
+
+  function selectFolder(key: string | null) {
+    setSearchParams(
+      (prev) => {
+        const next = new URLSearchParams(prev);
+        if (key === null) next.delete("folder");
+        else next.set("folder", key);
+        return next;
+      },
+      { replace: false },
+    );
+  }
 
   // 搜索 300ms 防抖
   useEffect(() => {
@@ -43,18 +54,34 @@ export default function List() {
     return () => clearTimeout(t);
   }, [searchInput]);
 
+  const foldersQ = useQuery({
+    queryKey: ["folders"],
+    queryFn: () => api<{ folders: FolderGroup[] }>("/api/transcripts/folders"),
+  });
+  const folders = useMemo(() => foldersQ.data?.folders ?? [], [foldersQ.data]);
+  const totalSessions = useMemo(
+    () => folders.reduce((n, f) => n + f.sessions, 0),
+    [folders],
+  );
+  const folderNames = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const f of folders) map.set(f.key, folderName(f.path));
+    return map;
+  }, [folders]);
+  const folderKey = folder ?? "";
+  const activeFolder = folder === null ? null : folders.find((f) => f.key === folderKey);
+  const folderMissing = folder !== null && !folders.some((f) => f.key === folderKey);
+
   const rq = useQuery({
     queryKey: ["repos"],
     queryFn: () => api<{ repos: RepoRow[] }>("/api/repos"),
   });
 
-  // 登录态 / 角色（仅用于 admin 导航入口的显隐）
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe });
-
   const tq = useInfiniteQuery({
-    queryKey: ["transcripts", repo],
+    queryKey: ["transcripts", folder, repo],
     queryFn: ({ pageParam }) => {
       const qs = new URLSearchParams({ limit: String(PAGE_SIZE) });
+      if (folder !== null) qs.set("folder", folder);
       if (repo) qs.set("repo", repo);
       if (pageParam) qs.set("cursor", String(pageParam));
       return api<TranscriptsPage>(`/api/transcripts?${qs.toString()}`);
@@ -77,12 +104,17 @@ export default function List() {
 
   const filtered = useMemo(() => {
     if (!search) return all;
-    return all.filter(
-      (t) =>
+    return all.filter((t) => {
+      const cwd = t.cwd ?? "";
+      const name = folderNames.get(cwd) ?? folderName(cwd);
+      return (
         (t.model ?? "").toLowerCase().includes(search) ||
-        t.username.toLowerCase().includes(search),
-    );
-  }, [all, search]);
+        t.username.toLowerCase().includes(search) ||
+        name.toLowerCase().includes(search) ||
+        cwd.toLowerCase().includes(search)
+      );
+    });
+  }, [all, search, folderNames]);
 
   // 无限滚动哨兵
   const sentinelRef = useRef<HTMLDivElement | null>(null);
@@ -103,134 +135,259 @@ export default function List() {
 
   const initialLoading = tq.isLoading;
   const loadError = tq.error;
+  const repoFiltered = repo !== "";
+  const searchFiltered = search !== "";
 
-  // 退出登录：服务端吊销会话 → 清空缓存（避免下一个用户看到残留渲染）→ 回登录页。
-  const navigate = useNavigate();
-  const queryClient = useQueryClient();
-  async function onLogout() {
-    try {
-      await apiPost("/api/auth/logout");
-    } catch {
-      // 会话已失效（401 会跳登录页）也继续清理本地状态
-    }
-    queryClient.clear();
-    navigate("/login", { replace: true });
+  let emptyTitle = "没有匹配的会话";
+  if (repoFiltered || searchFiltered) {
+    emptyTitle = "当前筛选下没有会话";
+  } else if (folder !== null) {
+    emptyTitle = "这个文件夹还没有会话";
+  } else if (all.length === 0) {
+    emptyTitle = "还没有任何会话";
   }
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-6">
-      <div className="mb-4 flex items-end justify-between gap-4">
-        <h1 className="text-xl font-semibold tracking-tight">lumen</h1>
-        <div className="flex items-center gap-2">
-          <Link
-            to="/shares"
-            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-          >
-            资源库
-          </Link>
-          {meQ.data?.user.role === "admin" && (
-            <Link
-              to="/admin"
-              className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-            >
-              管理
-            </Link>
+    <div className="mx-auto max-w-7xl px-4 py-6">
+      <TopNav>
+        <select
+          value={folder === null ? "__all__" : folder}
+          onChange={(e) => selectFolder(e.target.value === "__all__" ? null : e.target.value)}
+          className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-300 outline-none focus:border-zinc-500 lg:hidden"
+        >
+          <option value="__all__">全部会话</option>
+          {folders.map((f) => (
+            <option key={f.key || "__uncategorized__"} value={f.key}>
+              {folderName(f.path)}
+            </option>
+          ))}
+          {folderMissing && (
+            <option value={folderKey}>{folderName(folderKey)}</option>
           )}
-          <button
-            type="button"
-            onClick={onLogout}
-            title={`退出 ${meQ.data?.user.username ?? ""}`}
-            className="rounded-md border border-zinc-700 px-2.5 py-1.5 text-sm text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-          >
-            退出
-          </button>
-          <input
-            type="search"
-            placeholder="搜索模型 / 用户…"
-            value={searchInput}
-            onChange={(e) => setSearchInput(e.target.value)}
-            className="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-zinc-500"
-          />
-          <select
-            value={repo}
-            onChange={(e) => setRepo(e.target.value)}
-            className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-300 outline-none focus:border-zinc-500"
-          >
-            <option value="">全部仓库</option>
-            {(rq.data?.repos ?? []).map((r) => (
-              <option key={r.id} value={r.id}>
-                {r.repo}
-              </option>
-            ))}
-          </select>
-        </div>
-      </div>
+        </select>
+        <input
+          type="search"
+          placeholder="搜索模型 / 用户 / 目录…"
+          value={searchInput}
+          onChange={(e) => setSearchInput(e.target.value)}
+          className="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-zinc-500"
+        />
+        <select
+          value={repo}
+          onChange={(e) => setRepo(e.target.value)}
+          className="rounded-md border border-zinc-700 bg-zinc-950 px-2 py-1.5 text-sm text-zinc-300 outline-none focus:border-zinc-500"
+        >
+          <option value="">全部仓库</option>
+          {(rq.data?.repos ?? []).map((r) => (
+            <option key={r.id} value={r.id}>
+              {r.repo}
+            </option>
+          ))}
+        </select>
+      </TopNav>
 
-      {/* 统计卡片区（个人/团队 + 7/30 天窗口 + daily 柱状图） */}
-      <StatsCards />
+      <div className="lg:grid lg:grid-cols-[240px_minmax(0,1fr)] lg:gap-6">
+        <FolderSidebar
+          folders={folders}
+          total={totalSessions}
+          active={folder}
+          loading={foldersQ.isLoading}
+          error={foldersQ.isError}
+          onSelect={selectFolder}
+          onRetry={() => void foldersQ.refetch()}
+        />
 
-      {initialLoading && <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>}
-      {!initialLoading && loadError && (
-        <p className="py-16 text-center text-sm text-red-400">
-          加载失败：{loadError instanceof Error ? loadError.message : "未知错误"}
-        </p>
-      )}
-      {!initialLoading && !loadError && filtered.length === 0 && (
-        <div className="rounded-xl border border-dashed border-zinc-800 py-16 text-center">
-          <p className="text-sm text-zinc-400">
-            {all.length === 0 ? "还没有任何会话" : "没有匹配的会话"}
-          </p>
-          {all.length === 0 ? (
-            <p className="mt-1 text-xs text-zinc-600">
-              在仓库里安装 lumen CLI 后，agent 会话会自动出现在这里
+        <main className="min-w-0">
+          {/* 管理员设置了查看时间下限：普通用户只看得到该时间之后活跃的会话，提示一句 */}
+          {visibilitySince !== null && meQ.data?.user.role !== "admin" && (
+            <p className="mb-3 rounded-md border border-amber-900/60 bg-amber-950/40 px-3 py-2 text-xs text-amber-300">
+              管理员设置了查看范围：仅显示 {formatDateTime(visibilitySince)} 之后活跃过的会话。
             </p>
-          ) : (
-            <p className="mt-1 text-xs text-zinc-600">换个搜索词或清空筛选试试</p>
           )}
-        </div>
-      )}
+          {/* 统计卡片区（跟随选中文件夹；个人/团队 + 7/30 天窗口 + daily 柱状图） */}
+          <StatsCards folder={folder} />
 
-      <div className="space-y-2">
-        {filtered.map((t) => (
-          <Link
-            key={t.id}
-            to={`/t/${t.id}`}
-            className="block rounded-lg border border-zinc-800 bg-zinc-900/50 px-4 py-3 transition-colors hover:border-zinc-600"
-          >
-            <div className="flex items-center justify-between gap-3">
-              <div className="flex min-w-0 items-center gap-2">
-                <SourceBadge source={t.source} />
-                <span className="truncate text-sm text-zinc-200">
-                  {t.model ?? "未知模型"}
+          {folder !== null && (
+            <div className="mb-3 flex flex-wrap items-baseline gap-2">
+              <h2 className="truncate text-sm font-semibold text-zinc-100">
+                {folderName(folder)}
+              </h2>
+              <span
+                className="truncate font-mono text-[11px] text-zinc-500"
+                title={folder || "未归类"}
+              >
+                {folder || "未归类"}
+              </span>
+              {activeFolder && (
+                <span className="shrink-0 text-xs text-zinc-500">
+                  {activeFolder.sessions} 会话
                 </span>
+              )}
+              {activeFolder && activeFolder.mine > 0 && (
+                <button
+                  type="button"
+                  onClick={() =>
+                    setShareTarget({
+                      scope: "folder",
+                      folder: folderKey,
+                      label: folderKey
+                        ? `${folderName(folderKey)}（${folderKey}）`
+                        : "未归类",
+                    })
+                  }
+                  className="shrink-0 text-xs text-sky-400 hover:underline"
+                  title={`分享你在该文件夹上传的 ${activeFolder.mine} 个会话（含以后新增）`}
+                >
+                  分享此文件夹
+                </button>
+              )}
+              <button
+                type="button"
+                onClick={() => selectFolder(null)}
+                className="shrink-0 text-xs text-sky-400 hover:underline"
+              >
+                全部会话
+              </button>
+            </div>
+          )}
+
+          {initialLoading && <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>}
+          {!initialLoading && loadError && (
+            <p className="py-16 text-center text-sm text-red-400">
+              加载失败：{loadError instanceof Error ? loadError.message : "未知错误"}
+            </p>
+          )}
+          {!initialLoading && !loadError && filtered.length === 0 && (
+            <div className="rounded-xl border border-dashed border-zinc-800 py-16 text-center">
+              <p className="text-sm text-zinc-400">{emptyTitle}</p>
+              {repoFiltered || searchFiltered ? (
+                <div className="mt-2 flex justify-center gap-3">
+                  {repoFiltered && (
+                    <button
+                      type="button"
+                      onClick={() => setRepo("")}
+                      className="text-xs text-sky-400 hover:underline"
+                    >
+                      清除仓库筛选
+                    </button>
+                  )}
+                  {searchFiltered && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSearchInput("");
+                        setSearch("");
+                      }}
+                      className="text-xs text-sky-400 hover:underline"
+                    >
+                      清除搜索
+                    </button>
+                  )}
+                </div>
+              ) : folder === null && all.length === 0 ? (
+                <p className="mt-1 text-xs text-zinc-600">
+                  在仓库里安装 lumen CLI 后，agent 会话会自动出现在这里
+                </p>
+              ) : null}
+            </div>
+          )}
+
+          <div className="space-y-2">
+            {filtered.map((t) => (
+              <div
+                key={t.id}
+                className="flex items-stretch rounded-lg border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-zinc-600"
+              >
+                <Link to={`/t/${t.id}`} className="block min-w-0 flex-1 px-4 py-3">
+                  <div className="flex items-center justify-between gap-3">
+                    <div className="flex min-w-0 items-center gap-2">
+                      <SourceBadge source={t.source} />
+                      <span className="truncate text-sm text-zinc-200">
+                        {t.model ?? "未知模型"}
+                      </span>
+                    </div>
+                    <span className="shrink-0 text-xs text-zinc-500">
+                      {formatRelativeTime(t.createdAt)}
+                    </span>
+                  </div>
+                  <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-500">
+                    {folder === null && (
+                      <span className="truncate" title={t.cwd ?? "未归类"}>
+                        📁 {folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")}
+                      </span>
+                    )}
+                    {t.repoId && <span className="truncate">{repoNames.get(t.repoId) ?? t.repoId}</span>}
+                    <span>{t.messageCount} 条消息</span>
+                    <span>
+                      <span className="text-emerald-400">+{t.linesAdded}</span>{" "}
+                      <span className="text-red-400">−{t.linesRemoved}</span>
+                    </span>
+                    <span>
+                      {formatTokens(t.totalTokens)} tok · {formatCost(t.costUsd)}
+                    </span>
+                    <span className="ml-auto">@{t.username}</span>
+                  </div>
+                </Link>
+                {meName !== "" && t.username === meName && (
+                  <>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setShareTarget({
+                          scope: "session",
+                          transcriptId: t.id,
+                          folder: t.cwd ?? "",
+                          label: `${t.model ?? "未知模型"} · ${
+                            folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")
+                          }`,
+                        })
+                      }
+                      title="分享这个会话（可只分享这一个，或整个文件夹）"
+                      className="shrink-0 border-l border-zinc-800 px-3 text-xs text-sky-400 transition-colors hover:bg-zinc-800/60 hover:text-sky-300"
+                    >
+                      分享
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setLinkTarget({
+                          id: t.id,
+                          label: `${t.model ?? "未知模型"} · ${
+                            folderNames.get(t.cwd ?? "") ?? folderName(t.cwd ?? "")
+                          }`,
+                        })
+                      }
+                      title="把这条会话挂到任务上（会话需先归属某个项目）"
+                      className="shrink-0 rounded-r-lg border-l border-zinc-800 px-3 text-xs text-emerald-400 transition-colors hover:bg-zinc-800/60 hover:text-emerald-300"
+                    >
+                      关联任务
+                    </button>
+                  </>
+                )}
               </div>
-              <span className="shrink-0 text-xs text-zinc-500">
-                {formatRelativeTime(t.createdAt)}
-              </span>
-            </div>
-            <div className="mt-2 flex flex-wrap items-center gap-x-4 gap-y-1 text-xs text-zinc-500">
-              {t.repoId && <span className="truncate">{repoNames.get(t.repoId) ?? t.repoId}</span>}
-              <span>{t.messageCount} 条消息</span>
-              <span>
-                <span className="text-emerald-400">+{t.linesAdded}</span>{" "}
-                <span className="text-red-400">−{t.linesRemoved}</span>
-              </span>
-              <span>
-                {formatTokens(t.totalTokens)} tok · {formatCost(t.costUsd)}
-              </span>
-              <span className="ml-auto">@{t.username}</span>
-            </div>
-          </Link>
-        ))}
+            ))}
+          </div>
+
+          {/* 无限滚动哨兵 */}
+          <div ref={sentinelRef} className="h-4" />
+          {tq.isFetchingNextPage && (
+            <p className="py-4 text-center text-xs text-zinc-600">加载更多…</p>
+          )}
+          {!tq.hasNextPage && all.length > 0 && (
+            <p className="py-6 text-center text-xs text-zinc-700">到底了</p>
+          )}
+        </main>
       </div>
 
-      {/* 无限滚动哨兵 */}
-      <div ref={sentinelRef} className="h-4" />
-      {tq.isFetchingNextPage && (
-        <p className="py-4 text-center text-xs text-zinc-600">加载更多…</p>
+      {shareTarget && (
+        <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
       )}
-      {!tq.hasNextPage && all.length > 0 && (
-        <p className="py-6 text-center text-xs text-zinc-700">到底了</p>
+      {linkTarget && (
+        <LinkTaskDialog
+          transcriptId={linkTarget.id}
+          label={linkTarget.label}
+          onClose={() => setLinkTarget(null)}
+        />
       )}
     </div>
   );

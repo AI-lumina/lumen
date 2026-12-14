@@ -1,11 +1,9 @@
-// MCP 配置写入与删除（主设计 §7.6 步骤 3 的"三件保障"与 §7.7）。
-// Claude 的 ~/.claude.json 全程（读-改-写）在 Claude Code 自己的锁内；
-// 备份先于写入；替换经 configedit 的原子最小改动。spec 必须已经把密钥槽
-// 解析成真实值（library 层负责）——这里原样写入。
+// MCP 配置写入与删除的入口（主设计 §7.6 的"三件保障"与 §7.7）。
+// 具体形状按 agent 描述表的格式族分派（mcp_formats.go）；这里只做入口校验、
+// 码表与 Codex 的 TOML 族，以及备份/原子写。
 package agentcfg
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -19,89 +17,134 @@ import (
 )
 
 // WriteMCP 把 spec 写进 agent 的用户级 MCP 配置，条目名 name。backupDir 非空
-// 时先把原文件备份进去（三件套之二）。只支持 stdio/http；sse 的分流在调用方
-// （SupportsSSE）。
+// 时先把原文件备份进去（三件套之二）。不支持的传输返回
+// ErrUnsupportedTransport，由调用方按终态 unsupported 处理。
 func WriteMCP(c Config, agent, name string, spec share.MCPSpec, backupDir string) error {
 	if !share.ValidName(name) {
 		return fmt.Errorf("agentcfg: 条目名不合法：%q", name)
 	}
-	switch agent {
-	case share.AgentClaude:
-		return writeClaudeMCP(c, agent, name, spec, backupDir)
-	case share.AgentCodex:
-		return writeCodexMCP(c, agent, name, spec, backupDir)
-	default:
+	as, ok := Spec(agent)
+	if !ok || !as.HasMCP() {
 		return ErrUnsupported
 	}
+	if !as.Supports(spec.Transport) {
+		return fmt.Errorf("%w: %s 不支持 %s", ErrUnsupportedTransport, agent, spec.Transport)
+	}
+	if err := validateMCPSpec(spec); err != nil {
+		return err
+	}
+	path := ""
+	if paths := c.MCMPaths(agent); len(paths) > 0 {
+		path = paths[0]
+	}
+	if path == "" {
+		return ErrUnsupported
+	}
+	switch as.MCP.Format {
+	case MCPCodex:
+		return writeCodexPath(path, agent, name, spec, backupDir)
+	case MCPHermes:
+		return writeHermesMCP(path, agent, name, spec, backupDir)
+	case MCPDSH:
+		return writeDSHMCP(path, agent, name, spec, backupDir)
+	case MCPNone:
+		return ErrUnsupported
+	default:
+		return writeJSONMCP(path, as.MCP, agent, name, spec, backupDir)
+	}
 }
 
-// claudeEntry 是写入 ~/.claude.json 的条目形状。stdio 不写 type（Claude Code
-// 的缺省就是 stdio）；http/sse 写 type——sse 不写的话读端会按"有 url 即
-// http"推断，传输语义就丢了。空字段省略。
-type claudeEntry struct {
-	Type    string            `json:"type,omitempty"`
-	Command string            `json:"command,omitempty"`
-	Args    []string          `json:"args,omitempty"`
-	Env     map[string]string `json:"env,omitempty"`
-	URL     string            `json:"url,omitempty"`
-	Headers map[string]string `json:"headers,omitempty"`
+// DeleteMCP 从 agent 配置删条目。changed=false 表示本来就没有（§7.5：目标
+// 已不存在，直接成功）。
+func DeleteMCP(c Config, agent, name string, backupDir string) (bool, error) {
+	if !share.ValidName(name) {
+		return false, fmt.Errorf("agentcfg: 条目名不合法：%q", name)
+	}
+	as, ok := Spec(agent)
+	if !ok || !as.HasMCP() {
+		return false, ErrUnsupported
+	}
+	path := ""
+	if paths := c.MCMPaths(agent); len(paths) > 0 {
+		path = paths[0]
+	}
+	if path == "" {
+		return false, ErrUnsupported
+	}
+	switch as.MCP.Format {
+	case MCPCodex:
+		return deleteCodexPath(path, agent, name, backupDir)
+	case MCPHermes:
+		return deleteYAMLEntry(path, agent, name, false, backupDir)
+	case MCPDSH:
+		return deleteYAMLEntry(path, agent, name, true, backupDir)
+	case MCPNone:
+		return false, ErrUnsupported
+	default:
+		return deleteJSONMCP(path, as.MCP, agent, name, backupDir)
+	}
 }
 
-func claudeEntryOf(spec share.MCPSpec) claudeEntry {
-	e := claudeEntry{Command: spec.Command, Args: spec.Args, Env: spec.Env,
-		URL: spec.URL, Headers: spec.Headers}
+// ReadMCP 读取 agent 的用户级 MCP 配置，转成中立定义，按名字排序。配置文件
+// 不存在返回空切片：这台机器没装或没配过，不是错误。解析失败返回错误，调用方
+// 把它记成"这个 agent 的 MCP 读不了"，不影响别的。
+//
+// 读出来的定义里，值都还是原样（含密钥）；换成密钥槽是调用方的事
+// （share.ExtractSecrets）。
+func (c Config) ReadMCP(agent string) ([]share.MCPSpec, error) {
+	as, ok := Spec(agent)
+	if !ok {
+		return nil, ErrUnsupported
+	}
+	if !as.HasMCP() {
+		return []share.MCPSpec{}, nil
+	}
+	paths := c.MCMPaths(agent)
+	if len(paths) == 0 {
+		return []share.MCPSpec{}, nil
+	}
+	path := paths[0]
+	var out []share.MCPSpec
+	var err error
+	switch as.MCP.Format {
+	case MCPCodex:
+		out, err = readCodexMCP(path)
+	case MCPHermes:
+		out, err = readHermesMCP(path)
+	case MCPDSH:
+		out, err = readDSHMCP(path)
+	case MCPNone:
+		return []share.MCPSpec{}, nil
+	default:
+		out, err = readJSONMCP(path, as.MCP)
+	}
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
+func validateMCPSpec(spec share.MCPSpec) error {
 	switch spec.Transport {
-	case share.TransportHTTP:
-		e.Type = share.TransportHTTP
-	case share.TransportSSE:
-		e.Type = share.TransportSSE
+	case share.TransportStdio:
+		if spec.Command == "" {
+			return fmt.Errorf("agentcfg: stdio 缺 command")
+		}
+	case share.TransportHTTP, share.TransportSSE:
+		if spec.URL == "" {
+			return fmt.Errorf("agentcfg: %s 缺 url", spec.Transport)
+		}
+	default:
+		return fmt.Errorf("agentcfg: 未知传输 %q", spec.Transport)
 	}
-	return e
+	return nil
 }
 
-func writeClaudeMCP(c Config, agent, name string, spec share.MCPSpec, backupDir string) error {
-	if err := c.Fill(); err != nil {
-		return err
-	}
-	val, err := json.Marshal(claudeEntryOf(spec))
-	if err != nil {
-		return err
-	}
-	release, err := configedit.ConfigLock(c.ClaudeJSON)
-	if err != nil {
-		return err // ErrHeld：调用方按环境级失败处理，下一轮重试
-	}
-	defer release()
-	raw, err := os.ReadFile(c.ClaudeJSON)
-	if err != nil && !errors.Is(err, os.ErrNotExist) {
-		return err
-	}
-	if errors.Is(err, os.ErrNotExist) {
-		raw = []byte("{}")
-	}
-	out, err := configedit.SetJSONMember(raw, "mcpServers", name, val)
-	if err != nil {
-		return err
-	}
-	if err := backupFile(c.ClaudeJSON, backupDir, agent); err != nil {
-		return err
-	}
-	mode := os.FileMode(0o644)
-	if fi, err := os.Stat(c.ClaudeJSON); err == nil {
-		mode = fi.Mode().Perm()
-	}
-	return configedit.WriteAtomic(c.ClaudeJSON, out, mode)
-}
-
-// writeCodexMCP 写 ~/.codex/config.toml 的 [mcp_servers.<name>]。env/headers
-// 写成子表（Codex 文档的惯用形）；transport 分流：stdio 写 command/args/env，
-// http 写 url/http_headers。表头行必须带方括号（TOMLTableKey 的契约是无括号
-// 点分键，供 kv 裸键与表头拼装共用）；kv 行保持无括号。
-func writeCodexMCP(c Config, agent, name string, spec share.MCPSpec, backupDir string) error {
-	if err := c.Fill(); err != nil {
-		return err
-	}
-	path := filepath.Join(c.CodexDir, "config.toml")
+// writeCodexPath 写 [mcp_servers.<name>]。env/headers 写成子表（Codex 文档的
+// 惯用形）；transport 分流：stdio 写 command/args/env，http 写
+// url/http_headers。表头行必须带方括号（TOMLTableKey 的契约是无括号点分键）。
+func writeCodexPath(path, agent, name string, spec share.MCPSpec, backupDir string) error {
 	table := configedit.TOMLTableKey([]string{"mcp_servers", name})
 	lines := []string{"[" + table + "]"}
 	envName := configedit.TOMLTableKey([]string{"mcp_servers", name, "env"})
@@ -127,7 +170,7 @@ func writeCodexMCP(c Config, agent, name string, spec share.MCPSpec, backupDir s
 			lines = append(lines, tomlKVLines(spec.Headers)...)
 		}
 	default:
-		return fmt.Errorf("agentcfg: codex 不支持 %s 传输", spec.Transport)
+		return fmt.Errorf("%w: codex 不支持 %s", ErrUnsupportedTransport, spec.Transport)
 	}
 	raw, err := os.ReadFile(path)
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
@@ -140,10 +183,22 @@ func writeCodexMCP(c Config, agent, name string, spec share.MCPSpec, backupDir s
 	if err != nil {
 		return err
 	}
-	if err := backupFile(path, backupDir, agent); err != nil {
-		return err
+	return backupAndWrite(path, out, agent, backupDir)
+}
+
+func deleteCodexPath(path, agent, name string, backupDir string) (bool, error) {
+	raw, err := os.ReadFile(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, nil
 	}
-	return configedit.WriteAtomic(path, out, 0o644)
+	if err != nil {
+		return false, err
+	}
+	out, changed, err := configedit.DelTOMLTable(raw, []string{"mcp_servers", name})
+	if err != nil || !changed {
+		return false, err
+	}
+	return true, backupAndWrite(path, out, agent, backupDir)
 }
 
 func tomlKVLines(m map[string]string) []string {
@@ -159,65 +214,19 @@ func tomlKVLines(m map[string]string) []string {
 	return lines
 }
 
-// DeleteMCP 从 agent 配置删条目。changed=false 表示本来就没有（§7.5：目标
-// 已不存在，直接成功）。
-func DeleteMCP(c Config, agent, name string, backupDir string) (bool, error) {
-	// 与 WriteMCP 对齐的入口校验（纵深防御）：名字不合法就不该碰任何文件。
-	if !share.ValidName(name) {
-		return false, fmt.Errorf("agentcfg: 条目名不合法：%q", name)
+// backupAndWrite 是写入的收尾：先备份（backupDir 非空），再原子替换。
+func backupAndWrite(path string, out []byte, agent, backupDir string) error {
+	mode := os.FileMode(0o644)
+	if fi, err := os.Stat(path); err == nil {
+		mode = fi.Mode().Perm()
 	}
-	switch agent {
-	case share.AgentClaude:
-		if err := c.Fill(); err != nil {
-			return false, err
-		}
-		release, err := configedit.ConfigLock(c.ClaudeJSON)
-		if err != nil {
-			return false, err
-		}
-		defer release()
-		raw, err := os.ReadFile(c.ClaudeJSON)
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		out, changed, err := configedit.DelJSONMember(raw, "mcpServers", name)
-		if err != nil || !changed {
-			return false, err
-		}
-		if err := backupFile(c.ClaudeJSON, backupDir, agent); err != nil {
-			return false, err
-		}
-		mode := os.FileMode(0o644)
-		if fi, err := os.Stat(c.ClaudeJSON); err == nil {
-			mode = fi.Mode().Perm()
-		}
-		return true, configedit.WriteAtomic(c.ClaudeJSON, out, mode)
-	case share.AgentCodex:
-		if err := c.Fill(); err != nil {
-			return false, err
-		}
-		path := filepath.Join(c.CodexDir, "config.toml")
-		raw, err := os.ReadFile(path)
-		if errors.Is(err, os.ErrNotExist) {
-			return false, nil
-		}
-		if err != nil {
-			return false, err
-		}
-		out, changed, err := configedit.DelTOMLTable(raw, []string{"mcp_servers", name})
-		if err != nil || !changed {
-			return false, err
-		}
-		if err := backupFile(path, backupDir, agent); err != nil {
-			return false, err
-		}
-		return true, configedit.WriteAtomic(path, out, 0o644)
-	default:
-		return false, ErrUnsupported
+	if err := backupFile(path, backupDir, agent); err != nil {
+		return err
 	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	return configedit.WriteAtomic(path, out, mode)
 }
 
 // backupFile 把 path 复制进 backupDir/<unixmilli>/<agent>-<文件名>。backupDir

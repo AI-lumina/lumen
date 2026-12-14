@@ -73,6 +73,8 @@ skill 和 MCP 的配置散落在每个人的机器上（`~/.claude/skills`、`~/
 
 ### 3.2 两家 agent 的官方位置与语法
 
+> 2026-12-07 起资源分发扩到 25 家：唯一事实源是 `internal/agentcfg/agents.go` 的描述表，格式族与取舍见 `plans/2026-12-07-lumen-all-agent-distribution.md`。本节两家内容仍是最初真机验证的基线，新增工具不要往这里抄。
+
 | | Claude Code | Codex |
 |---|---|---|
 | 用户级 skill 目录 | `~/.claude/skills/<name>/SKILL.md` | `~/.codex/skills/`，也读 `~/.agents/skills/` |
@@ -299,7 +301,7 @@ const ShareCanSeeSQL = `((s.visibility = 'team' AND s.shared = 1) OR s.owner_id 
 - **skill**：Claude Code 与 Codex 的用户级目录，加上 `~/.agents/skills`。条目是含 `SKILL.md` 的目录；链接先解析出真实目录。
 - **MCP**：`~/.claude.json` 的 `mcpServers`、`~/.codex/config.toml` 的 `mcp_servers`。
 
-归并：skill 按**真实路径**，MCP 按**提取密钥槽之后的定义**的 hash。同一份内容出现在多个 agent 面前是一个条目，`agents` 字段列出谁能看到它。两个不同的真实目录同名就是两个条目，都标 `nameClash`，**不能发布**。
+归并：skill 按**真实路径**，MCP 按**提取密钥槽之后的定义**的 hash。同一份内容出现在多个 agent 面前是一个条目，`agents` 字段列出谁能看到它。两个不同的真实目录同名、内容不同就是两个条目，都标 `nameClash`。**`nameClash` 不阻止发布**：点哪一行就是在选哪一份，网页在行里写明这一份在哪；真要撞上已发布的同名分享，发布时要再确认一次（§15.2 J3、J4）。名字相同、内容也相同的不算 `nameClash`（§15.2 J1）。进不了清单的 skill（目录里有链接、超过体积上限）带着原因上报，没有 `content_sha`，不能发布（§15.2 J8）。
 
 上报的内容：
 
@@ -360,7 +362,7 @@ const ShareCanSeeSQL = `((s.visibility = 'team' AND s.shared = 1) OR s.owner_id 
 
 ### 7.5 指令通道
 
-设备首次 tick 时 `POST /api/device/register`（主机名、平台、版本、检测到的 agent），之后每轮 `GET /api/device/jobs`。响应有三部分：
+设备首次 tick 时 `POST /api/device/register`（主机名、平台、版本、检测到的 agent），之后每轮 `GET /api/device/jobs`。取指令可以带 `?wait=N` 等待式地取：有指令立即返回，没有就由服务端 hold 最多 N 秒（§15.2 J7）。响应有三部分：
 
 - `jobs`：待执行的指令。
 - `revoked`：本机已装、但已对该用户不可见的分享。
@@ -392,7 +394,7 @@ const ShareCanSeeSQL = `((s.visibility = 'team' AND s.shared = 1) OR s.owner_id 
 
 1. 下载包，校验 sha256 与版本的 `archive_sha` 一致。
 2. 解包到 `<配置目录>/library/tmp/` 下的临时目录，与实体目录在同一个卷上。拒绝绝对路径、`..` 和任何链接条目；解压后总量不超过 100MB，文件数不超过 5000。
-3. 对本机每个检测到的受支持 agent 做冲突检查：agent 的 skills 目录下已有同名的非 lumen 条目，或 `~/.agents/skills` 下已有同名。`~/.agents/skills` 对两个 agent 都检查，因为 Codex 直接读它，而 Claude Code 是否读它没有确认，宁可贵一点。**先全部检查，再落盘，全有或全无。**
+3. 对本机每个检测到的受支持 agent 做冲突检查：agent 的 skills 目录下已有同名的非 lumen 条目，或 `~/.agents/skills` 下已有同名。`~/.agents/skills` 对两个 agent 都检查，因为 Codex 直接读它，而 Claude Code 是否读它没有确认，宁可贵一点。已有的同名链接是 lumen 建的、但属于另一个分享时同样算冲突，不覆盖（§15.2 J5）。**先全部检查，再落盘，全有或全无。**
 4. 实体移到 `<配置目录>/library/skills/<shareID>/<version>/`，在各 agent 的 skills 目录建链接 `<name>` 指向它。
 5. 记账。
 
@@ -428,7 +430,7 @@ const ShareCanSeeSQL = `((s.visibility = 'team' AND s.shared = 1) OR s.owner_id 
 
 **卸载**。入口有两个：网页的"卸载"按钮下发 `uninstall` 指令；`lumen library uninstall <name>` 在本地直接执行。
 
-- skill：删除 agent 目录里的链接，**只删链接本身**。实体目录没被改过就删除，改过就移到 backup。链接已经不指向 lumen 的实体目录（被用户换掉了）就不动，报告出来。
+- skill：删除 agent 目录里的链接，**只删链接本身**。实体目录没被改过就删除，改过就移到 backup。链接已经不指向**这个分享**的实体目录（被用户换掉了，或属于另一个分享）就不动，报告出来（§15.2 J5）。
 - MCP：当前条目与记账条目一致才删除。用户改过就保留，只清除记账，报告"条目已被修改，保留未删"。
 
 **撤回**：客户端收到 `revoked` 后只把本地记账标为 `source_revoked`，不删任何东西。"撤回并卸载"是一条普通的 `uninstall` 指令，`reason` 是 `revoked`。分享重新可见之后，下一轮的 `revoked` 里不再有它，状态随之恢复。
@@ -497,7 +499,7 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 | 区块 | 内容 |
 |---|---|
 | 分享列表 | Skill 与 MCP 两个 tab。每行是名字、发布者、版本、更新时间，右侧"安装到我的设备"（选设备）。已装的显示本机状态：已是最新、有新版本、本机已修改、缺密钥、冲突、来源已撤回、已被移除 |
-| 我的清单 | 按设备分组。每行是名字、描述、来源 agent、可见于哪些 agent，右侧"开启分享"；已开启的显示"发布新版本"。`nameClash` 的条目置灰并说明原因 |
+| 我的清单 | 按设备分组。每行是名字、描述、来源 agent、可见于哪些 agent，右侧"开启分享"；已发布的分享，设备上的内容与当前版本不同时显示"发布新版本"，相同时显示"已是最新"。`nameClash` 的条目不置灰，行里写明这里分享的是哪一份（skill 给路径，MCP 给 agent 与接法）。进不了清单的条目置灰、给出原因，没有任何动作 |
 | 草稿确认 | 开启分享后出现：等待设备上线，预览，选可见性，确认发布或放弃 |
 | 我的设备 | 名字、平台、版本、最近在线、"自动保持一致"开关。清单上报的状态只读，关闭它用 CLI |
 
@@ -628,3 +630,20 @@ lumen library uninstall <name>      本地卸载，不联网；下次上报时�
 | I1 | **契约反转**：计划与 §8 写的「再次登记时刷新名字」会让网页改名被 hostname 无声退回（register 在 agent 变化、开关切换、watcher 重启时触发，携带 `Name: hostname()`） | `UpsertDevice` 的 ON CONFLICT 不再覆盖 name——名字只在首登记写入，之后网页改名是粘性的，平台/版本/agents/开关照旧刷新（提交 0a7e535）；db/api 测试已反转断言。主机名变化想改名走网页 |
 | I2 | 网页按字符限长、后端按字节限长：30 个中文的设备名提交被 400，且错误文案误导 | 前端 `RenameForm` 提交前按 UTF-8 字节校验并给出正确文案；bad_request 文案改为不误导的表述（提交 0a7e535） |
 | I3 | register 请求的 `Name` 字段在已有设备上是服务端忽略的载荷（I1 的后果），客户端未改 | 可接受（Task 8 审查裁决）：首登记时仍是唯一取名来源；`library.register` 处已留注释锚点防将来"修"回覆盖行为；S2 可顺手精简 |
+
+### 15.2 执行阶段的修订（S2 落地后的复查，2026-12-12）
+
+S2 落地之后，从网页上「本机另有同名而内容不同的条目，先在本机改名」这句提示出发，把清单扫描、跨设备归并、发布入口、安装与卸载的链接归属、取指令整条链路复查了一遍。下面是发现的问题与修订，前文与这张表有出入的地方以这张表为准；「依据」一列是钉住它的测试，先看到它失败再改代码。
+
+| # | 问题 / 原设计 | 修订 | 依据 |
+|---|---|---|---|
+| J1 | `nameClash` 误报：同一个名字下有几个条目就标，内容相同的多份拷贝（真实路径不同）也互相标成「同名而内容不同」 | 按名字下**不同的内容指纹**计数，两个及以上才标 | `TestScanSkillsSameNameSameContentIsNotClash` |
+| J2 | 链接只解析一跳：A → B → C 时 B、C 被当成两个条目，`prepare` 按未解析的路径找不到目录 | 解析跟随整条链，上限 32 跳并防成环；`prepareSkill` 用解析后的真实路径打包 | `TestScanSkillsFollowsLinkChain`、`TestResolveFollowsChain`、`TestResolveStopsOnLoop` |
+| J3 | 「发布新版本」没有入口：已发布的分享，设备上的内容变了，网页上仍只显示「已开启」 | 分享列表带出当前版本的 `contentSha`；清单每一行的动作由 `web/src/lib/shares.ts` 的 `catalogAction` 判定——没分享过是「开启分享」，已发布且内容不同是「发布新版本」，相同是「已是最新」。`nameClash` 不再是拦截理由，行里写明这一份在哪 | `web/test/shares.test.ts` |
+| J4 | 同名发布静默替换：已有同名分享（身份是所有者 + 类型 + 名字）时再开启分享，直接变成它的新版本 | 内容不同时服务端回 409 `name_in_use`、草稿不消耗；网页说明将替换哪个分享的哪个版本，用户点「替换为新版本」（请求带 `replace`）才发布 | `TestPublishSameNameDifferentContentNeedsConfirm`、`TestPublishSameNameNeedsConfirm` |
+| J5 | 链接不分归属：安装、卸载、状态核对、对账只看「链接指向 lumen 的库」，不分是哪个分享的——另一个分享装的同名链接在安装时被覆盖，卸载时被删，状态被报成 `missing` | 一律按「指向**这个分享**的实体目录」判断（`agentcfg.SkillLinkPointsInto`）。别的分享的链接：安装算冲突、不覆盖；卸载时保留并报告；状态不算 `missing` | `TestInstallSkillConflictsWithOtherShareLink`、`TestUninstallKeepsOtherShareLink`、`TestCurrentInstallStateForeignLinkIsMissing`、`TestSkillIntactForeignShareLink`、`TestLinkSkillRefusesOtherShareLink` |
+| J6 | 仅本机可用的 MCP 没有提示：地址是回环地址，或命令是这台机器上的绝对路径，装到别的设备上不能用 | 清单条目与分享版本带 `localOnly`，网页提示。不阻止发布：两台设备上路径可能相同 | `TestMCPLocalOnly`、`TestScanMCPMarksLocalOnly`、`TestLocalOnlyMCPPassthrough` |
+| J7 | 取指令的延迟：设备每 60 秒取一次，点了安装或开启分享要等将近一分钟 | 等待式取指令。设备带 `?wait=N` 请求，服务端没有指令时挂起、每秒查一次、最多 25 秒；一轮里空手而归就接着等，直到本轮间隔用完（默认每段 20 秒）。旧服务端不认等待式（没有响应头 `X-Lumen-Long-Poll`），客户端保持每轮一次，不连着重试。开了等待式的进程第一轮先上报清单再开始等；指令执行完立刻上报安装状态，不等一轮结束 | `TestDeviceJobsLongPoll`、`TestPullJobsWait`、`TestPullJobsWaitOldServer`、`TestTickLongPollWaitsUntilHorizon`、`TestTickLongPollOldServerFallsBack`、`TestTickLongPollReportsCatalogBeforeWaiting`、`TestShareLoopLongPollAgainstServer` |
+| J8 | 进不了清单的 skill 不见了：目录里有链接、超过体积上限的 skill 只写日志，清单里没有这一行——用户不知道有这个 skill，也不知道为什么分享不了 | 清单带上它：带原因（`problem`）、没有 `content_sha`。服务端按设备和条目各列一条（两台设备上的原因未必一样），不接受对它的发布（409 `catalog_mismatch`）。它不参与 `nameClash`。网页上置灰、写出原因，没有任何动作 | `TestScanSkillsProblems`、`TestScanSkillsProblemDoesNotClash`、`TestCatalogProblemItems`、`TestPrepareRejectsProblemItem` |
+| J9 | **F9 的落实**。`ListCatalogMerged` 写好了但接口没接上，`handleShareCatalog` 仍调不过滤的旧查询：设备关掉清单上报之后，库里留着它上次的清单行，网页照旧列出，还能对着这些行点「开启分享」 | 接口改用 `ListCatalogMerged`（`catalog_enabled = 1`），旧查询 `ListCatalogForUser` 删除 | `TestCatalogViewHidesCatalogDisabledDevice`、`TestListCatalogMergedOrderedByKindNameSHADevice` |
+| J10 | **G6 的落实**。同一设备上同名同内容、位置不同的几份归并成一条之后，先后取决于上报顺序 | 查询的排序加 `item_key` 决胜；接口里排设备的比较函数同样带上位置（`slices.SortFunc` 不保证稳定）。**这条没有能变红的测试**：当前的 SQLite 即使不排也按这个顺序返回（去掉 `item_key` 后测试照样通过，做过变异检验），它是把隐含的顺序写成显式的契约 | `TestListCatalogMergedStableOrder`、`TestCatalogViewOrdersSameDeviceByItemKey`（钉的是对外的行为） |

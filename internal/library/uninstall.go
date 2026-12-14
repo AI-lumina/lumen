@@ -38,16 +38,21 @@ func (s *Syncer) uninstallRecord(rec InstallRecord) (string, error) {
 	var report []string
 	switch rec.Kind {
 	case share.KindSkill:
-		// 1) 删链接：换指向的不动，报告出来
+		// 1) 删链接：不是这个分享的不动，报告出来——用户换了指向的，和被
+		//    别的同名分享占了的（修复前的安装会留下这种状态）
+		shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", rec.ShareID)
 		for _, p := range rec.LinkPaths {
-			removed, repointed, err := agentcfg.RemoveSkillLink(p, s.cfg.LibraryDir)
+			removed, repointed, err := agentcfg.RemoveSkillLink(p, shareRoot)
 			if err != nil {
 				return "", err
 			}
-			if repointed {
-				report = append(report, p+" 已被换指向，未删除")
-			} else if removed {
+			switch {
+			case removed:
 				report = append(report, "已删链接 "+p)
+			case repointed && agentcfg.IsOurSkillLink(p, s.cfg.LibraryDir):
+				report = append(report, p+" 已属于另一个分享，未删除")
+			case repointed:
+				report = append(report, p+" 已被换指向，未删除")
 			}
 		}
 		// 2) 实体：没被改过就删；改过移 backup
@@ -66,7 +71,8 @@ func (s *Syncer) uninstallRecord(rec InstallRecord) (string, error) {
 		for _, a := range rec.Agents {
 			current, err := s.cfg.Agents.ReadMCP(a)
 			if err != nil {
-				return "", fmt.Errorf("读 %s 配置失败: %w", a, err)
+				report = append(report, a+" 配置读不了，保留未删："+err.Error())
+				continue
 			}
 			var cur *share.MCPSpec
 			for i := range current {
@@ -78,7 +84,14 @@ func (s *Syncer) uninstallRecord(rec InstallRecord) (string, error) {
 			if cur == nil {
 				continue // 条目已经没了：算卸载成功（§7.5 幂等）
 			}
-			if specSHA(*cur) != rec.EntrySHA {
+			want := ""
+			if rec.AgentEntries != nil {
+				want = rec.AgentEntries[a]
+			}
+			if want == "" {
+				want = rec.EntrySHA
+			}
+			if want != "" && specSHA(*cur) != want {
 				// 用户改过：保留条目，只清记账
 				report = append(report, a+" 的条目已被修改，保留未删")
 				continue
@@ -86,7 +99,8 @@ func (s *Syncer) uninstallRecord(rec InstallRecord) (string, error) {
 			changed, err := agentcfg.DeleteMCP(s.cfg.Agents, a, rec.Name,
 				filepath.Join(s.cfg.LibraryDir, "backup"))
 			if err != nil {
-				return "", err
+				report = append(report, a+" 删除失败："+err.Error())
+				continue
 			}
 			if changed {
 				report = append(report, "已从 "+a+" 删除")
@@ -111,7 +125,7 @@ func (s *Syncer) removeEntityIfUntouched(rec InstallRecord) (bool, error) {
 	if _, err := os.Stat(rec.EntityDir); os.IsNotExist(err) {
 		return true, nil // 已经不在了：按卸载成功
 	}
-	manifest, found, err := scanSkill(rec.EntityDir)
+	manifest, found, err := scanSkill(rec.EntityDir, nil) // 一次性判定，缓存无益（实体马上就删）
 	if err != nil || !found || manifest.ContentSHA() != rec.ContentSHA {
 		return false, s.setAsideEntity(rec)
 	}

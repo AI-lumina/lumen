@@ -5,6 +5,7 @@ package transcript
 import (
 	"encoding/json"
 	"fmt"
+	"regexp"
 	"time"
 )
 
@@ -16,8 +17,17 @@ const (
 	SourceZcode      Source = "zcode"
 )
 
+// hookSourceRe 是 hook 会话采集（设计 2026-12-04 §5.3）的来源模式：`hook-<工具id>`。
+// transcript 只认模式，不认具体工具名——hook- 前缀下哪些 id 合法由
+// internal/hookcap 的描述表定义（transcript 不反向依赖上层，与任务标记
+// 语法定在 task 的理由相同）。
+var hookSourceRe = regexp.MustCompile(`^hook-[a-z0-9][a-z0-9-]{0,30}$`)
+
 func (s Source) Valid() bool {
-	return s == SourceClaudeCode || s == SourceCodex || s == SourceZcode
+	if s == SourceClaudeCode || s == SourceCodex || s == SourceZcode {
+		return true
+	}
+	return hookSourceRe.MatchString(string(s))
 }
 
 func (s *Source) UnmarshalJSON(b []byte) error {
@@ -122,6 +132,36 @@ type UnifiedTranscript struct {
 	LinesRemoved  int64       `json:"linesRemoved"`
 	TokenUsage    TokenUsage  `json:"tokenUsage"`
 	Messages      []Message   `json:"messages"`
+}
+
+// SessionTimes 返回会话内容的开始时间与最后活动时间：消息时间戳的最小/最大值，
+// 再与顶层 Timestamp 取包络。
+//
+// 顶层 Timestamp 在各来源里的语义并不一致：claude-code / codex 取的是最后一条
+// 记录（收尾），zcode / hook 取的是会话创建时间（起点）。取包络后，两种语义
+// 都能得到正确的起止边界；消息完全没有时间戳时退化为顶层时间。
+func (t *UnifiedTranscript) SessionTimes() (start, last time.Time) {
+	for i := range t.Messages {
+		ts := t.Messages[i].Timestamp
+		if ts == nil || ts.IsZero() {
+			continue
+		}
+		if start.IsZero() || ts.Before(start) {
+			start = *ts
+		}
+		if last.IsZero() || ts.After(last) {
+			last = *ts
+		}
+	}
+	if !t.Timestamp.IsZero() {
+		if start.IsZero() || t.Timestamp.Before(start) {
+			start = t.Timestamp
+		}
+		if last.IsZero() || t.Timestamp.After(last) {
+			last = t.Timestamp
+		}
+	}
+	return start, last
 }
 
 // ConversionResult 是转换器的完整输出：统一 transcript 与其引用的内容寻址 blob。

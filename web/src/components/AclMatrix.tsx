@@ -261,7 +261,7 @@ export default function AclMatrix() {
               <button
                 onClick={() => saveMut.mutate()}
                 disabled={saveMut.isPending}
-                className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 hover:bg-white disabled:opacity-50"
+                className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 hover:brightness-110 disabled:opacity-50"
               >
                 {saveMut.isPending ? "保存中…" : "保存"}
               </button>

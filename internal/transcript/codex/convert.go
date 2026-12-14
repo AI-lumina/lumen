@@ -1,9 +1,11 @@
 package codex
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -46,325 +48,76 @@ func (a *rawAccum) add(b rawAccum) {
 
 // Convert 把 Codex rollout 事件流转换为 ConversionResult：
 // UnifiedTranscript + 消息内嵌图片的内容寻址 blob（sha256 → 原始字节）。
-func Convert(data []byte, _ Options) (*transcript.ConversionResult, error) {
-	events := parseJSONL(data)
-	if len(events) == 0 {
+// 输入已经整个在内存里时用它；输入是文件或压缩归档时用 ConvertReader。
+func Convert(data []byte, opts Options) (*transcript.ConversionResult, error) {
+	return ConvertReader(bytes.NewReader(data), opts)
+}
+
+// ConvertReader 逐行读取 rollout 事件流并转换。内存占用与最长的一行成正比：
+// 一个线程的 rollout 可以到几百 MB，而转换真正留下的只有消息正文与工具的
+// 输入输出（实测 318MB 的线程上传体 19MB）。读出错时原样返回读错误。
+func ConvertReader(r io.Reader, opts Options) (*transcript.ConversionResult, error) {
+	c := NewStreamConverter(opts)
+	if err := transcript.FeedLines(r, c.Feed); err != nil {
+		return nil, err
+	}
+	return c.Finish()
+}
+
+// Finish 在事件流喂完之后收尾：汇总用量、拼出 UnifiedTranscript。
+func (c *StreamConverter) Finish() (*transcript.ConversionResult, error) {
+	if c.events == 0 {
 		return nil, ErrNoRecords
 	}
-
-	var (
-		sessionID             string
-		sessionCwd            string // session_meta.cwd（首次出现即固定）
-		cwd                   string // turn_context 逐轮更新
-		primaryModel          string
-		gitBranch, gitRepoURL string
-		acc, prevTotal        rawAccum
-		messages              []transcript.Message
-		seen                  = make(map[string]bool)
-		toolCalls             = make(map[string]toolCallRef) // call_id → 消息下标 + 命令上下文
-		latestTS              time.Time
-		blobs                 = make(map[string][]byte)
-	)
-
-	// applyToolIO 覆盖某条 tool-call 的工具名与 Input/Output（已相对化）。
-	applyToolIO := func(idx int, name string, input, output json.RawMessage) {
-		messages[idx].ToolName = &name
-		messages[idx].Input = input
-		messages[idx].Output = output
-	}
-
-	for _, ev := range events {
-		if ts := parseTimestamp(ev.Timestamp); ts != nil && ts.After(latestTS) {
-			latestTS = *ts
-		}
-
-		var p payload
-		if len(ev.Payload) == 0 || json.Unmarshal(ev.Payload, &p) != nil {
-			continue
-		}
-
-		switch ev.Type {
-		case "session_meta":
-			if p.ID != "" && sessionID == "" {
-				sessionID = p.ID
-			}
-			if p.Cwd != "" && sessionCwd == "" {
-				sessionCwd = p.Cwd
-				if cwd == "" {
-					cwd = p.Cwd
-				}
-			}
-			if p.Git != nil {
-				if p.Git.Branch != "" && gitBranch == "" {
-					gitBranch = p.Git.Branch
-				}
-				if p.Git.RepositoryURL != "" && gitRepoURL == "" {
-					gitRepoURL = p.Git.RepositoryURL
-				}
-			}
-
-		case "turn_context":
-			if p.Cwd != "" {
-				cwd = p.Cwd
-			}
-			if p.Model != "" {
-				primaryModel = standardizeModelName(p.Model)
-			}
-
-		case "event_msg":
-			if p.Type != "token_count" || len(p.Info) == 0 {
-				continue // 事件流与 response_item 镜像，其余事件依赖 response_item，避免重复
-			}
-			var info struct {
-				Last  *tokenUsageRaw `json:"last_token_usage"`
-				Total *tokenUsageRaw `json:"total_token_usage"`
-			}
-			if json.Unmarshal(p.Info, &info) != nil {
-				continue
-			}
-			// 优先 last_token_usage（每轮增量）累加；缺 last 时用 total 差分兜底。
-			var delta rawAccum
-			var haveDelta bool
-			if info.Last != nil {
-				delta = rawAccum{
-					input:     deref64(info.Last.InputTokens),
-					cached:    deref64(info.Last.CachedInputTokens),
-					output:    deref64(info.Last.OutputTokens),
-					reasoning: deref64(info.Last.ReasoningOutputTokens),
-					total:     deref64(info.Last.TotalTokens),
-				}
-				haveDelta = true
-			} else if info.Total != nil {
-				delta = rawAccum{
-					input:     max64(0, deref64(info.Total.InputTokens)-prevTotal.input),
-					cached:    max64(0, deref64(info.Total.CachedInputTokens)-prevTotal.cached),
-					output:    max64(0, deref64(info.Total.OutputTokens)-prevTotal.output),
-					reasoning: max64(0, deref64(info.Total.ReasoningOutputTokens)-prevTotal.reasoning),
-					total:     max64(0, deref64(info.Total.TotalTokens)-prevTotal.total),
-				}
-				haveDelta = true
-			}
-			if haveDelta {
-				acc.add(delta)
-			}
-			if info.Total != nil {
-				prevTotal = rawAccum{
-					input:     deref64(info.Total.InputTokens),
-					cached:    deref64(info.Total.CachedInputTokens),
-					output:    deref64(info.Total.OutputTokens),
-					reasoning: deref64(info.Total.ReasoningOutputTokens),
-					total:     deref64(info.Total.TotalTokens),
-				}
-			}
-
-		case "response_item":
-			switch p.Type {
-			case "message":
-				ts := parseTimestamp(ev.Timestamp)
-				switch p.Role {
-				case "user":
-					text := collapseWhitespace(strings.Join(userTexts(p.Content), "\n\n"))
-					if text == "" || isIgnorableUserText(text) {
-						continue
-					}
-					if seen["user|"+ev.Timestamp+"|"+text] {
-						continue
-					}
-					seen["user|"+ev.Timestamp+"|"+text] = true
-					messages = append(messages, transcript.Message{
-						Type: transcript.MsgUser, Text: text,
-						Images: contentImages(p.Content, blobs), Timestamp: ts,
-					})
-				case "assistant":
-					text := strings.Join(textPieces(p.Content), "\n\n")
-					if text == "" {
-						continue
-					}
-					if seen["agent|"+ev.Timestamp+"|"+text] {
-						continue
-					}
-					seen["agent|"+ev.Timestamp+"|"+text] = true
-					messages = append(messages, transcript.Message{
-						Type: transcript.MsgAgent, Text: text,
-						Images: contentImages(p.Content, blobs),
-						Model:  modelPtr(primaryModel), Timestamp: ts,
-					})
-				}
-				// role=developer 等其他角色不进入 transcript
-
-			case "reasoning":
-				ts := parseTimestamp(ev.Timestamp)
-				for _, piece := range reasoningPieces(&p) {
-					if seen["thinking|"+ev.Timestamp+"|"+piece] {
-						continue
-					}
-					seen["thinking|"+ev.Timestamp+"|"+piece] = true
-					messages = append(messages, transcript.Message{
-						Type: transcript.MsgThinking, Text: piece,
-						Model: modelPtr(primaryModel), Timestamp: ts,
-					})
-				}
-
-			case "function_call":
-				ts := parseTimestamp(ev.Timestamp)
-				isShell := p.Name == "shell" || p.Name == "exec_command"
-				var name string
-				var input json.RawMessage
-				cmd := ""
-				if isShell {
-					cmd = extractCmd(p.Arguments)
-					name = "Bash"
-					bashInput := map[string]interface{}{}
-					if cmd != "" {
-						bashInput["command"] = cmd
-					}
-					if desc := jsonStr(p.Arguments, "description"); desc != "" {
-						bashInput["description"] = desc
-					}
-					input = marshalRelativized(bashInput, cwd)
-				} else {
-					// 非 shell 的 function_call（如 MCP 工具）：名字与参数原样保留
-					name = p.Name
-					input = json.RawMessage(p.Arguments)
-				}
-				// 按 type|timestamp|id|toolName 签名去重（fork buildMessageSignature；
-				// rollout 偶发的重复 function_call 防双渲染）
-				if sig := "tool-call|" + ev.Timestamp + "|" + p.CallID + "|" + name; seen[sig] {
-					continue
-				}
-				messages = append(messages, transcript.Message{
-					Type:      transcript.MsgToolCall,
-					ToolName:  &name,
-					Input:     input,
-					Model:     modelPtr(primaryModel),
-					Timestamp: ts,
-				})
-				seen["tool-call|"+ev.Timestamp+"|"+p.CallID+"|"+name] = true
-				if p.CallID != "" {
-					toolCalls[p.CallID] = toolCallRef{index: len(messages) - 1, cmd: cmd, rawName: p.Name}
-				}
-
-			case "function_call_output":
-				ref, ok := toolCalls[p.CallID]
-				if !ok {
-					continue
-				}
-				if ref.rawName == "shell" || ref.rawName == "exec_command" {
-					name, input, output := rebuildShellTool(ref.cmd, p.Output, cwd)
-					applyToolIO(ref.index, name, input, output)
-					continue
-				}
-				// 其他工具：output 原样回填（JSON 字符串内容可解析为对象时用对象）；
-				// 字符串内嵌的 data URL 提取为 blob 引用
-				if out := parsedJSONString(p.Output); out != nil {
-					messages[ref.index].Output = out
-					attachOutputImages(&messages[ref.index], out, blobs)
-				}
-
-			case "custom_tool_call":
-				ts := parseTimestamp(ev.Timestamp)
-				var patch string
-				if len(p.Input) > 0 {
-					_ = json.Unmarshal(p.Input, &patch)
-				}
-				// 仅 apply_patch 强制改写为 Edit（fork sanitizeToolCall）；其余 custom 工具
-				// 保留原名与原文。patch 解析失败时保留原文本（fork 语义：不丢调用）
-				name := p.Name
-				var input json.RawMessage
-				if p.Name == "apply_patch" {
-					name = "Edit"
-					if filePath, diff, ok := parseApplyPatch(patch, cwd); ok {
-						structured := map[string]interface{}{"diff": diff}
-						if filePath != "" {
-							structured["file_path"] = relPath(filePath, cwd)
-						}
-						input = marshalRelativized(structured, cwd)
-					} else {
-						input = mustJSON(patch)
-					}
-				} else {
-					input = mustJSON(patch)
-				}
-				messages = append(messages, transcript.Message{
-					Type:      transcript.MsgToolCall,
-					ToolName:  &name,
-					Input:     input,
-					Model:     modelPtr(primaryModel),
-					Timestamp: ts,
-				})
-				if p.CallID != "" {
-					toolCalls[p.CallID] = toolCallRef{index: len(messages) - 1, cmd: patch, rawName: p.Name}
-				}
-
-			case "custom_tool_call_output":
-				ref, ok := toolCalls[p.CallID]
-				if !ok {
-					continue
-				}
-				if ref.rawName == "apply_patch" {
-					if out := sanitizeApplyPatchOutput(p.Output); out != nil {
-						messages[ref.index].Output = marshalRelativized(out, cwd)
-					}
-					continue
-				}
-				// 其他 custom 工具：output 原样回填；data URL 同样提取
-				if out := parsedJSONString(p.Output); out != nil {
-					messages[ref.index].Output = out
-					attachOutputImages(&messages[ref.index], out, blobs)
-				}
-			}
-		}
-	}
-
-	if len(messages) == 0 {
+	if len(c.messages) == 0 {
 		return nil, ErrNoRecords
 	}
 
 	usage := transcript.TokenUsage{
-		InputTokens:           max64(0, acc.input-acc.cached),
-		CachedInputTokens:     acc.cached,
-		OutputTokens:          acc.output,
-		ReasoningOutputTokens: acc.reasoning,
-		TotalTokens:           acc.total,
+		InputTokens:           max64(0, c.acc.input-c.acc.cached),
+		CachedInputTokens:     c.acc.cached,
+		OutputTokens:          c.acc.output,
+		ReasoningOutputTokens: c.acc.reasoning,
+		TotalTokens:           c.acc.total,
 	}
 	if usage.TotalTokens == 0 {
-		usage.TotalTokens = acc.input + acc.output // 原生 total 缺失时退回求和
+		usage.TotalTokens = c.acc.input + c.acc.output // 原生 total 缺失时退回求和
 	}
-	model := primaryModel
+	model := c.primaryModel
 	if model == "" {
 		model = "openai/gpt-5-codex"
 	}
 	modelUsages := []transcript.ModelUsage{{Model: model, Usage: usage}}
 
 	// 无 session_meta 时 ID 兜底 codex-<最后记录时间戳毫秒>（fork createFallbackId）
-	id := sessionID
-	if id == "" && !latestTS.IsZero() {
-		id = fmt.Sprintf("codex-%d", latestTS.UnixMilli())
+	id := c.sessionID
+	if id == "" && !c.latestTS.IsZero() {
+		id = fmt.Sprintf("codex-%d", c.latestTS.UnixMilli())
 	}
 
 	tr := &transcript.UnifiedTranscript{
 		V:             1,
 		ID:            id,
 		Source:        transcript.SourceCodex,
-		Timestamp:     latestTS,
+		Timestamp:     c.latestTS,
 		Model:         &model,
 		TokenUsage:    transcript.Aggregate(modelUsages),
 		CostUSD:       transcript.CostUSD(modelUsages),
 		BlendedTokens: transcript.BlendedTokens(usage),
 		Git:           &transcript.GitContext{},
 	}
-	if cwd != "" {
-		formatted := transcript.FormatCwdWithTilde(cwd)
+	if c.cwd != "" {
+		formatted := transcript.FormatCwdWithTilde(c.cwd)
 		tr.Cwd = &formatted
 	}
-	if gitBranch != "" {
-		tr.Git.Branch = &gitBranch
+	if c.gitBranch != "" {
+		tr.Git.Branch = &c.gitBranch
 	}
-	if repo := parseGitRemoteURL(gitRepoURL); repo != "" {
+	if repo := parseGitRemoteURL(c.gitRepoURL); repo != "" {
 		tr.Git.Repo = &repo
 	}
-	tr.MessageCount = len(messages)
-	for _, m := range messages {
+	tr.MessageCount = len(c.messages)
+	for _, m := range c.messages {
 		if m.Type == transcript.MsgToolCall {
 			tr.ToolCount++
 		}
@@ -372,8 +125,8 @@ func Convert(data []byte, _ Options) (*transcript.ConversionResult, error) {
 			tr.UserMsgCount++
 		}
 	}
-	tr.Messages = messages
-	return &transcript.ConversionResult{Transcript: tr, Blobs: blobs}, nil
+	tr.Messages = c.messages
+	return &transcript.ConversionResult{Transcript: tr, Blobs: c.blobs}, nil
 }
 
 // toolCallRef 记录 function_call 的消息下标与命令上下文，供 output 回填重建。
@@ -542,7 +295,7 @@ var reGitSSH = regexp.MustCompile(`git@([^:]+):(.+?)(?:\.git)?$`)
 var reGitHTTPS = regexp.MustCompile(`https?://([^/]+)/(.+?)(?:\.git)?$`)
 
 // parseGitRemoteURL 从 SSH/HTTPS remote URL 提取 host/owner/repo（统一小写：
-// 服务端 repo id 按 BINARY 比较，watcher parseRemoteURL 亦产出小写）。
+// 服务端 repo id 按 BINARY 比较，`transcript.ParseRemoteURL` 亦产出小写）。
 func parseGitRemoteURL(url string) string {
 	if url == "" {
 		return ""

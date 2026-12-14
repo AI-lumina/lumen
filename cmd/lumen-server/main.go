@@ -52,11 +52,24 @@ func main() {
 		log.Fatal(err)
 	}
 	if userCount == 0 {
-		log.Printf("!! users table empty: the NEXT successful login becomes the admin")
+		// 没有自助注册：空库必须先 -seed-admin 建出第一个管理员，否则没人能登录。
+		log.Printf("!! users table empty: run -seed-admin user:pass before exposing the server (no self-signup)")
 	}
 
 	s := api.New(d, secret)
 	s.BlobDir = *dataDir
+	// 历史会话时间回填：早期 ingest 把 created_at/updated_at 写成了入库时刻。
+	// 要逐份读 transcript JSON，放后台跑，不阻塞监听；app_meta 标记保证只跑一次。
+	go func() {
+		if _, err := s.RepairTranscriptTimes(); err != nil {
+			log.Printf("transcript times repair: %v", err)
+		}
+		// 统计页的两个派生列（压缩次数、活跃日期）也是逐份读 JSON，接在时间回填之后跑，
+		// 同样带完成标记。回填跑完之前，统计页的活跃天数与压缩数字偏小。
+		if _, err := s.RepairTranscriptDerived(); err != nil {
+			log.Printf("transcript derived repair: %v", err)
+		}
+	}()
 	router := s.Router()
 	api.RegisterStatic(router) // 嵌入的前端（/ 非 /api 路径；webdist 未构建时为占位页）
 	log.Printf("lumen-server %s listening on %s (data: %s)", version.String(), *addr, *dataDir)

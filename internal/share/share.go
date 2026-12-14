@@ -27,9 +27,39 @@ const (
 	AgentCodex  = "codex"
 )
 
-// SupportedAgents 是受支持的 agent，顺序固定。服务端校验登记信息、客户端探测
-// 都以它为准。
-var SupportedAgents = []string{AgentClaude, AgentCodex}
+// SupportedAgents 是受支持的 agent，顺序固定（按 ID 排序）。服务端校验登记
+// 信息、客户端探测都以它为准；agentcfg 的描述表与它做双向锁定测试。
+var SupportedAgents = []string{
+	"agy",
+	"claude",
+	"claude-internal",
+	"codebuddy",
+	"codex",
+	"codex-internal",
+	"copilot",
+	"cursor",
+	"dsh",
+	"hermes",
+	"joycode",
+	"kiro",
+	"muse",
+	"omp",
+	"openclaw",
+	"opencode",
+	"pi",
+	"qoder",
+	"qoder-cn",
+	"tclaude",
+	"tcodex",
+	"trae",
+	"trae-cn",
+	"workbuddy",
+	"zcode",
+}
+
+// LegacyAgents 是旧服务端认识的两个 agent。客户端上报遇到 400 时降级成这个
+// 子集重试：本地仍装全量，只把服务端看不懂的名字藏起来。
+var LegacyAgents = []string{AgentClaude, AgentCodex}
 
 // Transport 是 MCP 的传输方式。Codex 不支持 sse（设计文档 §3.2）。
 const (

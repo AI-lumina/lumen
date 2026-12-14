@@ -182,3 +182,72 @@ func TestLogout(t *testing.T) {
 		t.Fatalf("Authorization = %q, want Bearer tok-1", gotAuth)
 	}
 }
+
+// PasswordLogin：POST /api/auth/password/login，请求体是 {username,password}，
+// 成功拿到 token 与用户；凭据错误是 401 invalid_credentials；空 token 按失败处理。
+func TestPasswordLogin(t *testing.T) {
+	var gotPath, gotMethod, gotAuth string
+	var gotBody map[string]string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotMethod, gotPath, gotAuth = r.Method, r.URL.Path, r.Header.Get("Authorization")
+		_ = json.NewDecoder(r.Body).Decode(&gotBody)
+		switch gotBody["username"] {
+		case "alice":
+			w.Write([]byte(`{"token":"tok-pw","user":{"id":"u1","username":"alice","role":"admin"}}`))
+		case "bob":
+			w.WriteHeader(http.StatusUnauthorized)
+			w.Write([]byte(`{"error":"invalid_credentials"}`))
+		default:
+			w.Write([]byte(`{"token":"","user":{"username":"x"}}`))
+		}
+	}))
+	defer srv.Close()
+
+	token, user, err := PasswordLogin(context.Background(), srv.URL, "alice", "S3cret!")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if token != "tok-pw" || user == nil || user.Username != "alice" || user.Role != "admin" {
+		t.Fatalf("token/user = %q %+v", token, user)
+	}
+	if gotMethod != http.MethodPost || gotPath != "/api/auth/password/login" {
+		t.Fatalf("request = %s %s, want POST /api/auth/password/login", gotMethod, gotPath)
+	}
+	if gotAuth != "" {
+		t.Fatalf("password login must not send Authorization, got %q", gotAuth)
+	}
+	if gotBody["username"] != "alice" || gotBody["password"] != "S3cret!" {
+		t.Fatalf("body = %v", gotBody)
+	}
+
+	_, _, err = PasswordLogin(context.Background(), srv.URL, "bob", "nope")
+	var apiErr *apiError
+	if !errors.As(err, &apiErr) || apiErr.Status != 401 || apiErr.Code != "invalid_credentials" {
+		t.Fatalf("bad credentials: err = %v, want 401 invalid_credentials", err)
+	}
+	if _, _, err = PasswordLogin(context.Background(), srv.URL, "carol", "x"); err == nil {
+		t.Fatal("empty token in response must be an error")
+	}
+}
+
+// ValidateHost：缺 scheme 补 http://；其它 scheme、无主机名、带路径 / 查询串 /
+// 用户信息、纯垃圾都在发密码之前拒掉。
+func TestValidateHost(t *testing.T) {
+	ok := map[string]string{
+		"lumen.example.com":             "http://lumen.example.com",
+		"  https://lumen.example.com/ ": "https://lumen.example.com",
+		"10.0.0.5:3000":                 "http://10.0.0.5:3000",
+		"http://[::1]:3000":             "http://[::1]:3000",
+	}
+	for in, want := range ok {
+		got, err := ValidateHost(in)
+		if err != nil || got != want {
+			t.Errorf("ValidateHost(%q) = %q, %v; want %q", in, got, err, want)
+		}
+	}
+	for _, bad := range []string{"", "ftp://lumen.example.com", "://x", "https://", "https://user:pw@lumen.example.com", "https://lumen.example.com/lumen", "https://lumen.example.com?x=1", "not a host at all"} {
+		if got, err := ValidateHost(bad); err == nil {
+			t.Errorf("ValidateHost(%q) = %q, want error", bad, got)
+		}
+	}
+}

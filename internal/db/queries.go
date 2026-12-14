@@ -6,6 +6,8 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+
+	"lumen/internal/task"
 )
 
 // ErrBadCursor 表示 keyset 游标格式非法。
@@ -15,30 +17,31 @@ var ErrBadCursor = errors.New("db: bad cursor")
 // UserID 同时用于服务端定位落盘 JSON（BlobDir/transcripts/<userID>/<rowID>.json），
 // 仅内部使用，不序列化到 wire（避免向观看者暴露 owner 内部 ID）。
 type TranscriptRow struct {
-	ID                string  `json:"id"`
-	RepoID            *string `json:"repoId"`
-	UserID            string  `json:"-"`
-	TranscriptID      string  `json:"transcriptId"`
-	Source            string  `json:"source"`
-	Sha256            string  `json:"sha256"`
-	Model             *string `json:"model"`
-	Cwd               *string `json:"cwd"`
-	BlendedTokens     int64   `json:"blendedTokens"`
-	CostUSD           float64 `json:"costUsd"`
-	MessageCount      int     `json:"messageCount"`
-	ToolCount         int     `json:"toolCount"`
-	UserMsgCount      int     `json:"userMsgCount"`
-	FilesChanged      int     `json:"filesChanged"`
-	LinesAdded        int64   `json:"linesAdded"`
-	LinesRemoved      int64   `json:"linesRemoved"`
-	InputTokens       int64   `json:"inputTokens"`
-	CachedInputTokens int64   `json:"cachedInputTokens"`
-	OutputTokens      int64   `json:"outputTokens"`
-	ReasoningTokens   int64   `json:"reasoningTokens"`
-	TotalTokens       int64   `json:"totalTokens"`
-	CreatedAt         int64   `json:"createdAt"`
-	UpdatedAt         int64   `json:"updatedAt"`
-	Username          string  `json:"username"` // owner 用户名（JOIN 填充）
+	ID                string         `json:"id"`
+	RepoID            *string        `json:"repoId"`
+	UserID            string         `json:"-"`
+	TranscriptID      string         `json:"transcriptId"`
+	Source            string         `json:"source"`
+	Sha256            string         `json:"sha256"`
+	Model             *string        `json:"model"`
+	Cwd               *string        `json:"cwd"`
+	BlendedTokens     int64          `json:"blendedTokens"`
+	CostUSD           float64        `json:"costUsd"`
+	MessageCount      int            `json:"messageCount"`
+	ToolCount         int            `json:"toolCount"`
+	UserMsgCount      int            `json:"userMsgCount"`
+	FilesChanged      int            `json:"filesChanged"`
+	LinesAdded        int64          `json:"linesAdded"`
+	LinesRemoved      int64          `json:"linesRemoved"`
+	InputTokens       int64          `json:"inputTokens"`
+	CachedInputTokens int64          `json:"cachedInputTokens"`
+	OutputTokens      int64          `json:"outputTokens"`
+	ReasoningTokens   int64          `json:"reasoningTokens"`
+	TotalTokens       int64          `json:"totalTokens"`
+	CreatedAt         int64          `json:"createdAt"`
+	UpdatedAt         int64          `json:"updatedAt"`
+	Username          string         `json:"username"`        // owner 用户名（JOIN 填充）
+	Tasks             []task.TaskRef `json:"tasks,omitempty"` // 仅 project 过滤的列表：在本项目里已挂到的任务（handleListTranscripts 填充）
 }
 
 const transcriptCols = `t.id, t.repo_id, t.user_id, t.transcript_id, t.source, t.sha256,
@@ -78,9 +81,11 @@ func decodeTranscriptCursor(cursor string) (ms int64, id string, err error) {
 }
 
 // ListVisibleTranscripts 按 CanSee 谓词列出 transcripts，(created_at,id) DESC keyset 分页。
-// repoID 非 nil 时按 repo 过滤；cursor 为上一页返回的 TranscriptCursor（空串 = 第一页）；
+// repoID 非 nil 时按 repo 过滤；folder 非 nil 时按 cwd 过滤（空串 = 未归类，即 NULL 或 ”）；
+// projectID 非 nil 时只列归属该项目的会话（projectFolderSQL：上传者把会话所在的目录关联到了
+// 项目）；mine 为 true 时只列本人上传的；cursor 为上一页返回的 TranscriptCursor（空串 = 第一页）；
 // limit<=0 视为 20。谓词与 CanSeeTranscript 同构（acl.go 片段）。
-func (d *DB) ListVisibleTranscripts(userID string, repoID *string, cursor string, limit int) ([]TranscriptRow, error) {
+func (d *DB) ListVisibleTranscripts(userID string, repoID, folder, projectID *string, mine bool, cursor string, limit int) ([]TranscriptRow, error) {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -89,9 +94,25 @@ func (d *DB) ListVisibleTranscripts(userID string, repoID *string, cursor string
 		JOIN users u ON u.id = t.user_id
 		WHERE ` + TranscriptCanSeeSQL
 	args := CanSeeArgs(userID)
+	if mine {
+		q += ` AND t.user_id = ?`
+		args = append(args, userID)
+	}
 	if repoID != nil {
 		q += ` AND t.repo_id = ?`
 		args = append(args, *repoID)
+	}
+	if projectID != nil {
+		q += ` AND ` + projectFolderSQL
+		args = append(args, *projectID)
+	}
+	if folder != nil {
+		if *folder == "" {
+			q += ` AND (t.cwd IS NULL OR t.cwd = '')`
+		} else {
+			q += ` AND t.cwd = ?`
+			args = append(args, *folder)
+		}
 	}
 	if cursor != "" {
 		ms, id, err := decodeTranscriptCursor(cursor)

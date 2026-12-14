@@ -126,13 +126,17 @@ function MiniTable({
   );
 }
 
-export default function StatsCards() {
+export default function StatsCards({ folder }: { folder: string | null }) {
   const [days, setDays] = useState<7 | 30>(7);
   const [view, setView] = useState<ViewKind>("mine");
 
   const q = useQuery({
-    queryKey: ["/api/stats/overview", days],
-    queryFn: () => api<StatsOverview>(`/api/stats/overview?days=${days}`),
+    queryKey: ["/api/stats/overview", days, folder],
+    queryFn: () => {
+      const qs = new URLSearchParams({ days: String(days) });
+      if (folder !== null) qs.set("folder", folder);
+      return api<StatsOverview>(`/api/stats/overview?${qs.toString()}`);
+    },
   });
 
   if (q.isLoading) {

@@ -1,6 +1,7 @@
 package api
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -8,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 
@@ -70,6 +72,10 @@ func validDeviceInfo(in share.DeviceInfo) bool {
 // handleDeviceJobs 取指令（GET /api/device/jobs，只认 Bearer）：该设备的全部
 // pending 指令（DB 层先做过期清扫），顺带刷新设备的最近在线时间。撤销与更新
 // 提醒（Revoked/Updates）S2 还是空列表——安装侧在 S3 接。
+//
+// 等待式（?wait=N 秒）：没有指令时不立刻回空，把请求挂起到指令出现——网页点了
+// 分享/导入/卸载之后，设备不用等下一轮 60 秒的取指令循环。响应头
+// share.LongPollHeader 告诉设备这个服务端认 wait。
 func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
 	if !ok {
@@ -78,6 +84,10 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	if err := s.DB.TouchDevice(dev.ID); err != nil {
 		writeErr(w, 500, "internal")
 		return
+	}
+	if wait := jobWait(r); wait > 0 {
+		w.Header().Set(share.LongPollHeader, "1")
+		s.waitForJob(r.Context(), dev.ID, wait)
 	}
 	jobs, err := s.DB.ListPendingJobs(dev.ID)
 	if err != nil {
@@ -120,6 +130,51 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 		Revoked: refs,
 		Updates: []share.UpdateRef{},
 	})
+}
+
+// maxJobWait 是等待式取指令一次最多挂起多久：给反向代理常见的 60 秒读超时
+// 留足余量。jobWaitTick 是挂起期间查「有没有指令」的间隔。
+const (
+	maxJobWait  = 25 * time.Second
+	jobWaitTick = time.Second
+)
+
+// jobWait 解析 ?wait=N（整秒）：没有、不是整数或不是正数都按不等待；超过上限
+// 截到上限。
+func jobWait(r *http.Request) time.Duration {
+	n, err := strconv.Atoi(r.URL.Query().Get("wait"))
+	if err != nil || n <= 0 {
+		return 0
+	}
+	if d := time.Duration(n) * time.Second; d < maxJobWait {
+		return d
+	}
+	return maxJobWait
+}
+
+// waitForJob 在没有待取指令时把请求挂起，直到指令出现、wait 用完或客户端断开。
+// 每秒问一次库：一次走索引的单行查询。不靠进程内通知——部署多个服务端实例
+// 时也成立。
+func (s *Server) waitForJob(ctx context.Context, deviceID string, wait time.Duration) {
+	deadline := time.Now().Add(wait)
+	for {
+		pending, err := s.DB.HasPendingJob(deviceID)
+		if err != nil || pending {
+			return
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			return
+		}
+		if remaining > jobWaitTick {
+			remaining = jobWaitTick
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-time.After(remaining):
+		}
+	}
 }
 
 // handleJobResult 设备回报指令结果（POST /api/device/jobs/{id}/result，只认
@@ -245,18 +300,24 @@ type catalogDeviceRef struct {
 
 // catalogEntry 是归并之后的一个清单条目。
 type catalogEntry struct {
-	Name        string             `json:"name"`
-	ContentSHA  string             `json:"contentSha"`
-	ValidName   bool               `json:"validName"` // 名字能否用于分享
-	NameClash   bool               `json:"nameClash"` // 某台设备上另有同名而不同内容的条目
-	Description string             `json:"description,omitempty"`
-	Size        int64              `json:"size,omitempty"`
-	FileCount   int                `json:"fileCount,omitempty"`
-	Transport   string             `json:"transport,omitempty"`
-	Command     string             `json:"command,omitempty"`
-	Secrets     []string           `json:"secrets,omitempty"`
-	HasLeftover bool               `json:"hasLeftover,omitempty"`
-	Devices     []catalogDeviceRef `json:"devices"` // 同一份内容在哪几台设备上
+	Name        string   `json:"name"`
+	ContentSHA  string   `json:"contentSha"`
+	ValidName   bool     `json:"validName"` // 名字能否用于分享
+	NameClash   bool     `json:"nameClash"` // 某台设备上另有同名而不同内容的条目
+	Description string   `json:"description,omitempty"`
+	Size        int64    `json:"size,omitempty"`
+	FileCount   int      `json:"fileCount,omitempty"`
+	Transport   string   `json:"transport,omitempty"`
+	Command     string   `json:"command,omitempty"`
+	Secrets     []string `json:"secrets,omitempty"`
+	HasLeftover bool     `json:"hasLeftover,omitempty"`
+	// LocalOnly：仅本机可用的 MCP（回环地址、绝对路径的命令）。哪台设备上的
+	// 定义是这样的就标上——清单行据此提醒。
+	LocalOnly bool `json:"localOnly,omitempty"`
+	// Problem：这个条目进不了清单的原因（目录里有链接、超过体积上限……）。
+	// 列出它只为让用户看到原因；没有内容指纹，不能发起发布。
+	Problem string             `json:"problem,omitempty"`
+	Devices []catalogDeviceRef `json:"devices"` // 同一份内容在哪几台设备上
 }
 
 // catalogView 是"我的清单"：我的设备，加上它们上报的 skill 与 MCP。
@@ -276,7 +337,10 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	entries, err := s.DB.ListCatalogForUser(user.ID)
+	// 关了清单上报的设备不再上传，库里留着的是它上次的快照：归并视图不列
+	// （F9）。清单行按 (kind, name, 指纹, 设备, 位置) 排好回来，归并的先后
+	// 就此确定（G6）。
+	entries, err := s.DB.ListCatalogMerged(user.ID)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -297,7 +361,12 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		if e.Kind == share.KindMCP {
 			list = &view.MCPs
 		}
+		// 进不了清单的条目没有内容指纹可归并，而且每台设备上的原因未必一样：
+		// 按设备和条目各列一条。
 		key := e.Kind + "\x00" + e.ContentSHA + "\x00" + e.Name
+		if item.Problem != "" {
+			key += "\x00" + e.DeviceID + "\x00" + e.ItemKey
+		}
 		i, ok := index[key]
 		if !ok {
 			i = len(*list)
@@ -306,6 +375,7 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 				Name:       e.Name,
 				ContentSHA: e.ContentSHA,
 				ValidName:  share.ValidName(e.Name),
+				Problem:    item.Problem,
 			})
 		}
 		entry := &(*list)[i]
@@ -331,13 +401,18 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		}
 		entry.HasLeftover = entry.HasLeftover || item.HasLeftover
 		entry.NameClash = entry.NameClash || item.NameClash
+		entry.LocalOnly = entry.LocalOnly || item.LocalOnly
 		entry.Devices = append(entry.Devices, catalogDeviceRef{DeviceID: e.DeviceID, ItemKey: e.ItemKey})
 	}
-	// 设备按"最近在线的在前"排：发布时默认取第一台。
+	// 设备按"最近在线的在前"排：发布时默认取第一台。同一台设备上有几份时按
+	// 设备上的位置排——SortFunc 不保证稳定，并列时的先后得自己定。
 	for _, list := range [][]catalogEntry{view.Skills, view.MCPs} {
 		for i := range list {
 			slices.SortFunc(list[i].Devices, func(a, b catalogDeviceRef) int {
-				return order[a.DeviceID] - order[b.DeviceID]
+				if c := order[a.DeviceID] - order[b.DeviceID]; c != 0 {
+					return c
+				}
+				return strings.Compare(a.ItemKey, b.ItemKey)
 			})
 		}
 	}
@@ -460,6 +535,8 @@ func writeDBErr(w http.ResponseWriter, err error) {
 		writeErr(w, 400, "bad_request")
 	case errors.Is(err, db.ErrContentUnchanged):
 		writeErr(w, 409, "content_unchanged")
+	case errors.Is(err, db.ErrNameInUse):
+		writeErr(w, 409, "name_in_use")
 	case errors.Is(err, db.ErrCatalogMismatch):
 		writeErr(w, 409, "catalog_mismatch")
 	case errors.Is(err, db.ErrDraftNotReady):
@@ -696,6 +773,10 @@ func (s *Server) handleDraftPublish(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var in struct {
 		Visibility string `json:"visibility"`
+		// Replace 是对「同名替换」的确认：草稿不带 shareId、发布者却已分享过同名
+		// 且内容不同的一份时，发布等于把它换成新版本，要先得到 409 name_in_use
+		// 再带着 replace 重发。
+		Replace bool `json:"replace"`
 	}
 	// 解码失败与显式空串同路：body 缺省、显式 "" 都取缺省 team（主设计 §7.4）。
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil {
@@ -713,7 +794,7 @@ func (s *Server) handleDraftPublish(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "not_allowed")
 		return
 	}
-	if err := s.DB.PublishDraft(draftID, in.Visibility, time.Now().UnixMilli()); err != nil {
+	if err := s.DB.PublishDraft(draftID, in.Visibility, time.Now().UnixMilli(), in.Replace); err != nil {
 		writeDBErr(w, err)
 		return
 	}

@@ -56,7 +56,18 @@ func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleMe(w http.ResponseWriter, r *http.Request) {
-	writeJSON(w, 200, map[string]any{"user": publicUser(UserFrom(r))})
+	// visibilitySince：管理员设置的查看时间下限（null = 未设置）。普通用户据此在
+	// 会话页看到「为什么旧会话不见了」；管理员不受这个限制。
+	ms, set, err := s.DB.GetSessionVisibilitySince()
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	var since any
+	if set {
+		since = ms
+	}
+	writeJSON(w, 200, map[string]any{"user": publicUser(UserFrom(r)), "visibilitySince": since})
 }
 
 func (s *Server) handleDeviceCode(w http.ResponseWriter, r *http.Request) {

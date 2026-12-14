@@ -1,12 +1,15 @@
 package api
 
 import (
+	"io/fs"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
 	"github.com/go-chi/chi/v5"
+
+	"lumen/internal/webdist"
 )
 
 // newStaticServer 用真实嵌入 FS 组一个最小路由（/api/* + RegisterStatic）。
@@ -81,7 +84,7 @@ func TestStaticAssetCacheHeaders(t *testing.T) {
 	ts := httptest.NewServer(newStaticServer())
 	defer ts.Close()
 	// 从嵌入 FS 找一个 assets 文件名（构建后才存在；无 assets 时跳过并提示）
-	entries, err := webdistFS.ReadDir("webdist/assets")
+	entries, err := fs.ReadDir(webdist.FS(), "assets")
 	if err != nil || len(entries) == 0 {
 		t.Skip("no built assets embedded — run `cd web && bun run build` for full coverage")
 	}

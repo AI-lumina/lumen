@@ -81,11 +81,13 @@ func statsRows[T any](d *db.DB, q string, args []any, scan func(*sql.Rows) (T, e
 }
 
 // handleStatsOverview GET /api/stats/overview?days=N（1..365，缺省 7）。
-// 窗口 = created_at > now-days*24h（毫秒）。
+// 窗口 = created_at > now-days*24h（毫秒）。folder 参数可选：存在但为空 = 未归类
+// （cwd IS NULL OR cwd=”），非空 = cwd 精确匹配；mine 与 team 两条聚合都生效。
 func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
+	q := r.URL.Query()
 	days := 7
-	if v := r.URL.Query().Get("days"); v != "" {
+	if v := q.Get("days"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 365 {
 			writeErr(w, 400, "bad_request")
@@ -96,6 +98,14 @@ func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
 	windowStart := time.Now().UnixMilli() - int64(days)*24*3600*1000
 	cond := `t.created_at > ? AND ` + db.TranscriptCanSeeSQL
 	args := append([]any{windowStart}, db.CanSeeArgs(user.ID)...)
+	if q.Has("folder") {
+		if folder := q.Get("folder"); folder == "" {
+			cond += ` AND (t.cwd IS NULL OR t.cwd = '')`
+		} else {
+			cond += ` AND t.cwd = ?`
+			args = append(args, folder)
+		}
+	}
 
 	mine, err := s.statsMineOverview(cond, args)
 	if err != nil {

@@ -53,7 +53,7 @@ func seedPublishedShare(t *testing.T, d *DB, ownerID, kind, name string, version
 		if err := d.SetDraftReady(draftID, sha, archive, definition, `[]`, 3, 1); err != nil {
 			t.Fatal(err)
 		}
-		if err := d.PublishDraft(draftID, "team", nowMs()); err != nil {
+		if err := d.PublishDraft(draftID, "team", nowMs(), false); err != nil {
 			t.Fatal(err)
 		}
 		if shareID == "" {

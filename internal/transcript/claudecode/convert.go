@@ -3,6 +3,7 @@ package claudecode
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"regexp"
 	"strings"
 	"time"
@@ -17,9 +18,42 @@ var ErrNoRecords = errors.New("claudecode: no convertible records")
 
 // Convert 把 Claude Code JSONL 会话转换为 ConversionResult：
 // UnifiedTranscript + 消息内嵌图片的内容寻址 blob（sha256 → 原始字节）。
+// 输入已经整个在内存里时用它；输入是文件时用 ConvertReader。
 // 记录为空或转换不出任何消息时返回错误。
-func Convert(data []byte, _ Options) (*transcript.ConversionResult, error) {
-	flat := parseJSONL(data)
+func Convert(data []byte, opts Options) (*transcript.ConversionResult, error) {
+	return convertRecords(parseJSONL(data))
+}
+
+// ConvertReader 逐行读取会话文件并转换。记录要全量按时间排序去重，所以记录
+// 留到读完整份文件；但读的过程中不再把整个文件拷进内存（旧做法是整份读入、
+// 再拷一份字符串、再逐行各拷一份，峰值是文件体积的三倍）。读出错时原样返回
+// 读错误。
+func ConvertReader(r io.Reader, opts Options) (*transcript.ConversionResult, error) {
+	c := NewStreamConverter(opts)
+	if err := transcript.FeedLines(r, c.Feed); err != nil {
+		return nil, err
+	}
+	return c.Finish()
+}
+
+// StreamConverter 逐行把会话文件转换成统一会话，与 codex.StreamConverter 同形
+// （Feed 一行、Finish 收尾）：采集端用它让转换与 commit 回读共用同一遍读取。
+type StreamConverter struct {
+	p *parser
+}
+
+// NewStreamConverter 建一个流式转换器。
+func NewStreamConverter(Options) *StreamConverter { return &StreamConverter{p: newParser()} }
+
+// Feed 处理会话文件的一行。line 只在这次调用期间有效。
+func (c *StreamConverter) Feed(line []byte) { c.p.feed(line) }
+
+// Finish 在文件喂完之后收尾：排序记录、转换成统一会话。
+func (c *StreamConverter) Finish() (*transcript.ConversionResult, error) {
+	return convertRecords(c.p.finish())
+}
+
+func convertRecords(flat []record) (*transcript.ConversionResult, error) {
 	if len(flat) == 0 {
 		return nil, ErrNoRecords
 	}
@@ -216,9 +250,9 @@ type pendingCommand struct {
 // 提取到的图片以 sha256 引用挂到消息上，原始字节写入 blobs（内容寻址去重）。
 func buildMessages(flat []record, blobs map[string][]byte) []transcript.Message {
 	var messages []transcript.Message
-	toolCallIdx := make(map[string]int) // tool_use id → messages 下标
-	seenUser := make(map[string]bool)   // timestamp:text 去重
-	seenAssistant := make(map[string]bool)
+	toolCallIdx := make(map[string]int)       // tool_use id → messages 下标
+	seenUser := make(map[dedupeKey]bool)      // 时间戳 + 正文
+	seenAssistant := make(map[dedupeKey]bool) // 消息 id + 时间戳 + 正文
 	var pending *pendingCommand
 	skipNextStdout := false
 
@@ -313,11 +347,11 @@ func buildMessages(flat []record, blobs map[string][]byte) []transcript.Message 
 					})
 					continue
 				}
-				dedupeKey := rec.timestamp + ":" + text
-				if seenUser[dedupeKey] {
+				key := dedupeKey{ts: rec.timestamp, text: text}
+				if seenUser[key] {
 					continue
 				}
-				seenUser[dedupeKey] = true
+				seenUser[key] = true
 				m := transcript.Message{
 					Type:      transcript.MsgUser,
 					Text:      text,
@@ -365,7 +399,7 @@ func buildMessages(flat []record, blobs map[string][]byte) []transcript.Message 
 				ts := parseTimestamp(rec.timestamp)
 				switch b.Type {
 				case "thinking":
-					key := "thinking|" + rec.msgID + "|" + rec.timestamp + "|" + b.Thinking
+					key := dedupeKey{msgID: rec.msgID, ts: rec.timestamp, text: b.Thinking, thinking: true}
 					if seenAssistant[key] {
 						continue
 					}
@@ -375,7 +409,7 @@ func buildMessages(flat []record, blobs map[string][]byte) []transcript.Message 
 						Model: modelPtr(rec.model), Timestamp: ts,
 					})
 				case "text":
-					key := "agent|" + rec.msgID + "|" + rec.timestamp + "|" + b.Text
+					key := dedupeKey{msgID: rec.msgID, ts: rec.timestamp, text: b.Text}
 					if seenAssistant[key] {
 						continue
 					}

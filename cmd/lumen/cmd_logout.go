@@ -10,12 +10,17 @@ import (
 	"lumen/internal/watcher"
 )
 
-// cmdLogout 实现 lumen logout：吊销服务端会话 + 清除本机凭据与采集状态。
-// watcher 运行中时拒绝退出——它内存里握着这个会话，而且它与本命令同名
-// （都是 lumen.exe），从这里可靠地"只杀它"做不到；先停它再退出。
+// cmdLogout 实现 lumen logout：先停后台采集，再吊销服务端会话、清除本机凭据与
+// 采集状态。watcher 与界面进程同名（都是 lumen.exe），没法按进程名只杀它；它
+// 认状态目录里的停止请求文件（watcher.Stop），所以注销由这里发起停止、等它退出
+// 后再清凭据——它内存里握着这份会话，不能边跑边清。
 func cmdLogout(_ []string) error {
-	if watcherRunning() {
-		return errors.New("后台 watcher 正在运行，请先停止再退出登录：taskkill /IM lumen.exe /F（Windows）或 pkill lumen（其他系统）")
+	if watcher.Running() {
+		fmt.Println("正在停止后台采集（watcher）…")
+		if err := watcher.Stop(20 * time.Second); err != nil {
+			return err
+		}
+		fmt.Println("后台采集已停止。")
 	}
 	host, token, err := client.LoadAuth()
 	if errors.Is(err, client.ErrNoToken) {
