@@ -13,3 +13,6 @@
 /.rea/
 /docs/workbuddy-reverse/
 /docs/superpowers/analysis/
+
+# IDE
+/.idea/
