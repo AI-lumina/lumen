@@ -111,6 +111,7 @@ func (d *DB) createInstallJobRow(deviceID, ownerID, shareID, kind string, versio
 		id, deviceID, ownerID, kind, shareID, version, reason, ownerID, now, now+7*24*3600*1000); err != nil {
 		return "", 0, err
 	}
+	d.NotifyDeviceJob(deviceID)
 	return id, version, nil
 }
 
@@ -160,17 +161,23 @@ func (d *DB) ReplaceDeviceInstalls(deviceID string, rows []share.InstallReport) 
 		return err
 	}
 	now := time.Now().UnixMilli()
-	for _, r := range rows {
-		agents, err := canonicalJSONString(r.Agents)
+	if len(rows) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO device_installs
+			(device_id, share_id, version, state, agents, detail, updated_at)
+			SELECT ?, ?, ?, ?, ?, ?, ?
+			WHERE EXISTS (SELECT 1 FROM shares WHERE id = ?)`)
 		if err != nil {
 			return err
 		}
-		if _, err := tx.Exec(`INSERT INTO device_installs
-			(device_id, share_id, version, state, agents, detail, updated_at)
-			SELECT ?, ?, ?, ?, ?, ?, ?
-			WHERE EXISTS (SELECT 1 FROM shares WHERE id = ?)`,
-			deviceID, r.ShareID, r.Version, r.State, agents, r.Detail, now, r.ShareID); err != nil {
-			return err
+		defer stmt.Close()
+		for _, r := range rows {
+			agents, err := canonicalJSONString(r.Agents)
+			if err != nil {
+				return err
+			}
+			if _, err := stmt.Exec(deviceID, r.ShareID, r.Version, r.State, agents, r.Detail, now, r.ShareID); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()

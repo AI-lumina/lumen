@@ -106,6 +106,20 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 		return
 	}
 	reports := make([]share.InstallReport, 0, len(recs))
+	// 单轮缓存各 agent 的 MCP 配置，避免 M 条已装 MCP × K 个 agent 重复读盘与解析。
+	type mcpRead struct {
+		specs []share.MCPSpec
+		err   error
+	}
+	mcpCache := make(map[string]mcpRead)
+	readMCP := func(agent string) ([]share.MCPSpec, error) {
+		if r, ok := mcpCache[agent]; ok {
+			return r.specs, r.err
+		}
+		specs, err := s.cfg.Agents.ReadMCP(agent)
+		mcpCache[agent] = mcpRead{specs: specs, err: err}
+		return specs, err
+	}
 	for _, rec := range recs {
 		// git/ 前缀是团队仓库对账（stage-2 设计 §1）的本地事实：服务端
 		// ReplaceDeviceInstalls 只认已知 share_id（WHERE EXISTS shares），
@@ -116,7 +130,7 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 		}
 		state := rec.State
 		if state != "source_revoked" && state != "conflict" {
-			state = s.currentInstallState(rec)
+			state = s.currentInstallStateWithMCP(rec, readMCP)
 		}
 		reports = append(reports, share.InstallReport{
 			ShareID: rec.ShareID, Version: rec.Version, State: state,
@@ -161,6 +175,10 @@ func installDigest(reports []share.InstallReport) string {
 
 // currentInstallState 核对本机现状（记账之外的真实状态）。
 func (s *Syncer) currentInstallState(rec InstallRecord) string {
+	return s.currentInstallStateWithMCP(rec, s.cfg.Agents.ReadMCP)
+}
+
+func (s *Syncer) currentInstallStateWithMCP(rec InstallRecord, readMCP func(string) ([]share.MCPSpec, error)) string {
 	switch rec.Kind {
 	case share.KindSkill:
 		if _, err := os.Stat(rec.EntityDir); err != nil {
@@ -181,7 +199,7 @@ func (s *Syncer) currentInstallState(rec InstallRecord) string {
 		return "ok"
 	case share.KindMCP:
 		for _, a := range rec.Agents {
-			current, err := s.cfg.Agents.ReadMCP(a)
+			current, err := readMCP(a)
 			if err != nil {
 				return rec.State // 读不了：保持上次状态
 			}

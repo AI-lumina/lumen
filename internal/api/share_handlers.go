@@ -81,9 +81,12 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	if err := s.DB.TouchDevice(dev.ID); err != nil {
-		writeErr(w, 500, "internal")
-		return
+	// 节流刷新设备在线时间：60s 内已刷新过的跳过写盘，避免长轮询周期性空转触发 SQLite 写锁。
+	if time.Now().UnixMilli()-dev.LastSeenAt >= 60_000 {
+		if err := s.DB.TouchDevice(dev.ID); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
 	}
 	if wait := jobWait(r); wait > 0 {
 		w.Header().Set(share.LongPollHeader, "1")
@@ -133,10 +136,10 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 }
 
 // maxJobWait 是等待式取指令一次最多挂起多久：给反向代理常见的 60 秒读超时
-// 留足余量。jobWaitTick 是挂起期间查「有没有指令」的间隔。
+// 留足余量。jobWaitTick 是多实例保底复查间隔（单实例由进程内 DeviceJobCh 即时唤醒）。
 const (
 	maxJobWait  = 25 * time.Second
-	jobWaitTick = time.Second
+	jobWaitTick = 5 * time.Second
 )
 
 // jobWait 解析 ?wait=N（整秒）：没有、不是整数或不是正数都按不等待；超过上限
@@ -153,11 +156,13 @@ func jobWait(r *http.Request) time.Duration {
 }
 
 // waitForJob 在没有待取指令时把请求挂起，直到指令出现、wait 用完或客户端断开。
-// 每秒问一次库：一次走索引的单行查询。不靠进程内通知——部署多个服务端实例
-// 时也成立。
+// 单实例由 DB.DeviceJobCh 在建指令时微秒级即时唤醒（空转期 0 次 DB 轮询）；同时保留
+// 5 秒保底复查以兼容多实例共享库或外部直接写库场景。
 func (s *Server) waitForJob(ctx context.Context, deviceID string, wait time.Duration) {
 	deadline := time.Now().Add(wait)
 	for {
+		// 先拿通知通道再查库，消除「查完空、入队通知已发、再进入 select」的竞态窗口。
+		notify := s.DB.DeviceJobCh(deviceID)
 		pending, err := s.DB.HasPendingJob(deviceID)
 		if err != nil || pending {
 			return
@@ -169,10 +174,14 @@ func (s *Server) waitForJob(ctx context.Context, deviceID string, wait time.Dura
 		if remaining > jobWaitTick {
 			remaining = jobWaitTick
 		}
+		timer := time.NewTimer(remaining)
 		select {
 		case <-ctx.Done():
+			timer.Stop()
 			return
-		case <-time.After(remaining):
+		case <-notify:
+			timer.Stop()
+		case <-timer.C:
 		}
 	}
 }

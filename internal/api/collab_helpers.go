@@ -57,23 +57,23 @@ func writeCollabErr(w http.ResponseWriter, err error) {
 	writeErr(w, code, errCode)
 }
 
-// requireProjectAdmin 取项目并确认调用者能管理它：项目管理员或站点 admin，且项目未归档。
+// requireProjectAdmin 轻量校验调用者能管理项目：项目管理员或站点 admin，且项目未归档。
 // 失败时已写好响应，返回 nil。
 func (s *Server) requireProjectAdmin(w http.ResponseWriter, userID, projectID string) *task.Project {
-	pr, err := s.DB.GetProjectForUser(userID, projectID)
+	role, archived, err := s.DB.CheckProjectAccess(userID, projectID)
 	if err != nil {
 		writeCollabErr(w, err)
 		return nil
 	}
-	if pr.Role != "admin" {
+	if role != "admin" {
 		writeErr(w, 403, "forbidden")
 		return nil
 	}
-	if pr.ArchivedAt != nil {
+	if archived {
 		writeErr(w, 403, "read_only")
 		return nil
 	}
-	return pr
+	return &task.Project{ID: projectID, Role: role}
 }
 
 // taskIDParam 取路径里的任务 id；格式不对的直接 404，不进数据库。

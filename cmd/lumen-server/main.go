@@ -74,8 +74,14 @@ func main() {
 	api.RegisterStatic(router) // 嵌入的前端（/ 非 /api 路径；webdist 未构建时为占位页）
 	log.Printf("lumen-server %s listening on %s (data: %s)", version.String(), *addr, *dataDir)
 
-	// 优雅关闭：SIGINT/SIGTERM 触发，10s 内未排空的连接强制退出
-	srv := &http.Server{Addr: *addr, Handler: router}
+	// 优雅关闭：SIGINT/SIGTERM 触发，10s 内未排空的连接强制退出。
+	// 不设 WriteTimeout 以兼容 25s 长轮询与大文件流式下载；补齐读头与空闲超时防连接堆积。
+	srv := &http.Server{
+		Addr:              *addr,
+		Handler:           router,
+		ReadHeaderTimeout: 10 * time.Second,
+		IdleTimeout:       120 * time.Second,
+	}
 	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
 	defer stop()
 	go func() {

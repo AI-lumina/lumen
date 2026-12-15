@@ -23,11 +23,20 @@ export default defineConfig({
     emptyOutDir: true,
     rollupOptions: {
       output: {
-        // 拆出稳定的 vendor chunk：react 系与 markdown 渲染系
-        // （micromark/mdast 等依赖随入口自动并入 markdown chunk），主 chunk 保持精简。
-        manualChunks: {
-          react: ["react", "react-dom", "react-router-dom", "@tanstack/react-query"],
-          markdown: ["react-markdown", "remark-gfm"],
+        // 按路径精准拆出稳定 vendor chunk：确保 react-dom/client 与 scheduler 全部进入
+        // react chunk（避免 185KB 漏进主入口 index.js），markdown 渲染系独立按需加载。
+        manualChunks(id) {
+          if (!id.includes("node_modules")) return;
+          if (/[\\/](react|react-dom|scheduler|react-router|@tanstack)[\\/]/.test(id)) {
+            return "react";
+          }
+          if (
+            /[\\/](react-markdown|remark-|rehype-|micromark|mdast|hast|unist|unified|vfile|property-information|comma-separated-tokens|space-separated-tokens|decode-named-character-reference|character-entities|bail|trough|is-plain-obj|devlop|zwitch|longest-streak|markdown-table|ccount|escape-string-regexp)/.test(
+              id,
+            )
+          ) {
+            return "markdown";
+          }
         },
       },
     },

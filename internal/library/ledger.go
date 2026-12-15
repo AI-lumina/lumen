@@ -3,6 +3,7 @@ package library
 import (
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"time"
@@ -158,18 +159,31 @@ func (l *Ledger) Delete(shareID string) error {
 	return err
 }
 
-// Get 读一条；没有返回 (nil, nil)。
+// Get 读一条（主键点查）；没有返回 (nil, nil)。
 func (l *Ledger) Get(shareID string) (*InstallRecord, error) {
-	rows, err := l.List()
+	var r InstallRecord
+	var agents, links, entries string
+	err := l.db.QueryRow(`SELECT kind, share_id, name, version, content_sha, agents,
+		link_paths, entity_dir, entry_sha, entry_slots, agent_entries, state, detail, updated_at
+		FROM installed WHERE share_id = ?`, shareID).Scan(
+		&r.Kind, &r.ShareID, &r.Name, &r.Version, &r.ContentSHA,
+		&agents, &links, &r.EntityDir, &r.EntrySHA, &r.EntrySlots, &entries, &r.State, &r.Detail, &r.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	for i := range rows {
-		if rows[i].ShareID == shareID {
-			return &rows[i], nil
-		}
+	if r.Agents, err = decodeJSONStrings(agents); err != nil {
+		return nil, err
 	}
-	return nil, nil
+	if r.LinkPaths, err = decodeJSONStrings(links); err != nil {
+		return nil, err
+	}
+	if r.AgentEntries, err = decodeStringMap(entries); err != nil {
+		return nil, err
+	}
+	return &r, nil
 }
 
 func encodeJSONStrings(v []string) (string, error) {

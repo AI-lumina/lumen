@@ -176,16 +176,40 @@ func Redact(tr *transcript.UnifiedTranscript) {
 }
 
 // redactJSONValue 把 RawMessage 解码为 JSON 值，仅对字符串值应用 RedactString
-// 后重新编码。解码失败（不应发生：转换器产出的都是合法 JSON）返回 ok=false
-// 并保留原文——宁可漏脱敏也不产出非法 JSON。
+// 后重新编码。若没有任何字符串发生变化则返回 ok=false 保留原 raw，免去整棵树重编码。
 func redactJSONValue(raw json.RawMessage) (json.RawMessage, bool) {
-	dec := json.NewDecoder(bytes.NewReader(raw))
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil, false
+	}
+	// 纯 JSON 字符串快路径（Read/Grep/Bash 输出绝大多数是纯字符串），免去 any 装箱与 Decoder 开销。
+	if trimmed[0] == '"' {
+		var s string
+		if err := json.Unmarshal(trimmed, &s); err != nil {
+			return nil, false
+		}
+		ns := RedactString(s)
+		if ns == s {
+			return nil, false
+		}
+		var buf bytes.Buffer
+		enc := json.NewEncoder(&buf)
+		enc.SetEscapeHTML(false)
+		if err := enc.Encode(ns); err != nil {
+			return nil, false
+		}
+		return json.RawMessage(bytes.TrimRight(buf.Bytes(), "\n")), true
+	}
+	dec := json.NewDecoder(bytes.NewReader(trimmed))
 	dec.UseNumber() // 保真：大整数经 float64 会丢精度
 	var v any
 	if err := dec.Decode(&v); err != nil {
 		return nil, false
 	}
-	out := redactJSONStrings(v)
+	out, changed := redactJSONStrings(v)
+	if !changed {
+		return nil, false
+	}
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
 	enc.SetEscapeHTML(false) // 与原始 JSON 的字面量保持一致
@@ -195,24 +219,35 @@ func redactJSONValue(raw json.RawMessage) (json.RawMessage, bool) {
 	return json.RawMessage(bytes.TrimRight(buf.Bytes(), "\n")), true
 }
 
-// redactJSONStrings 递归把容器中的字符串值替换为 RedactString 结果；
+// redactJSONStrings 递归把容器中的字符串值替换为 RedactString 结果，并报告是否发生过实际变更；
 // 数字/布尔/null/键名不参与匹配（值级脱敏的结构安全保证）。
-func redactJSONStrings(v any) any {
+func redactJSONStrings(v any) (any, bool) {
 	switch t := v.(type) {
 	case string:
-		return RedactString(t)
+		r := RedactString(t)
+		return r, r != t
 	case map[string]any:
+		changed := false
 		for k, val := range t {
-			t[k] = redactJSONStrings(val)
+			nv, c := redactJSONStrings(val)
+			if c {
+				t[k] = nv
+				changed = true
+			}
 		}
-		return t
+		return t, changed
 	case []any:
+		changed := false
 		for i, val := range t {
-			t[i] = redactJSONStrings(val)
+			nv, c := redactJSONStrings(val)
+			if c {
+				t[i] = nv
+				changed = true
+			}
 		}
-		return t
+		return t, changed
 	default:
-		return v
+		return v, false
 	}
 }
 

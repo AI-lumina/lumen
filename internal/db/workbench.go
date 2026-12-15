@@ -121,19 +121,55 @@ func (d *DB) ListTodosForUser(userID, projectID string) ([]task.Todo, error) {
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
 	out := []task.Todo{}
 	for rows.Next() {
 		td, err := scanTodo(rows.Scan)
 		if err != nil {
+			rows.Close()
 			return nil, err
 		}
-		if td.Assignees, err = d.listTodoAssignees(td.ID); err != nil {
-			return nil, err
-		}
+		td.Assignees = []task.UserRef{}
 		out = append(out, *td)
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		rows.Close()
+		return nil, err
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	if len(out) == 0 {
+		return out, nil
+	}
+	// 单条批量查询加载本项目全部 todo 的处理人，彻底消除 N+1 查询与嵌套 rows 占用连接。
+	arows, err := d.Query(`SELECT a.todo_id, u.id, u.username, u.display_name
+		FROM project_todo_assignees a
+		JOIN project_todos t ON t.id = a.todo_id
+		JOIN users u ON u.id = a.user_id
+		WHERE t.project_id = ?
+		ORDER BY a.created_at, u.username`, projectID)
+	if err != nil {
+		return nil, err
+	}
+	defer arows.Close()
+	byTodo := make(map[string][]task.UserRef, len(out))
+	for arows.Next() {
+		var todoID string
+		var u task.UserRef
+		if err := arows.Scan(&todoID, &u.ID, &u.Username, &u.DisplayName); err != nil {
+			return nil, err
+		}
+		byTodo[todoID] = append(byTodo[todoID], u)
+	}
+	if err := arows.Err(); err != nil {
+		return nil, err
+	}
+	for i := range out {
+		if list := byTodo[out[i].ID]; len(list) > 0 {
+			out[i].Assignees = list
+		}
+	}
+	return out, nil
 }
 
 func (d *DB) CreateTodo(p CreateTodoParams) (*task.Todo, error) {

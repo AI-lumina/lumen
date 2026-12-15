@@ -48,6 +48,31 @@ func (d *DB) CreateProject(p CreateProjectParams) (*task.Project, error) {
 	return d.GetProjectForUser(p.CreatedBy, id)
 }
 
+// CheckProjectAccess 轻量校验调用者对项目的可见性、有效角色与归档状态（单条 SQL），
+// 供写接口权限校验替代全量 GetProjectForUser（避免 7+ 条含目录会话统计与 ACL 笛卡尔积的重查询）。
+func (d *DB) CheckProjectAccess(userID, projectID string) (role string, archived bool, err error) {
+	var arch sql.NullInt64
+	var memberRole, userRole sql.NullString
+	args := append([]any{userID, userID, projectID}, ProjectCanSeeArgs(userID)...)
+	err = d.QueryRow(`SELECT p.archived_at, m.role, u.role
+		FROM projects p
+		LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = ?
+		LEFT JOIN users u ON u.id = ?
+		WHERE p.id = ? AND `+ProjectCanSeeSQL, args...).Scan(&arch, &memberRole, &userRole)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, ErrNotFound
+	}
+	if err != nil {
+		return "", false, err
+	}
+	if userRole.String == "admin" || memberRole.String == "admin" {
+		role = "admin"
+	} else if memberRole.Valid {
+		role = memberRole.String
+	}
+	return role, arch.Valid, nil
+}
+
 // GetProjectForUser 按 ProjectCanSeeSQL 取项目；不可见与不存在均返回 ErrNotFound。
 // 成员、仓库、状态计数总是带；acl_gaps 只给项目管理员与站点 admin。
 func (d *DB) GetProjectForUser(userID, projectID string) (*task.Project, error) {
@@ -176,13 +201,18 @@ func (d *DB) listACLGaps(projectID string) ([]task.ACLGap, error) {
 func (d *DB) ListProjectsForUser(userID string) ([]task.ProjectSummary, error) {
 	args := append([]any{userID, userID}, ProjectCanSeeArgs(userID)...)
 	rows, err := d.Query(`SELECT p.id, p.name, p.description, COALESCE(m.role, ''), u.role, p.archived_at, p.updated_at,
-		(SELECT COUNT(*) FROM tasks k WHERE k.project_id = p.id AND k.deleted_at IS NULL AND k.status = 'todo'),
-		(SELECT COUNT(*) FROM tasks k WHERE k.project_id = p.id AND k.deleted_at IS NULL AND k.status = 'doing'),
-		(SELECT COUNT(*) FROM tasks k WHERE k.project_id = p.id AND k.deleted_at IS NULL AND k.status = 'paused'),
-		(SELECT COUNT(*) FROM tasks k WHERE k.project_id = p.id AND k.deleted_at IS NULL AND k.status = 'done')
+		COALESCE(c.todo, 0), COALESCE(c.doing, 0), COALESCE(c.paused, 0), COALESCE(c.done, 0)
 		FROM projects p
 		LEFT JOIN project_members m ON m.project_id = p.id AND m.user_id = ?
 		LEFT JOIN users u ON u.id = ?
+		LEFT JOIN (
+			SELECT project_id,
+				SUM(CASE WHEN status = 'todo' THEN 1 ELSE 0 END) AS todo,
+				SUM(CASE WHEN status = 'doing' THEN 1 ELSE 0 END) AS doing,
+				SUM(CASE WHEN status = 'paused' THEN 1 ELSE 0 END) AS paused,
+				SUM(CASE WHEN status = 'done' THEN 1 ELSE 0 END) AS done
+			FROM tasks WHERE deleted_at IS NULL GROUP BY project_id
+		) c ON c.project_id = p.id
 		WHERE `+ProjectCanSeeSQL+`
 		ORDER BY p.archived_at IS NOT NULL, p.updated_at DESC`, args...)
 	if err != nil {

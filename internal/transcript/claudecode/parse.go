@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"sort"
+	"time"
 )
 
 // record 是一行会话记录的解析结果（仅保留转换关心的字段）。
@@ -15,6 +16,8 @@ type record struct {
 	uuid             string
 	typ              string // user / assistant / system / attachment / ...
 	timestamp        string
+	ts               *time.Time
+	tsMs             int64
 	isSidechain      bool
 	isMeta           bool
 	isCompactSummary bool
@@ -66,7 +69,7 @@ type rawMessage struct {
 	ID      string          `json:"id"`
 	Role    string          `json:"role"`
 	Model   string          `json:"model"`
-	Usage   json.RawMessage `json:"usage"`
+	Usage   *rawUsage       `json:"usage"`
 	Content json.RawMessage `json:"content"`
 }
 
@@ -147,6 +150,7 @@ func (p *parser) feed(line []byte) {
 		uuid:             rl.UUID,
 		typ:              rl.Type,
 		timestamp:        rl.Timestamp,
+		ts:               parseTimestamp(rl.Timestamp),
 		isSidechain:      rl.IsSidechain,
 		isMeta:           rl.IsMeta,
 		isCompactSummary: rl.IsCompactSummary,
@@ -157,13 +161,15 @@ func (p *parser) feed(line []byte) {
 		costUSD:          rl.CostUSD,
 		toolUseResult:    rl.ToolUseResult,
 	}
+	if rec.ts != nil {
+		rec.tsMs = rec.ts.UnixMilli()
+	}
 	if rl.Message != nil {
 		rec.msgID = rl.Message.ID
 		rec.role = rl.Message.Role
 		rec.model = rl.Message.Model
 		rec.content = rl.Message.Content
-		var u rawUsage
-		if len(rl.Message.Usage) > 0 && json.Unmarshal(rl.Message.Usage, &u) == nil {
+		if u := rl.Message.Usage; u != nil {
 			rec.usage = claudeUsage{
 				Input:         deref(u.InputTokens),
 				CacheCreation: deref(u.CacheCreationTokens),
@@ -188,9 +194,8 @@ func (p *parser) finish() []record {
 		flat = append(flat, p.byUUID[id])
 	}
 	sort.SliceStable(flat, func(i, j int) bool {
-		ti, tj := tsMillis(flat[i].timestamp), tsMillis(flat[j].timestamp)
-		if ti != tj {
-			return ti < tj
+		if flat[i].tsMs != flat[j].tsMs {
+			return flat[i].tsMs < flat[j].tsMs
 		}
 		return flat[i].uuid < flat[j].uuid
 	})

@@ -13,7 +13,7 @@
 //         普通成员看到只读概览。已归档项目禁用全部写控件并显示「已归档，只读」。
 // 数据源：GET /api/projects/{id}、/tasks、/todos、/assets、/experts、/skills 与 /events。
 
-import { useMemo, useState, type DragEvent, type ReactNode } from "react";
+import { Suspense, lazy, useDeferredValue, useMemo, useState, type DragEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
 import { api, apiPost, ApiError, fetchMe } from "../api";
@@ -28,15 +28,19 @@ import type {
 } from "../types";
 import { formatDateTime, formatRelativeTime, formatDate } from "../lib/format";
 import TopNav from "../components/TopNav";
-import TaskForm from "../components/TaskForm";
-import TaskDrawer from "../components/TaskDrawer";
-import ProjectTodos from "../components/ProjectTodos";
-import ProjectAssets from "../components/ProjectAssets";
-import ProjectExperts from "../components/ProjectExperts";
-import ProjectSkills from "../components/ProjectSkills";
-import ProjectSessions from "../components/ProjectSessions";
 import { Avatar, LabelPill, PriorityPill, StatusIcon, StatusPill } from "../components/Pill";
-import { Markdown } from "../components/renderers/markdown";
+
+// 重型 Tab / 抽屉 / Markdown 组件按需懒加载，避免进入项目页首屏强拉 270KB+ JS。
+const TaskForm = lazy(() => import("../components/TaskForm"));
+const TaskDrawer = lazy(() => import("../components/TaskDrawer"));
+const ProjectTodos = lazy(() => import("../components/ProjectTodos"));
+const ProjectAssets = lazy(() => import("../components/ProjectAssets"));
+const ProjectExperts = lazy(() => import("../components/ProjectExperts"));
+const ProjectSkills = lazy(() => import("../components/ProjectSkills"));
+const ProjectSessions = lazy(() => import("../components/ProjectSessions"));
+const Markdown = lazy(() =>
+  import("../components/renderers/markdown").then((m) => ({ default: m.Markdown })),
+);
 import {
   PRIORITIES,
   PRIORITY_LABEL,
@@ -146,21 +150,22 @@ export default function ProjectPage() {
 
   const pq = useQuery({
     queryKey: ["project", id],
-    queryFn: () => api<Project>(`/api/projects/${id}`),
+    queryFn: ({ signal }) => api<Project>(`/api/projects/${id}`, { signal }),
     enabled: !!id,
   });
-  // 看板 / 表格共用一份任务列表，15s 轮询（spec §12.4）。
+  // 看板 / 表格共用一份任务列表：仅在「任务」Tab 或打开任务抽屉时拉取与轮询，消除跨 Tab 幽灵轮询。
   const tasksQ = useQuery({
     queryKey: ["tasks", id],
-    queryFn: () => api<{ tasks: TaskSummary[] }>(`/api/tasks?project=${id}`),
-    enabled: !!id,
-    refetchInterval: 15000,
+    queryFn: ({ signal }) => api<{ tasks: TaskSummary[] }>(`/api/tasks?project=${id}`, { signal }),
+    enabled: !!id && (tab === "tasks" || drawerTaskId !== null),
+    refetchInterval: tab === "tasks" ? 15000 : false,
   });
   const tasks = tasksQ.data?.tasks ?? [];
   const activeTasks = useMemo(() => tasks.filter((t) => !t.deletedAt), [tasksQ.data]);
+  const deferredSearch = useDeferredValue(search);
   // 计划视图（看板 / 表格 / 抽屉导航）共用的可见集合：客户端筛选 + 标题搜索。
   const visibleTasks = useMemo(() => {
-    const kw = search.trim().toLowerCase();
+    const kw = deferredSearch.trim().toLowerCase();
     return activeTasks
       .filter((t) => {
         if (filters.statuses.length > 0 && !filters.statuses.includes(t.status)) return false;
@@ -175,7 +180,7 @@ export default function ProjectPage() {
         return true;
       })
       .sort(compareTasks);
-  }, [activeTasks, filters, search]);
+  }, [activeTasks, filters, deferredSearch]);
   const orderIds = useMemo(() => visibleTasks.map((t) => t.id), [visibleTasks]);
   const planFiltered =
     search.trim() !== "" ||
@@ -263,18 +268,23 @@ export default function ProjectPage() {
     invalidate();
   }
 
-  // 批量移入回收站：逐个 DELETE；部分失败不中断其余，汇总进页面错误条。
+  // 批量移入回收站：5 并发分批 DELETE；部分失败不中断其余，汇总进页面错误条。
   async function deleteTasks(taskIds: string[]) {
     setBusy(true);
     setActionError(null);
     let failed = 0;
     let lastError = "";
-    for (const taskId of taskIds) {
-      try {
-        await api(`/api/tasks/${taskId}`, { method: "DELETE" });
-      } catch (err) {
-        failed += 1;
-        lastError = describeActionError(err);
+    const CONCURRENCY = 5;
+    for (let i = 0; i < taskIds.length; i += CONCURRENCY) {
+      const batch = taskIds.slice(i, i + CONCURRENCY);
+      const results = await Promise.allSettled(
+        batch.map((taskId) => api(`/api/tasks/${taskId}`, { method: "DELETE" })),
+      );
+      for (const r of results) {
+        if (r.status === "rejected") {
+          failed += 1;
+          lastError = describeActionError(r.reason);
+        }
       }
     }
     setBusy(false);
@@ -352,103 +362,105 @@ export default function ProjectPage() {
         </p>
       )}
 
-      {tab === "todos" && (
-        <ProjectTodos project={project} readOnly={readOnly} onChanged={invalidate} />
-      )}
+      <Suspense fallback={<p className="py-12 text-center text-sm text-zinc-500">加载中…</p>}>
+        {tab === "todos" && (
+          <ProjectTodos project={project} readOnly={readOnly} onChanged={invalidate} />
+        )}
 
-      {tab === "tasks" && (
-        <>
-          <PlanToolbar
-            view={view}
-            setView={setView}
-            search={search}
-            setSearch={setSearch}
-            filters={filters}
-            setFilters={setFilters}
-            tasks={activeTasks}
-            trashOpen={trashOpen}
-            setTrashOpen={setTrashOpen}
-            onCreate={() => setCreateOpen(true)}
+        {tab === "tasks" && (
+          <>
+            <PlanToolbar
+              view={view}
+              setView={setView}
+              search={search}
+              setSearch={setSearch}
+              filters={filters}
+              setFilters={setFilters}
+              tasks={activeTasks}
+              trashOpen={trashOpen}
+              setTrashOpen={setTrashOpen}
+              onCreate={() => setCreateOpen(true)}
+            />
+            {tasksQ.isLoading && <p className="py-12 text-center text-sm text-zinc-500">加载中…</p>}
+            {!tasksQ.isLoading && view === "board" && (
+              <BoardView
+                tasks={visibleTasks}
+                readOnly={readOnly}
+                onMove={changeStatus}
+                onOpen={setDrawerTaskId}
+                onCreate={createTask}
+              />
+            )}
+            {!tasksQ.isLoading && view === "table" && (
+              <TableView
+                tasks={visibleTasks}
+                filtered={planFiltered}
+                readOnly={readOnly}
+                onOpen={setDrawerTaskId}
+                onCreate={(title) => createTask(title, null)}
+                onDeleteMany={deleteTasks}
+              />
+            )}
+            {trashOpen && (
+              <TrashSection
+                projectId={id}
+                readOnly={readOnly}
+                busy={busy}
+                onRestore={(taskId) => run(() => apiPost(`/api/tasks/${taskId}/restore`))}
+              />
+            )}
+          </>
+        )}
+
+        {tab === "sessions" && (
+          <ProjectSessions project={project} readOnly={readOnly} onChanged={invalidate} />
+        )}
+
+        {tab === "assets" && (
+          <ProjectAssets project={project} readOnly={readOnly} onChanged={invalidate} />
+        )}
+
+        {tab === "experts" && (
+          <ProjectExperts project={project} readOnly={readOnly} onChanged={invalidate} />
+        )}
+
+        {tab === "skills" && (
+          <ProjectSkills project={project} readOnly={readOnly} onChanged={invalidate} />
+        )}
+
+        {tab === "activity" && <EventsTab projectId={id} members={project.members} />}
+
+        {tab === "settings" && <SettingsTab project={project} busy={busy} run={run} />}
+
+        {createOpen && (
+          <TaskForm
+            projectId={id}
+            members={project.members}
+            repos={project.repos}
+            onClose={() => setCreateOpen(false)}
+            onSaved={(t) => {
+              setCreateOpen(false);
+              invalidate();
+              setBriefTask(t); // 新建成功后弹出简报对话框（spec §12.2）
+            }}
           />
-          {tasksQ.isLoading && <p className="py-12 text-center text-sm text-zinc-500">加载中…</p>}
-          {!tasksQ.isLoading && view === "board" && (
-            <BoardView
-              tasks={visibleTasks}
-              readOnly={readOnly}
-              onMove={changeStatus}
-              onOpen={setDrawerTaskId}
-              onCreate={createTask}
-            />
-          )}
-          {!tasksQ.isLoading && view === "table" && (
-            <TableView
-              tasks={visibleTasks}
-              filtered={planFiltered}
-              readOnly={readOnly}
-              onOpen={setDrawerTaskId}
-              onCreate={(title) => createTask(title, null)}
-              onDeleteMany={deleteTasks}
-            />
-          )}
-          {trashOpen && (
-            <TrashSection
-              projectId={id}
-              readOnly={readOnly}
-              busy={busy}
-              onRestore={(taskId) => run(() => apiPost(`/api/tasks/${taskId}/restore`))}
-            />
-          )}
-        </>
-      )}
+        )}
 
-      {tab === "sessions" && (
-        <ProjectSessions project={project} readOnly={readOnly} onChanged={invalidate} />
-      )}
+        {briefTask && <BriefDialog task={briefTask} onClose={() => setBriefTask(null)} />}
 
-      {tab === "assets" && (
-        <ProjectAssets project={project} readOnly={readOnly} onChanged={invalidate} />
-      )}
-
-      {tab === "experts" && (
-        <ProjectExperts project={project} readOnly={readOnly} onChanged={invalidate} />
-      )}
-
-      {tab === "skills" && (
-        <ProjectSkills project={project} readOnly={readOnly} onChanged={invalidate} />
-      )}
-
-      {tab === "activity" && <EventsTab projectId={id} members={project.members} />}
-
-      {tab === "settings" && <SettingsTab project={project} busy={busy} run={run} />}
-
-      {createOpen && (
-        <TaskForm
-          projectId={id}
-          members={project.members}
-          repos={project.repos}
-          onClose={() => setCreateOpen(false)}
-          onSaved={(t) => {
-            setCreateOpen(false);
-            invalidate();
-            setBriefTask(t); // 新建成功后弹出简报对话框（spec §12.2）
-          }}
-        />
-      )}
-
-      {briefTask && <BriefDialog task={briefTask} onClose={() => setBriefTask(null)} />}
-
-      {/* 任务抽屉：从看板卡 / 表格行点开；key 换任务时整块重挂（编辑态复位） */}
-      {drawerTaskId && (
-        <TaskDrawer
-          key={drawerTaskId}
-          taskId={drawerTaskId}
-          project={project}
-          orderIds={orderIds}
-          onNavigate={setDrawerTaskId}
-          onChanged={() => invalidate()}
-          onClose={() => setDrawerTaskId(null)}
-        />
-      )}
+        {/* 任务抽屉：从看板卡 / 表格行点开；key 换任务时整块重挂（编辑态复位） */}
+        {drawerTaskId && (
+          <TaskDrawer
+            key={drawerTaskId}
+            taskId={drawerTaskId}
+            project={project}
+            orderIds={orderIds}
+            onNavigate={setDrawerTaskId}
+            onChanged={() => invalidate()}
+            onClose={() => setDrawerTaskId(null)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }
@@ -932,7 +944,8 @@ function TableView({
   const [creating, setCreating] = useState(false);
   const [quickError, setQuickError] = useState<string | null>(null);
 
-  const sorted = useMemo(() => [...tasks].sort(compareTasks), [tasks]);
+  // visibleTasks 已在父组件按 compareTasks 排好序，不再重复排序。
+  const sorted = tasks;
   const allChecked = sorted.length > 0 && sorted.every((t) => selected.has(t.id));
 
   function toggleOne(taskId: string) {
@@ -1241,7 +1254,8 @@ function EventsTab({
     },
     initialPageParam: "",
     getNextPageParam: (last) => last.nextCursor || undefined,
-    refetchInterval: 15000,
+    // 仅在加载页数 <= 2 时自动轮询，防止向下翻多页后每次定时按序串行重拉全部 N 页。
+    refetchInterval: (query) => ((query.state.data?.pages.length ?? 0) <= 2 ? 15000 : false),
   });
 
   // user_id → username（事件 data 里只存 id）

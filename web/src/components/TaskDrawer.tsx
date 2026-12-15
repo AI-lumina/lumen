@@ -678,7 +678,7 @@ function EventsBlock({
     },
     initialPageParam: "",
     getNextPageParam: (last) => last.nextCursor || undefined,
-    refetchInterval: 15000,
+    refetchInterval: (query) => ((query.state.data?.pages.length ?? 0) <= 2 ? 15000 : false),
   });
   const events = q.data ? q.data.pages.flatMap((p) => p.events) : [];
 

@@ -4,6 +4,7 @@
 package codex
 
 import (
+	"bytes"
 	"encoding/base64"
 	"encoding/json"
 	"regexp"
@@ -99,6 +100,9 @@ func attachOutputImages(m *transcript.Message, out json.RawMessage, blobs map[st
 // 解码失败的 data URL 保留原文（无引用无 blob）。对象形态 output 不处理。
 // 无提取时返回 (nil, nil)，调用方保留原 Output。
 func scanOutputImages(out json.RawMessage, blobs map[string][]byte) (json.RawMessage, []transcript.ImageRef) {
+	if !bytes.Contains(out, []byte("data:")) && !bytes.Contains(out, []byte(`\u`)) {
+		return nil, nil
+	}
 	var text string
 	if json.Unmarshal(out, &text) != nil {
 		return nil, nil

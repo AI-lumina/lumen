@@ -64,8 +64,9 @@ func convertRecords(flat []record) (*transcript.ConversionResult, error) {
 		return nil, ErrNoRecords
 	}
 
-	modelUsages := aggregateUsage(flat)
-	nativeCost := sumNativeCost(flat)
+	deduped := dedupUsageRecords(flat)
+	modelUsages := aggregateUsageRecords(deduped)
+	nativeCost := sumNativeCostRecords(deduped)
 
 	tr := &transcript.UnifiedTranscript{
 		V:          1,
@@ -123,27 +124,22 @@ func usageKey(rec *record) string {
 }
 
 // dedupUsageRecords 收集带 usage 的 assistant 记录并按 key 去重（后写覆盖：
-// 保留块序最后的记录，其 usage 含最终 output_tokens）。
+// 保留块序最后的记录，其 usage 含最终 output_tokens）。使用索引映射实现 O(1) 原位替换。
 func dedupUsageRecords(flat []record) []*record {
-	lastByKey := make(map[string]*record)
-	var order []*record
+	idxByKey := make(map[string]int, len(flat)/4)
+	order := make([]*record, 0, len(flat)/4)
 	for i := range flat {
 		rec := &flat[i]
 		if rec.typ != "assistant" || !rec.usage.present {
 			continue
 		}
 		key := usageKey(rec)
-		if _, seen := lastByKey[key]; !seen {
+		if idx, seen := idxByKey[key]; !seen {
+			idxByKey[key] = len(order)
 			order = append(order, rec)
 		} else {
-			for j, prev := range order {
-				if prev == lastByKey[key] {
-					order[j] = rec // 原位替换，保持首次出现顺序
-					break
-				}
-			}
+			order[idx] = rec // O(1) 原位替换，保持首次出现顺序
 		}
-		lastByKey[key] = rec
 	}
 	return order
 }
@@ -156,9 +152,13 @@ func dedupUsageRecords(flat []record) []*record {
 //
 // BlendedTokens 由此恒等于 fork 的 (input-cached)+output+reasoning。
 func aggregateUsage(flat []record) []transcript.ModelUsage {
+	return aggregateUsageRecords(dedupUsageRecords(flat))
+}
+
+func aggregateUsageRecords(deduped []*record) []transcript.ModelUsage {
 	var modelOrder []string
 	perModel := make(map[string]claudeUsage)
-	for _, rec := range dedupUsageRecords(flat) {
+	for _, rec := range deduped {
 		if rec.model == "" {
 			continue
 		}
@@ -199,8 +199,12 @@ func toTokenUsage(u claudeUsage) transcript.TokenUsage {
 
 // sumNativeCost 汇总去重后记录自带的 costUSD（Claude Code 自报成本）；>0 时优先于价表估算。
 func sumNativeCost(flat []record) float64 {
+	return sumNativeCostRecords(dedupUsageRecords(flat))
+}
+
+func sumNativeCostRecords(deduped []*record) float64 {
 	var total float64
-	for _, rec := range dedupUsageRecords(flat) {
+	for _, rec := range deduped {
 		if rec.costUSD != nil {
 			total += *rec.costUSD
 		}

@@ -77,52 +77,48 @@ func Upload(ctx context.Context, serverURL, token string, tr *transcript.Unified
 			mediaTypes[strings.ToLower(img.Sha256)] = img.MediaType
 		}
 	}
-	blobBytes := 0
-	for _, data := range blobs {
-		blobBytes += len(data)
+
+	// 用 io.MultiReader 零拷贝拼装 multipart 请求体：不再将几十 MB 的 transcript body
+	// 和全部 blobs 二次拷贝进 bytes.Buffer，上传期峰值内存直接降低 ~50%。
+	boundary := multipart.NewWriter(io.Discard).Boundary()
+	var parts []io.Reader
+	var totalLen int64
+	addBytes := func(b []byte) {
+		parts = append(parts, bytes.NewReader(b))
+		totalLen += int64(len(b))
+	}
+	addStr := func(s string) {
+		parts = append(parts, strings.NewReader(s))
+		totalLen += int64(len(s))
 	}
 
-	// 请求体按最终体积一次预留。让 bytes.Buffer 自己翻倍增长的话，长到几十 MB 时
-	// 每次扩容都要把已有内容再拷一遍，瞬时占用是最终体积的一倍半以上。
-	var buf bytes.Buffer
-	buf.Grow(len(body) + blobBytes + 1024 + 256*len(blobs))
-	mw := multipart.NewWriter(&buf)
-	if err := mw.WriteField("sha256", shaHex); err != nil {
-		return UploadResult{}, err
-	}
-	if err := writeFieldBytes(mw, "unifiedTranscript", body); err != nil {
-		return UploadResult{}, err
-	}
+	addStr("--" + boundary + "\r\nContent-Disposition: form-data; name=\"sha256\"\r\n\r\n" + shaHex + "\r\n")
+	addStr("--" + boundary + "\r\nContent-Disposition: form-data; name=\"unifiedTranscript\"\r\n\r\n")
+	addBytes(body)
+	addStr("\r\n")
 	for sha, data := range blobs {
 		key := "blob:" + strings.ToLower(sha)
 		ct := "application/octet-stream"
 		if mt, ok := mediaTypes[strings.ToLower(sha)]; ok && mt != "" {
 			ct = mt
 		}
-		h := make(map[string][]string)
-		h["Content-Disposition"] = []string{fmt.Sprintf(`form-data; name=%q; filename=%q`, key, key)}
-		h["Content-Type"] = []string{ct}
-		fw, err := mw.CreatePart(h)
-		if err != nil {
-			return UploadResult{}, err
-		}
-		if _, err := fw.Write(data); err != nil {
-			return UploadResult{}, err
-		}
+		addStr(fmt.Sprintf("--%s\r\nContent-Disposition: form-data; name=%q; filename=%q\r\nContent-Type: %s\r\n\r\n",
+			boundary, key, key, ct))
+		addBytes(data)
+		addStr("\r\n")
 	}
-	if err := mw.Close(); err != nil {
-		return UploadResult{}, err
-	}
+	addStr("--" + boundary + "--\r\n")
 
-	ctx, cancel := context.WithTimeout(ctx, uploadTimeoutFor(buf.Len()))
+	ctx, cancel := context.WithTimeout(ctx, uploadTimeoutFor(int(totalLen)))
 	defer cancel()
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost,
-		strings.TrimRight(serverURL, "/")+"/api/ingest", &buf)
+		strings.TrimRight(serverURL, "/")+"/api/ingest", io.MultiReader(parts...))
 	if err != nil {
 		return UploadResult{}, err
 	}
+	req.ContentLength = totalLen
 	req.Header.Set("Authorization", "Bearer "+token)
-	req.Header.Set("Content-Type", mw.FormDataContentType())
+	req.Header.Set("Content-Type", "multipart/form-data; boundary="+boundary)
 
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {

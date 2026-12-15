@@ -69,6 +69,55 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	compactions := transcript.CompactionCount(&tr)
 	daysJSON := transcript.ActiveDaysJSON(&tr, startMs, lastMs, time.Local)
 
+	// blob 引用 ACL 预检移出写事务：只读批量查询，避免在全局写锁内扫 23MB 正则 + N+1 查库。
+	if err := checkBlobRefs(s.DB, user.ID, raw, r); err != nil {
+		writeErr(w, 403, err.Error())
+		return
+	}
+
+	// 将随传 blob 的读取、SHA256 校验与落盘全部提前到写事务之外，避免写锁内做磁盘 IO。
+	type stagedBlob struct {
+		sha       string
+		mediaType string
+		size      int
+	}
+	var staged []stagedBlob
+	for key := range r.MultipartForm.File {
+		sb, err := s.stageBlobFromFile(r, key)
+		if err != nil {
+			writeErr(w, 400, "blob_store")
+			return
+		}
+		staged = append(staged, stagedBlob{sha: sb.sha, mediaType: sb.mediaType, size: sb.size})
+	}
+
+	// 前置只读检查：幂等重传且无新附件、且行时间已收敛时，零写锁直接短路返回 unchanged。
+	var preID, preSHA string
+	var preCreated, preUpdated int64
+	preErr := s.DB.QueryRow(`SELECT id, sha256, created_at, updated_at FROM transcripts WHERE user_id=? AND transcript_id=?`,
+		user.ID, tr.ID).Scan(&preID, &preSHA, &preCreated, &preUpdated)
+	if preErr != nil && !errors.Is(preErr, sql.ErrNoRows) {
+		writeErr(w, 500, "internal")
+		return
+	}
+	if preErr == nil && preSHA == declared && len(staged) == 0 && preCreated <= startMs && preUpdated == lastMs {
+		writeJSON(w, 200, map[string]any{"id": preID, "status": "unchanged"})
+		return
+	}
+
+	// 非 unchanged 时先将完整 transcript JSON 落盘在写事务之外（写锁持有时间从数百 ms 降至 <1ms）。
+	preWrittenID := ""
+	if preErr != nil || preSHA != declared {
+		preWrittenID = preID
+		if preWrittenID == "" {
+			preWrittenID = db.NewID()
+		}
+		if err := s.storeTranscriptJSON(preWrittenID, user.ID, raw); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+	}
+
 	tx, err := s.DB.Begin()
 	if err != nil {
 		writeErr(w, 500, "internal")
@@ -83,15 +132,11 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	// blob 引用 ACL 预检：请求引用但未随传的 sha，必须存在且对当前用户可见
-	if err := checkBlobRefs(tx, user.ID, raw, r); err != nil {
-		writeErr(w, 403, err.Error())
-		return
-	}
-	for key := range r.MultipartForm.File {
-		// key 形如 "blob:<sha256>"；写 blob 文件 + 记录
-		if err := s.storeBlobFromFile(r, key, tx); err != nil {
-			writeErr(w, 400, "blob_store")
+	nowMs := now.UnixMilli()
+	for _, sb := range staged {
+		if _, err := tx.Exec(`INSERT INTO blobs (sha256, media_type, size, created_at) VALUES (?,?,?,?)
+			ON CONFLICT(sha256) DO NOTHING`, sb.sha, sb.mediaType, sb.size, nowMs); err != nil {
+			writeErr(w, 500, "internal")
 			return
 		}
 	}
@@ -106,7 +151,6 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	if err == nil && existingSHA == declared {
 		// unchanged 也补记 blob 关联（幂等）：M1 时代行 / 首传未附 blob 的补链。
-		// 此前该分支早退未提交事务，补链与 blobs 行被 defer Rollback 回滚（文件已落盘成孤儿）。
 		if err := linkTranscriptBlobs(tx, existingID, r); err != nil {
 			writeErr(w, 500, "internal")
 			return
@@ -126,7 +170,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	id, status := existingID, "updated"
 	if errors.Is(err, sql.ErrNoRows) {
-		id, status = db.NewID(), "created"
+		if preWrittenID != "" && preID == "" {
+			id = preWrittenID
+		} else {
+			id = db.NewID()
+		}
+		status = "created"
 	}
 
 	_, err = tx.Exec(`INSERT INTO transcripts (id, repo_id, user_id, transcript_id, source, sha256,
@@ -161,10 +210,12 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	// 完整 transcript JSON 落盘（内容寻址存储）
-	if err := s.storeTranscriptJSON(id, user.ID, raw); err != nil {
-		writeErr(w, 500, "internal")
-		return
+	// 若并发写导致最终 id 与预落盘 id 不同，在提交前补落到最终 id。
+	if preWrittenID != id {
+		if err := s.storeTranscriptJSON(id, user.ID, raw); err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		writeErr(w, 500, "internal")
@@ -211,7 +262,11 @@ var blobRefRe = regexp.MustCompile(`"sha256"\s*:\s*"([0-9a-fA-F]{64})"`)
 // checkBlobRefs 校验 transcript JSON 引用的每个 blob：未随请求上传的 sha，
 // 必须已存在且通过 CanSee 谓词可见（有可见 transcript 关联），否则 blob_forbidden。
 // 随请求上传的 sha 由 multipart sha 校验自证，无需可见性。
-func checkBlobRefs(tx *sql.Tx, userID, raw string, r *http.Request) error {
+// 使用单条批量 IN 查询替代 N+1 循环查库；无 `"sha256"` 字样时零正则直接返回。
+func checkBlobRefs(d *db.DB, userID, raw string, r *http.Request) error {
+	if !strings.Contains(raw, `"sha256"`) {
+		return nil
+	}
 	attached := map[string]bool{}
 	for key := range r.MultipartForm.File {
 		if sha, ok := strings.CutPrefix(key, "blob:"); ok {
@@ -219,13 +274,34 @@ func checkBlobRefs(tx *sql.Tx, userID, raw string, r *http.Request) error {
 		}
 	}
 	seen := map[string]bool{}
+	var needed []string
 	for _, m := range blobRefRe.FindAllStringSubmatch(raw, -1) {
 		sha := strings.ToLower(m[1])
 		if attached[sha] || seen[sha] {
 			continue
 		}
 		seen[sha] = true
-		if !blobVisible(tx, userID, sha) {
+		needed = append(needed, sha)
+	}
+	if len(needed) == 0 {
+		return nil
+	}
+	// 单条批量 SQL 检查全部引用的 blob 可见性（分块防止超过 SQLite 999 变量上限）。
+	const chunk = 200
+	for i := 0; i < len(needed); i += chunk {
+		part := needed[i:min(i+chunk, len(needed))]
+		ph := strings.Repeat("?,", len(part))
+		ph = ph[:len(ph)-1]
+		args := make([]any, 0, len(part)+len(db.CanSeeArgs(userID)))
+		for _, sha := range part {
+			args = append(args, sha)
+		}
+		args = append(args, db.CanSeeArgs(userID)...)
+		var visibleCnt int
+		err := d.QueryRow(`SELECT COUNT(DISTINCT tb.sha256) FROM transcript_blobs tb
+			JOIN transcripts t ON t.id = tb.transcript_id
+			WHERE tb.sha256 IN (`+ph+`) AND `+db.TranscriptCanSeeSQL, args...).Scan(&visibleCnt)
+		if err != nil || visibleCnt != len(part) {
 			return errors.New("blob_forbidden")
 		}
 	}
@@ -247,29 +323,36 @@ func linkTranscriptBlobs(tx *sql.Tx, rowID string, r *http.Request) error {
 	return nil
 }
 
-func (s *Server) storeBlobFromFile(r *http.Request, key string, tx *sql.Tx) error {
+type stagedBlobMeta struct {
+	sha       string
+	mediaType string
+	size      int
+}
+
+func (s *Server) stageBlobFromFile(r *http.Request, key string) (stagedBlobMeta, error) {
 	fh := r.MultipartForm.File[key][0]
 	f, err := fh.Open()
 	if err != nil {
-		return err
+		return stagedBlobMeta{}, err
 	}
 	defer f.Close()
 	data, err := io.ReadAll(f)
 	if err != nil {
-		return err
+		return stagedBlobMeta{}, err
 	}
 	sha := strings.TrimPrefix(key, "blob:")
 	sum := sha256.Sum256(data)
 	if hex.EncodeToString(sum[:]) != sha {
-		return errors.New("sha256_mismatch")
+		return stagedBlobMeta{}, errors.New("sha256_mismatch")
 	}
 	if err := s.storeBlobBytes(sha, data); err != nil {
-		return err
+		return stagedBlobMeta{}, err
 	}
-	_, err = tx.Exec(`INSERT INTO blobs (sha256, media_type, size, created_at) VALUES (?,?,?,?)
-		ON CONFLICT(sha256) DO NOTHING`, sha, normalizeBlobMediaType(fh.Header.Get("Content-Type")),
-		len(data), time.Now().UnixMilli())
-	return err
+	return stagedBlobMeta{
+		sha:       sha,
+		mediaType: normalizeBlobMediaType(fh.Header.Get("Content-Type")),
+		size:      len(data),
+	}, nil
 }
 
 func (s *Server) storeTranscriptJSON(id, userID, raw string) error {

@@ -1,6 +1,6 @@
 // 兜底渲染：任意工具的 input/output 以 pretty JSON 展示，<details> 可折叠。
 
-import { memo, useState } from "react";
+import { memo, useMemo, useState } from "react";
 import type { Message } from "../../types";
 import { clampOutput, MAX_RENDER_CHARS } from "../../lib/format";
 
@@ -17,8 +17,8 @@ function pretty(v: unknown): { text: string; truncated: boolean } {
 // 之后保持挂载（收起再展开不重算，选区也不丢）。
 function Section({ label, value }: { label: string; value: unknown }) {
   const [opened, setOpened] = useState(false);
+  const p = useMemo(() => (opened && value !== undefined && value !== null ? pretty(value) : null), [opened, value]);
   if (value === undefined || value === null) return null;
-  const p = opened ? pretty(value) : null;
   return (
     <details className="mt-1" onToggle={(e) => setOpened(e.currentTarget.open)}>
       <summary className="cursor-pointer select-none text-xs text-zinc-500 hover:text-zinc-300">

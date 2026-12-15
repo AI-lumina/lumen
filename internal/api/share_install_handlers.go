@@ -157,17 +157,24 @@ func (s *Server) handleShareVersionPreview(w http.ResponseWriter, r *http.Reques
 		writeErr(w, 404, "not_found")
 		return
 	}
-	data, err := os.ReadFile(filepath.Join(s.BlobDir, "blobs", det.ArchiveSHA))
+	etag := `"` + det.ArchiveSHA + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	f, err := os.Open(filepath.Join(s.BlobDir, "blobs", det.ArchiveSHA))
 	if err != nil {
 		writeErr(w, 404, "not_found") // 文件没了（不应发生）按不存在处理
 		return
 	}
-	_, contents, err := share.InspectArchive(data)
+	defer f.Close()
+	body, ok, err := share.ExtractArchiveFile(f, "SKILL.md")
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
 	}
-	body, ok := contents["SKILL.md"]
 	if !ok {
 		writeErr(w, 404, "not_found")
 		return
@@ -207,6 +214,13 @@ func (s *Server) handleDeviceArchive(w http.ResponseWriter, r *http.Request) {
 	}
 	if det.ArchiveSHA == "" || !blobSHARe.MatchString(det.ArchiveSHA) {
 		writeErr(w, 404, "not_found")
+		return
+	}
+	etag := `"` + det.ArchiveSHA + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
 		return
 	}
 	f, err := os.Open(filepath.Join(s.BlobDir, "blobs", det.ArchiveSHA))

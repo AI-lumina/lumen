@@ -96,8 +96,16 @@ func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
 		days = n
 	}
 	windowStart := time.Now().UnixMilli() - int64(days)*24*3600*1000
-	cond := `t.created_at > ? AND ` + db.TranscriptCanSeeSQL
-	args := append([]any{windowStart}, db.CanSeeArgs(user.ID)...)
+	var cond string
+	var args []any
+	if user.Role == "admin" {
+		// 管理员全库可见，免去 5 分支 TranscriptCanSeeSQL 干扰索引选择。
+		cond = `t.created_at > ?`
+		args = []any{windowStart}
+	} else {
+		cond = `t.created_at > ? AND ` + db.TranscriptCanSeeSQL
+		args = append([]any{windowStart}, db.CanSeeArgs(user.ID)...)
+	}
 	if q.Has("folder") {
 		if folder := q.Get("folder"); folder == "" {
 			cond += ` AND (t.cwd IS NULL OR t.cwd = '')`
@@ -107,21 +115,52 @@ func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	mine, err := s.statsMineOverview(cond, args)
-	if err != nil {
-		writeErr(w, 500, "internal")
-		return
-	}
-	out := statsOverview{Mine: *mine}
 	if user.Role == "admin" {
+		// 管理员下 mine 与 team 作用在同一集合上：先算 team，直接派生 mine 的总量与 Top3 模型，
+		// 减少 2 次对 transcripts 的重复全表聚合扫描。
 		team, err := s.statsTeamOverview(cond, args)
 		if err != nil {
 			writeErr(w, 500, "internal")
 			return
 		}
-		out.Team = team
+		daily, err := statsRows(s.DB, `SELECT date(t.created_at/1000, 'unixepoch') AS d, COUNT(*), COALESCE(SUM(t.total_tokens),0)
+			FROM transcripts t WHERE `+cond+` GROUP BY d ORDER BY d ASC`, args,
+			func(rows *sql.Rows) (statDaily, error) {
+				var sd statDaily
+				err := rows.Scan(&sd.Date, &sd.Sessions, &sd.Tokens)
+				return sd, err
+			})
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		topModels := team.ModelBreakdown
+		if len(topModels) > 3 {
+			topModels = topModels[:3]
+		}
+		if topModels == nil {
+			topModels = []statModel{}
+		}
+		out := statsOverview{
+			Mine: statsMine{
+				Sessions:    team.Sessions,
+				TotalTokens: team.TotalTokens,
+				CostUsd:     team.CostUsd,
+				TopModels:   topModels,
+				Daily:       daily,
+			},
+			Team: team,
+		}
+		writeJSON(w, 200, out)
+		return
 	}
-	writeJSON(w, 200, out)
+
+	mine, err := s.statsMineOverview(cond, args)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, statsOverview{Mine: *mine})
 }
 
 func (s *Server) statsMineOverview(cond string, args []any) (*statsMine, error) {

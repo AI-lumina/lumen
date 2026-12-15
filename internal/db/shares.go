@@ -201,12 +201,18 @@ func (d *DB) ReplaceCatalog(deviceID string, rows []CatalogRow) error {
 		return err
 	}
 	now := time.Now().UnixMilli()
-	for _, r := range rows {
-		if _, err := tx.Exec(`INSERT INTO device_catalog
+	if len(rows) > 0 {
+		stmt, err := tx.Prepare(`INSERT INTO device_catalog
 			(device_id, kind, item_key, name, content_sha, meta, updated_at)
-			VALUES (?,?,?,?,?,?,?)`,
-			deviceID, r.Kind, r.ItemKey, r.Name, r.ContentSHA, r.Meta, now); err != nil {
+			VALUES (?,?,?,?,?,?,?)`)
+		if err != nil {
 			return err
+		}
+		defer stmt.Close()
+		for _, r := range rows {
+			if _, err := stmt.Exec(deviceID, r.Kind, r.ItemKey, r.Name, r.ContentSHA, r.Meta, now); err != nil {
+				return err
+			}
 		}
 	}
 	return tx.Commit()
@@ -359,6 +365,7 @@ func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) 
 		if err := tx.Commit(); err != nil {
 			return "", "", err
 		}
+		d.NotifyDeviceJob(deviceID)
 		return jobID, draftID, nil
 	case err != nil:
 		return "", "", err
@@ -377,6 +384,7 @@ func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) 
 			now, now+7*24*3600*1000); err != nil {
 			return "", "", err
 		}
+		d.NotifyDeviceJob(deviceID)
 		return jobID, draftID, nil
 	}
 	if err != nil {
@@ -456,22 +464,19 @@ func (d *DB) GetJob(id string) (*JobRow, error) {
 	return &r, nil
 }
 
-// ListPendingJobs 设备取指令：该设备全部 pending 指令（先做过期清扫）。
+// ListPendingJobs 设备取指令：该设备全部未过期的 pending 指令（纯只读，过期行由 ExpireStale 清理）。
 // item_key 经 LEFT JOIN 从草稿取出（prepare 要按它定位设备上的文件）；草稿可能
 // 已被用户丢弃（draft_id 随 ON DELETE SET NULL 置空），COALESCE 把那时的 NULL
 // 归一成空串——设备侧拿空 item_key 走不了 prepare，只能等指令过期。
 func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	now := time.Now().UnixMilli()
-	if _, err := d.Exec(`UPDATE jobs SET state='expired' WHERE device_id=? AND state='pending' AND expires_at < ?`, deviceID, now); err != nil {
-		return nil, err
-	}
 	rows, err := d.Query(`SELECT j.id, j.device_id, j.kind, j.share_id, j.version, j.draft_id, j.state, j.result,
 		COALESCE(d.item_key, '') AS item_key, COALESCE(d.kind, '') AS draft_kind,
 		COALESCE(s.kind, '') AS share_kind
 		FROM jobs j
 		LEFT JOIN drafts d ON d.id = j.draft_id
 		LEFT JOIN shares s ON s.id = j.share_id
-		WHERE j.device_id = ? AND j.state = 'pending' ORDER BY j.created_at`, deviceID)
+		WHERE j.device_id = ? AND j.state = 'pending' AND j.expires_at >= ? ORDER BY j.created_at`, deviceID, now)
 	if err != nil {
 		return nil, err
 	}
@@ -489,12 +494,11 @@ func (d *DB) ListPendingJobs(deviceID string) ([]JobRow, error) {
 	return out, rows.Err()
 }
 
-// HasPendingJob 报告设备有没有待取的指令。等待式取指令（GET /api/device/jobs?wait=）
-// 挂起期间每秒问一次：一次走索引的单行查询。只问「有没有」，取明细仍走
-// ListPendingJobs（它顺带做过期清扫，不必每秒做）。
+// HasPendingJob 报告设备有没有未过期的待取指令。
 func (d *DB) HasPendingJob(deviceID string) (bool, error) {
 	var one int
-	err := d.QueryRow(`SELECT 1 FROM jobs WHERE device_id = ? AND state = 'pending' LIMIT 1`, deviceID).Scan(&one)
+	err := d.QueryRow(`SELECT 1 FROM jobs WHERE device_id = ? AND state = 'pending' AND expires_at >= ? LIMIT 1`,
+		deviceID, time.Now().UnixMilli()).Scan(&one)
 	if errors.Is(err, sql.ErrNoRows) {
 		return false, nil
 	}

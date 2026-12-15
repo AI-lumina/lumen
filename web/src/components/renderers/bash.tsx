@@ -21,6 +21,16 @@ function inputObj(m: Message): Record<string, unknown> {
     : {};
 }
 
+// 先按 2 倍上限预切片再剥离 ANSI 转义序列，避免 MB 级构建日志全量跑正则后再丢弃。
+function cleanOutput(s: string): { text: string; truncated: boolean } {
+  const preLimit = MAX_RENDER_CHARS * 2;
+  const preTruncated = s.length > preLimit;
+  const slice = preTruncated ? s.slice(0, preLimit) : s;
+  const stripped = slice.includes("\x1b") ? stripAnsi(slice) : slice;
+  const clamped = clampOutput(stripped);
+  return { text: clamped.text, truncated: clamped.truncated || preTruncated };
+}
+
 // memo：m 来自会话数据（引用稳定），父级因轮询/状态重渲染时不重跑 ANSI 剥离与截断。
 export const BashView = memo(function BashView({ m }: { m: Message }) {
   const inp = inputObj(m);
@@ -33,19 +43,19 @@ export const BashView = memo(function BashView({ m }: { m: Message }) {
   let stderrTruncated = false;
   let fallbackJson: unknown = null;
   if (typeof out === "string") {
-    const c = clampOutput(stripAnsi(out));
+    const c = cleanOutput(out);
     stdout = c.text;
     stdoutTruncated = c.truncated;
   } else if (out && typeof out === "object") {
     const o = out as Record<string, unknown>;
     if (typeof o.stdout === "string" || typeof o.stderr === "string") {
       if (typeof o.stdout === "string") {
-        const c = clampOutput(stripAnsi(o.stdout));
+        const c = cleanOutput(o.stdout);
         stdout = c.text;
         stdoutTruncated = c.truncated;
       }
       if (typeof o.stderr === "string") {
-        const c = clampOutput(stripAnsi(o.stderr));
+        const c = cleanOutput(o.stderr);
         stderr = c.text;
         stderrTruncated = c.truncated;
       }

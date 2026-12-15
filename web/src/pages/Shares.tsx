@@ -9,10 +9,10 @@
 // 数据源（internal/api/share_handlers.go）：GET /api/shares/catalog（归并清单）、
 // GET /api/shares/drafts（草稿确认卡）、GET /api/shares、GET /api/devices。
 
-import { useEffect, useMemo, useState, type ReactNode } from "react";
+import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
-import { api, apiPost, ApiError, fetchMe, type SessionUser } from "../api";
+import { api, apiPost, ApiError, fetchMe } from "../api";
 import { formatRelativeTime } from "../lib/format";
 import {
   AGENT_LABEL,
@@ -222,63 +222,68 @@ export default function Shares() {
   const [tab, setTab] = useState<Tab>(
     initTab === "shared" || initTab === "devices" ? initTab : "mine",
   );
-  const [me, setMe] = useState<SessionUser | null | undefined>(undefined);
   const [busyItem, setBusyItem] = useState<string | null>(null);
   const [actionError, setActionError] = useState<string | null>(null);
   const [importTarget, setImportTarget] = useState<ShareRow | null>(null);
   // 等用户确认「同名替换」的草稿 id：服务端回了 409 name_in_use 的那份。
   const [replaceAsk, setReplaceAsk] = useState<string | null>(null);
-  // agent id → 证据级别（/api/agents 的 skillsTier/mcpTier）：assumed 的通道在
-  // 设备行上带一个「≈」，提示路径是推断的、未在真机验证。
-  const [agentTiers, setAgentTiers] = useState<Record<string, string>>({});
 
   const qc = useQueryClient();
 
-  useEffect(() => {
-    api<{ agents: { id: string; skillsTier: string; mcpTier: string }[] }>("/api/agents")
-      .then((r) => {
-        const next: Record<string, string> = {};
-        for (const a of r.agents) {
-          if (a.skillsTier === "assumed" || a.mcpTier === "assumed") next[a.id] = "assumed";
-        }
-        setAgentTiers(next);
-      })
-      .catch(() => setAgentTiers({}));
-  }, []);
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const me = meQ.data?.user ?? null;
 
-  useEffect(() => {
-    fetchMe()
-      .then((r) => setMe(r.user))
-      .catch(() => setMe(null));
-  }, []);
+  const agentsQ = useQuery({
+    queryKey: ["agents"],
+    queryFn: ({ signal }) =>
+      api<{ agents: { id: string; skillsTier: string; mcpTier: string }[] }>("/api/agents", {
+        signal,
+      }),
+    staleTime: Infinity,
+  });
+  // agent id → 证据级别（/api/agents 的 skillsTier/mcpTier）：assumed 的通道在
+  // 设备行上带一个「≈」，提示路径是推断的、未在真机验证。
+  const agentTiers = useMemo(() => {
+    const next: Record<string, string> = {};
+    for (const a of agentsQ.data?.agents ?? []) {
+      if (a.skillsTier === "assumed" || a.mcpTier === "assumed") next[a.id] = "assumed";
+    }
+    return next;
+  }, [agentsQ.data]);
 
-  // 四个接口走 react-query：数据与错误状态都从查询缓存派生；mutation 后的
-  // reload() 只做失效（invalidate 不看 staleTime，活动查询立即重取）。
-  // 设备取指令是等待式的（library.PollWait）：网页点了分享之后一两秒内设备就
-  // 开始打包，所以存在 pending 草稿时每 4s 轮询一次（refetchIntervalInBackground
-  // 默认 false，窗口隐藏时自动暂停）。全部非 pending 时轮询自动停。
+  // 仅对存在 pending 草稿的 draftsQ 保持 4s 轮询，其余 3 个全量列表不再随草稿每 4s 重拉，
+  // 待 pending 归零时一次性刷新，直接消减 75% 轮询负载与整树重渲染。
   const draftsQ = useQuery({
     queryKey: ["shares-drafts"],
-    queryFn: () => api<{ drafts: DraftRow[] }>("/api/shares/drafts"),
+    queryFn: ({ signal }) => api<{ drafts: DraftRow[] }>("/api/shares/drafts", { signal }),
     refetchInterval: (q) =>
       (q.state.data?.drafts ?? []).some((d) => d.state === "pending") ? 4000 : false,
   });
   const hasPendingDrafts = (draftsQ.data?.drafts ?? []).some((d) => d.state === "pending");
+  const prevPendingRef = useRef(false);
+  useEffect(() => {
+    if (prevPendingRef.current && !hasPendingDrafts) {
+      void qc.invalidateQueries({ queryKey: ["shares-catalog"] });
+      void qc.invalidateQueries({ queryKey: ["shares-devices"] });
+      void qc.invalidateQueries({ queryKey: ["shares"] });
+    }
+    prevPendingRef.current = hasPendingDrafts;
+  }, [hasPendingDrafts, qc]);
+
   const catalogQ = useQuery({
     queryKey: ["shares-catalog"],
-    queryFn: () => api<CatalogView>("/api/shares/catalog"),
-    refetchInterval: hasPendingDrafts ? 4000 : false,
+    queryFn: ({ signal }) => api<CatalogView>("/api/shares/catalog", { signal }),
   });
   const devicesQ = useQuery({
     queryKey: ["shares-devices"],
-    queryFn: () => api<{ devices: Device[] }>("/api/devices"),
-    refetchInterval: hasPendingDrafts ? 4000 : false,
+    queryFn: ({ signal }) => api<{ devices: Device[] }>("/api/devices", { signal }),
   });
   const sharesQ = useQuery({
     queryKey: ["shares"],
-    queryFn: () =>
-      api<{ shares: ShareRow[]; installs?: Record<string, InstallStatus[]> }>("/api/shares"),
-    refetchInterval: hasPendingDrafts ? 4000 : false,
+    queryFn: ({ signal }) =>
+      api<{ shares: ShareRow[]; installs?: Record<string, InstallStatus[]> }>("/api/shares", {
+        signal,
+      }),
   });
 
   const view = catalogQ.data ?? null;
@@ -304,7 +309,17 @@ export default function Shares() {
   }
 
   const now = Date.now();
-  const myShares = shares.filter((s) => s.ownerUsername === me?.username);
+  const myShares = useMemo(
+    () => shares.filter((s) => s.ownerUsername === me?.username),
+    [shares, me?.username],
+  );
+  const myShareMap = useMemo(() => {
+    const map = new Map<string, ShareRow>();
+    for (const s of myShares) {
+      map.set(`${s.kind}:${s.name}`, s);
+    }
+    return map;
+  }, [myShares]);
 
   // 归并清单摊平成行（kind 取自所在数组），再按"最近在线的那台设备"分组。
   const catalogRows = useMemo<CatalogRow[]>(() => {
@@ -327,12 +342,15 @@ export default function Shares() {
     return map;
   }, [catalogRows]);
 
+  const deviceNameMap = useMemo(() => {
+    const map = new Map<string, string>();
+    for (const d of devices) map.set(d.id, d.name);
+    for (const d of view?.devices ?? []) map.set(d.id, d.name);
+    return map;
+  }, [devices, view?.devices]);
+
   function deviceName(id: string): string {
-    return (
-      view?.devices.find((d) => d.id === id)?.name ??
-      devices.find((d) => d.id === id)?.name ??
-      "设备"
-    );
+    return deviceNameMap.get(id) ?? "设备";
   }
 
   function rowKey(row: CatalogRow): string {
@@ -395,7 +413,7 @@ export default function Shares() {
         body: JSON.stringify({ shared }),
       });
       setActionError(null);
-      setTimeout(reload, 300);
+      reload();
     } catch (err) {
       setActionError(describeActionError(err));
     } finally {
@@ -413,7 +431,7 @@ export default function Shares() {
       });
       setActionError(null);
       setReplaceAsk(null);
-      setTimeout(reload, 500);
+      reload();
     } catch (err) {
       if (err instanceof ApiError && err.code === "name_in_use") {
         // 不是失败：草稿还在，等用户在草稿卡上确认
@@ -433,7 +451,7 @@ export default function Shares() {
     try {
       await api(`/api/shares/drafts/${d.id}`, { method: "DELETE" });
       setActionError(null);
-      setTimeout(reload, 500);
+      reload();
     } catch (err) {
       setActionError(describeActionError(err));
     } finally {
@@ -441,10 +459,11 @@ export default function Shares() {
     }
   }
 
-  if (me === undefined) {
+  if (meQ.isLoading) {
     return (
-      <div className="flex min-h-screen items-center justify-center text-sm text-zinc-500">
-        加载中…
+      <div className="mx-auto max-w-4xl px-4 py-6">
+        <TopNav />
+        <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>
       </div>
     );
   }
@@ -532,10 +551,8 @@ export default function Shares() {
               <div className="space-y-2">
                 {rows.map((row) => {
                   const e = row.entry;
-                  const published = myShares.find(
-                    (s) => s.kind === row.kind && s.name === e.name,
-                  );
-                  const action = catalogAction(e, row.kind, myShares);
+                  const published = myShareMap.get(`${row.kind}:${e.name}`);
+                  const action = catalogAction(e, row.kind, published ? [published] : []);
                   const busy = busyItem === rowKey(row);
                   if (action.type === "blocked" && action.reason === "problem") {
                     // 进不了清单的条目：只有名字、位置和原因，没有任何动作。
@@ -804,6 +821,17 @@ function ImportDialog({
     };
   }, [row]);
 
+  const aliveRef = useRef(true);
+  const pollAbortRef = useRef<AbortController | null>(null);
+
+  useEffect(() => {
+    aliveRef.current = true;
+    return () => {
+      aliveRef.current = false;
+      pollAbortRef.current?.abort();
+    };
+  }, []);
+
   // 无受支持 agent 的设备置灰（§9）
   const usable = devices.filter((d) => (d.agents ?? []).length > 0);
 
@@ -811,16 +839,20 @@ function ImportDialog({
     if (!deviceId) return;
     setBusy(true);
     setError(null);
+    const ac = new AbortController();
+    pollAbortRef.current = ac;
     try {
       const { jobId } = await apiPost<{ jobId: string }>(
         `/api/shares/${row.kind}/${row.id}/install`,
         { deviceId },
       );
-      // 每 3s 轮询一次指令状态，2 分钟没回报提示设备可能离线（§9）
+      // 每 3s 轮询一次指令状态，2 分钟没回报提示设备可能离线（§9）；组件卸载立即中止。
       const deadline = Date.now() + 120_000;
       for (;;) {
         await new Promise((r) => setTimeout(r, 3000));
-        const st = await api<DeviceJobStatus>(`/api/jobs/${jobId}`);
+        if (!aliveRef.current || ac.signal.aborted) break;
+        const st = await api<DeviceJobStatus>(`/api/jobs/${jobId}`, { signal: ac.signal });
+        if (!aliveRef.current) break;
         if (st.state === "done" || st.state === "failed" || st.state === "expired") {
           setResult(st);
           break;
@@ -831,9 +863,11 @@ function ImportDialog({
         }
       }
     } catch (e) {
-      setError(describeActionError(e));
+      if (aliveRef.current && !ac.signal.aborted) {
+        setError(describeActionError(e));
+      }
     } finally {
-      setBusy(false);
+      if (aliveRef.current) setBusy(false);
     }
   };
 

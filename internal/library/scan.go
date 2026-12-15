@@ -97,17 +97,31 @@ func (s *Syncer) pruneSHACache() {
 }
 
 // scanSkills 列出各 agent 的 skills 目录与共享目录，按真实路径归并。
+// 同一共享目录（如 ~/.agents/skills、~/.claude/skills）本轮只枚举一次。
 func scanSkills(c agentcfg.Config, detected []string, cache scanCache) ([]share.CatalogItem, []string) {
 	var problems []string
 	byReal := map[string]*share.CatalogItem{}
+	type dirResult struct {
+		entries []agentcfg.SkillEntry
+		err     error
+	}
+	dirCache := make(map[string]dirResult)
 	for _, agent := range detected {
 		for _, dir := range c.SkillsDirs(agent) {
-			entries, err := agentcfg.ListSkillDirs(dir)
-			if err != nil {
-				problems = append(problems, fmt.Sprintf("列出 %s 失败：%v", dir, err))
+			dk := pathKey(dir)
+			res, ok := dirCache[dk]
+			if !ok {
+				entries, err := agentcfg.ListSkillDirs(dir)
+				res = dirResult{entries: entries, err: err}
+				dirCache[dk] = res
+				if err != nil {
+					problems = append(problems, fmt.Sprintf("列出 %s 失败：%v", dir, err))
+				}
+			}
+			if res.err != nil {
 				continue
 			}
-			for _, e := range entries {
+			for _, e := range res.entries {
 				key := pathKey(e.RealDir)
 				if item, ok := byReal[key]; ok {
 					item.Agents = appendUnique(item.Agents, agent)
@@ -159,6 +173,14 @@ func scanSkills(c agentcfg.Config, detected []string, cache scanCache) ([]share.
 // scanSkill 算出一个 skill 目录的内容清单。目录里再有链接就不扫了：接收端解包
 // 时拒绝链接条目，这样的包发出去也装不上。cache 非 nil 时未变文件不重读。
 func scanSkill(realDir string, cache scanCache) (m share.SkillManifest, found bool, err error) {
+	// 先查 SKILL.md 再 WalkDir：非 skill 的大普通目录立即早退，不白扫整棵目录树。
+	data, err := os.ReadFile(filepath.Join(realDir, "SKILL.md"))
+	if errors.Is(err, os.ErrNotExist) {
+		return share.SkillManifest{}, false, nil // 没有 SKILL.md 的目录不是 skill
+	}
+	if err != nil {
+		return share.SkillManifest{}, false, err
+	}
 	var total int64
 	err = filepath.WalkDir(realDir, func(p string, d fs.DirEntry, err error) error {
 		if err != nil {
@@ -210,13 +232,6 @@ func scanSkill(realDir string, cache scanCache) (m share.SkillManifest, found bo
 		if errors.Is(err, fs.ErrNotExist) && len(m.Files) == 0 {
 			return share.SkillManifest{}, false, nil // 目录在扫描途中被删了
 		}
-		return share.SkillManifest{}, false, err
-	}
-	data, err := os.ReadFile(filepath.Join(realDir, "SKILL.md"))
-	if errors.Is(err, os.ErrNotExist) {
-		return share.SkillManifest{}, false, nil // 没有 SKILL.md 的目录不是 skill
-	}
-	if err != nil {
 		return share.SkillManifest{}, false, err
 	}
 	m.Name, m.Description = share.ParseFrontmatter(data)

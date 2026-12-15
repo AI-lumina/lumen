@@ -90,7 +90,8 @@ export default function ProjectSessions({
     },
     initialPageParam: "",
     getNextPageParam: (last) => last.nextCursor || undefined,
-    refetchInterval: 15000,
+    // 仅在加载页数 <= 2 时自动轮询，防止无限滚动加载多页后形成雪球式请求风暴。
+    refetchInterval: (query) => ((query.state.data?.pages.length ?? 0) <= 2 ? 15000 : false),
   });
 
   const all = useMemo(() => (tq.data ? tq.data.pages.flatMap((p) => p.transcripts) : []), [tq.data]);

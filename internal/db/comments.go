@@ -50,7 +50,7 @@ func (d *DB) ListComments(taskID string, limit int) ([]task.Comment, error) {
 	}
 	rows, err := d.Query(`SELECT cm.id, cm.task_id, cm.author_id, u.username, u.display_name, cm.body, cm.created_at, cm.edited_at
 		FROM task_comments cm LEFT JOIN users u ON u.id = cm.author_id
-		WHERE cm.task_id = ? ORDER BY cm.created_at DESC, cm.id DESC LIMIT ?`, taskID, limit)
+		WHERE cm.task_id = ? ORDER BY cm.created_at DESC, cm.rowid DESC LIMIT ?`, taskID, limit)
 	if err != nil {
 		return nil, err
 	}

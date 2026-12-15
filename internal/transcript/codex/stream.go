@@ -66,6 +66,13 @@ func (c *StreamConverter) Feed(line []byte) {
 	if ts := parseTimestamp(ev.Timestamp); ts != nil && ts.After(c.latestTS) {
 		c.latestTS = *ts
 	}
+	// 高频 event_msg（如 agent_message_delta / agent_reasoning_delta）中仅 token_count 有效，
+	// 字节预筛跳过 80%+ 增量流事件的 15 字段 payload 反序列化。
+	if ev.Type == "event_msg" &&
+		!bytes.Contains(ev.Payload, []byte(`"token_count"`)) &&
+		!bytes.Contains(ev.Payload, []byte(`\u`)) {
+		return
+	}
 
 	var p payload
 	if len(ev.Payload) == 0 || json.Unmarshal([]byte(ev.Payload), &p) != nil {

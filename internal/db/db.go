@@ -6,7 +6,10 @@ import (
 	"embed"
 	"fmt"
 	"io/fs"
+	"runtime"
 	"sort"
+	"strings"
+	"sync"
 
 	_ "modernc.org/sqlite"
 )
@@ -16,6 +19,40 @@ var migrationsFS embed.FS
 
 type DB struct {
 	*sql.DB
+	jobMu      sync.Mutex
+	jobWaiters map[string]chan struct{}
+}
+
+// DeviceJobCh 返回一个在 deviceID 有新待执行指令时会被关闭的广播通道。
+// 调用方在查询 HasPendingJob 之前先获取通道，可避免「检查后、等待前」的竞态丢失通知。
+func (d *DB) DeviceJobCh(deviceID string) <-chan struct{} {
+	d.jobMu.Lock()
+	defer d.jobMu.Unlock()
+	if d.jobWaiters == nil {
+		d.jobWaiters = make(map[string]chan struct{})
+	}
+	ch, ok := d.jobWaiters[deviceID]
+	if !ok {
+		ch = make(chan struct{})
+		d.jobWaiters[deviceID] = ch
+	}
+	return ch
+}
+
+// NotifyDeviceJob 唤醒所有正在长轮询等待 deviceID 指令的协程。
+func (d *DB) NotifyDeviceJob(deviceID string) {
+	if deviceID == "" {
+		return
+	}
+	d.jobMu.Lock()
+	ch, ok := d.jobWaiters[deviceID]
+	if ok {
+		delete(d.jobWaiters, deviceID)
+	}
+	d.jobMu.Unlock()
+	if ok {
+		close(ch)
+	}
 }
 
 func Open(path string) (*DB, error) {
@@ -24,11 +61,33 @@ func Open(path string) (*DB, error) {
 	// busy_timeout）——协作写接口在网页与采集并发时会偶发 500 internal（2026-12-06
 	// 桌面 GUI 冒烟撞到一次，靠 collab 500 日志定位）。immediate 让 busy_timeout
 	// 正常生效，写锁在 BEGIN 排队。
-	sqlDB, err := sql.Open("sqlite", path+"?_pragma=journal_mode(WAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_txlock=immediate")
+	//
+	// 性能 PRAGMA：
+	// - synchronous(NORMAL)：WAL 模式下具备崩溃安全且免去每次 commit 的磁盘 fsync（写吞吐 5x-15x）。
+	// - cache_size(-65536)：64MB 内存页缓存，替代默认的 ~2MB。
+	// - temp_store(MEMORY)：GROUP BY / ORDER BY / CTE 临时 B-tree 全部走内存。
+	// - wal_autocheckpoint(1000)：平稳控制 WAL 体积。
+	isMemory := path == ":memory:" || strings.Contains(path, "mode=memory")
+	dsn := path + "?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=busy_timeout(5000)&_pragma=foreign_keys(1)&_pragma=cache_size(-65536)&_pragma=temp_store(MEMORY)&_pragma=wal_autocheckpoint(1000)&_txlock=immediate"
+	sqlDB, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, err
 	}
-	d := &DB{sqlDB}
+	if isMemory {
+		sqlDB.SetMaxOpenConns(1)
+		sqlDB.SetMaxIdleConns(1)
+	} else {
+		n := runtime.NumCPU()
+		if n < 4 {
+			n = 4
+		}
+		if n > 16 {
+			n = 16
+		}
+		sqlDB.SetMaxOpenConns(n)
+		sqlDB.SetMaxIdleConns(n)
+	}
+	d := &DB{DB: sqlDB}
 	if err := d.Migrate(); err != nil {
 		sqlDB.Close()
 		return nil, err

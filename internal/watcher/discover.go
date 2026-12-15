@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+	"sync"
 
 	"lumen/internal/transcript"
 	"lumen/internal/transcript/zcode"
@@ -217,13 +218,62 @@ func discoverCodex(codexDir string, limit int, all bool, out *[]fileWithMtime) i
 	return len(picked)
 }
 
+// claudeCwdCache 按 (path, mtimeMs, size) 缓存 Claude Code 会话文件的 cwd，
+// 避免稳态每 10 秒轮询重复打开、读取、JSON 解析 200 个未变化文件头。
+type claudeCwdEntry struct {
+	mtimeMs int64
+	size    int64
+	cwd     string
+}
+
+var claudeCwdCache = struct {
+	mu      sync.Mutex
+	entries map[string]claudeCwdEntry
+}{
+	entries: make(map[string]claudeCwdEntry),
+}
+
+func cachedClaudeCwd(path string, mtimeMs, size int64) string {
+	claudeCwdCache.mu.Lock()
+	if e, ok := claudeCwdCache.entries[path]; ok && e.mtimeMs == mtimeMs && e.size == size {
+		claudeCwdCache.mu.Unlock()
+		return e.cwd
+	}
+	claudeCwdCache.mu.Unlock()
+
+	cwd := scanClaudeCwd(path)
+
+	claudeCwdCache.mu.Lock()
+	claudeCwdCache.entries[path] = claudeCwdEntry{mtimeMs: mtimeMs, size: size, cwd: cwd}
+	claudeCwdCache.mu.Unlock()
+	return cwd
+}
+
+func pruneClaudeCwdCache(cands []candidate) {
+	live := make(map[string]struct{}, len(cands))
+	for _, c := range cands {
+		live[c.path] = struct{}{}
+	}
+	claudeCwdCache.mu.Lock()
+	if len(claudeCwdCache.entries) > len(live)*2+64 {
+		for k := range claudeCwdCache.entries {
+			if _, ok := live[k]; !ok {
+				delete(claudeCwdCache.entries, k)
+			}
+		}
+	}
+	claudeCwdCache.mu.Unlock()
+}
+
 // discoverClaude 收集 projects/ 子树下的 *.jsonl，mtime 倒序截断后逐个提取
-// SessionID（文件名去扩展名）与 cwd（首个含 cwd 字段的记录）。
+// SessionID（文件名去扩展名）与 cwd（首个含 cwd 字段的记录），并复用 walkJSONL
+// 已拿到的 mtime/size 填充 State，避免下游 currentState 再次全量 os.Stat。
 func discoverClaude(claudeDir string, limit int, all bool, out *[]fileWithMtime) int {
 	projects := filepath.Join(claudeDir, "projects")
 	cands := walkJSONL(projects, func(name string) bool {
 		return strings.HasSuffix(name, ".jsonl")
 	}, limit, all)
+	pruneClaudeCwdCache(cands)
 
 	for _, c := range cands {
 		*out = append(*out, fileWithMtime{
@@ -231,7 +281,7 @@ func discoverClaude(claudeDir string, limit int, all bool, out *[]fileWithMtime)
 				Path:      c.path,
 				Source:    transcript.SourceClaudeCode,
 				SessionID: strings.TrimSuffix(filepath.Base(c.path), ".jsonl"),
-				Cwd:       scanClaudeCwd(c.path),
+				Cwd:       cachedClaudeCwd(c.path, c.mtimeMs, c.size),
 			},
 			mtimeMs: c.mtimeMs,
 		})
@@ -272,9 +322,15 @@ func walkJSONL(root string, match func(name string) bool, limit int, all bool) [
 
 // scanClaudeCwd 读文件头，取首个含字符串 cwd 字段的记录；找不到为空。
 // 按原始键解码（不用结构体：encoding/json 的结构体解码对键名大小写不敏感）。
+// 仅在行包含 `"cwd"` 或 `\u` 转义时才进入 JSON 解析，跳过几十 KB 的快照/摘要头。
 func scanClaudeCwd(path string) string {
 	cwd := ""
+	cwdKey := []byte(`"cwd"`)
+	escKey := []byte(`\u`)
 	scanHeadLines(path, func(line []byte) bool {
+		if !bytes.Contains(line, cwdKey) && !bytes.Contains(line, escKey) {
+			return false
+		}
 		var r map[string]json.RawMessage
 		if jsonLineBytes(line, &r) {
 			var s string

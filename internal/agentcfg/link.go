@@ -89,7 +89,17 @@ func ListSkillDirs(dir string) ([]SkillEntry, error) {
 		if strings.HasPrefix(name, ".") {
 			continue
 		}
+		t := e.Type()
+		// 复用 ReadDir 已拿到的文件类型：普通文件零 syscall 直接跳过；普通目录零 Lstat/Stat 直接返回；
+		// 只有 symlink / Windows junction（ModeIrregular）才进入 Resolve + isDir。
+		if t.IsRegular() {
+			continue
+		}
 		p := filepath.Join(dir, name)
+		if e.IsDir() && t&(os.ModeSymlink|os.ModeIrregular) == 0 {
+			out = append(out, SkillEntry{Name: name, Path: p, RealDir: filepath.Clean(p), IsLink: false})
+			continue
+		}
 		real, isLink, err := Resolve(p)
 		if err != nil {
 			continue // 列出之后被删了

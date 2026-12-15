@@ -5,6 +5,8 @@ import { memo, useState } from "react";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
 
+const REMARK_PLUGINS = [remarkGfm];
+
 const MD_CLASS =
   "[&_p]:my-1.5 [&_p:first-child]:mt-0 [&_p:last-child]:mb-0 " +
   "[&_ul]:my-1.5 [&_ul]:list-disc [&_ol]:my-1.5 [&_ol]:list-decimal [&_li]:ml-5 [&_li]:my-0.5 " +
@@ -26,7 +28,7 @@ const MD_CLASS =
 export const Markdown = memo(function Markdown({ text }: { text: string }) {
   return (
     <div className={MD_CLASS}>
-      <ReactMarkdown remarkPlugins={[remarkGfm]}>{text}</ReactMarkdown>
+      <ReactMarkdown remarkPlugins={REMARK_PLUGINS}>{text}</ReactMarkdown>
     </div>
   );
 });

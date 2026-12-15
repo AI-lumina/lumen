@@ -10,7 +10,7 @@
 //   - 若 diff 带完整 "@@ -a,b +c,d @@" 头（有来源透传 unified diff 时），按头解析、
 //     跨 hunk 单调编号；count 为 0 时语义是"在第 a 行之后"，故 a+1 起编号。
 
-import { memo, type ReactNode } from "react";
+import { memo, useMemo, type ReactNode } from "react";
 import type { Message } from "../../types";
 import { ShowAllRowsButton, useBoundedRows } from "./bounded";
 
@@ -257,9 +257,18 @@ export const DiffView = memo(function DiffView({ m }: { m: Message }) {
   const inp = inputObj(m);
   const filePath = typeof inp.file_path === "string" ? inp.file_path : "";
   const lineOffset = typeof inp.lineOffset === "number" ? inp.lineOffset : null;
-  const { rows, hasGutter } = buildRows(diffLinesOf(m), lineOffset);
-  const added = rows.filter((r) => r.t === "code" && r.line.startsWith("+")).length;
-  const removed = rows.filter((r) => r.t === "code" && r.line.startsWith("-")).length;
+  const { rows, hasGutter, added, removed } = useMemo(() => {
+    const built = buildRows(diffLinesOf(m), lineOffset);
+    let addCnt = 0;
+    let remCnt = 0;
+    for (const r of built.rows) {
+      if (r.t === "code") {
+        if (r.line.startsWith("+")) addCnt++;
+        else if (r.line.startsWith("-")) remCnt++;
+      }
+    }
+    return { rows: built.rows, hasGutter: built.hasGutter, added: addCnt, removed: remCnt };
+  }, [m, lineOffset]);
   // 行数上不设防的大 diff（整文件 Write 等）一样会撑爆 DOM：先渲染前 MAX_ROWS 行。
   // +added/−removed 统计仍按全量行算，与截断前一致。
   const bounded = useBoundedRows(rows);

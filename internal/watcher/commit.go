@@ -29,25 +29,21 @@ type Commit struct {
 // 正则族照 fork hooks-shared 的 parse*FromOutput：[branch (注记) sha] title，
 // 分支可含斜杠，(root-commit) 等括注可选。
 var (
-	reCommitSha    = regexp.MustCompile(`\[[\w/-]+(?:\s+\([^)]+\))?\s+([a-f0-9]{7,40})\]`)
-	reCommitTitle  = regexp.MustCompile(`\[[\w/-]+(?:\s+\([^)]+\))?\s+[a-f0-9]{7,40}\]\s+(.+)`)
-	reCommitBranch = regexp.MustCompile(`\[([\w/-]+)(?:\s+\([^)]+\))?\s+[a-f0-9]{7,40}\]`)
+	reCommitLine   = regexp.MustCompile(`\[([\w/-]+)(?:\s+\([^)]+\))?\s+([a-f0-9]{7,40})\]\s+(.+)`)
 	reGitCommitCmd = regexp.MustCompile(`\bgit\s+commit\b`)
 )
 
 // parseCommitFromOutput 从 git commit 成功输出解析 commit；三要素
 // （sha/title/branch）任一缺失即为失败输出，忽略（fork 语义：失败 commit 不上报）。
 func parseCommitFromOutput(output string, timestamp string) (Commit, bool) {
-	sha := reCommitSha.FindStringSubmatch(output)
-	title := reCommitTitle.FindStringSubmatch(output)
-	branch := reCommitBranch.FindStringSubmatch(output)
-	if sha == nil || title == nil || branch == nil {
+	m := reCommitLine.FindStringSubmatch(output)
+	if m == nil {
 		return Commit{}, false
 	}
 	return Commit{
-		Sha:       sha[1],
-		Title:     strings.TrimSpace(title[1]),
-		Branch:    branch[1],
+		Sha:       m[2],
+		Title:     strings.TrimSpace(m[3]),
+		Branch:    m[1],
 		Timestamp: timestamp,
 	}, true
 }
@@ -67,8 +63,15 @@ const (
 	unicodeEscape    = `\u`
 )
 
+var (
+	claudeToolBytes = []byte(claudeToolMarker)
+	codexCallBytes  = []byte(codexCallMarker)
+	unicodeEscBytes = []byte(unicodeEscape)
+	gitWordBytes    = []byte("git")
+)
+
 func mayHold(line []byte, marker string) bool {
-	return bytes.Contains(line, []byte(marker)) || bytes.Contains(line, []byte(unicodeEscape))
+	return bytes.Contains(line, []byte(marker)) || bytes.Contains(line, unicodeEscBytes)
 }
 
 // claudeContentBlock 是 Claude 记录 message.content 数组的块超集。
@@ -105,10 +108,15 @@ type claudeCommitScanner struct {
 	commits []Commit
 }
 
-// feed 处理会话文件的一行。绝大多数行与 commit 无关，先做字节级预筛（mayHold），
-// 过得去的才解析。
+// feed 处理会话文件的一行。绝大多数行与 commit 无关，先做字节级预筛：
+// 没有挂起的 git commit 调用时，跳过不含 "git"（且无 \u 转义）的大体积 tool_result / 非 git tool_use 行，
+// 消除采集流式转换时对 99% 大行的第二次 json.Unmarshal。
 func (s *claudeCommitScanner) feed(line []byte) {
-	if !mayHold(line, claudeToolMarker) {
+	hasEsc := bytes.Contains(line, unicodeEscBytes)
+	if !hasEsc && !bytes.Contains(line, claudeToolBytes) {
+		return
+	}
+	if len(s.pending) == 0 && !hasEsc && !bytes.Contains(line, gitWordBytes) {
 		return
 	}
 	var rec struct {
@@ -206,9 +214,13 @@ type codexCommitScanner struct {
 	commits []Commit
 }
 
-// feed 处理 rollout 的一行（先做字节级预筛，见 mayHold）。
+// feed 处理 rollout 的一行（无 pending 时跳过不含 "git" 且无 \u 转义的大输出行）。
 func (s *codexCommitScanner) feed(line []byte) {
-	if !mayHold(line, codexCallMarker) {
+	hasEsc := bytes.Contains(line, unicodeEscBytes)
+	if !hasEsc && !bytes.Contains(line, codexCallBytes) {
+		return
+	}
+	if len(s.pending) == 0 && !hasEsc && !bytes.Contains(line, gitWordBytes) {
 		return
 	}
 	var rec struct {

@@ -152,7 +152,13 @@ func BuildRollout(tr *transcript.UnifiedTranscript, opts BuildOptions) (*Built, 
 			DurationMS: tn.endedAt.Sub(tn.startedAt).Milliseconds(),
 		}})
 	}
+	var est int
+	for i := range tr.Messages {
+		m := &tr.Messages[i]
+		est += len(m.Text) + len(m.Input) + len(m.Output) + 256
+	}
 	var buf bytes.Buffer
+	buf.Grow(est + 1024)
 	enc := json.NewEncoder(&buf)
 	// 不转义 < > &：同步标记要能在文件里直接检索到。
 	enc.SetEscapeHTML(false)

@@ -144,6 +144,22 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
+	commits, err := s.listCommits(row.ID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	lastCommit := ""
+	if len(commits) > 0 {
+		lastCommit = commits[len(commits)-1].ID
+	}
+	etag := `W/"` + row.Sha256 + `-` + strconv.FormatInt(row.UpdatedAt, 36) + `-` + strconv.Itoa(len(commits)) + `-` + lastCommit + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, no-cache")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	f, err := os.Open(filepath.Join(s.BlobDir, "transcripts", row.UserID, row.ID+".json"))
 	if err != nil {
 		writeErr(w, 500, "internal")
@@ -152,11 +168,6 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 	defer f.Close()
 	info, err := f.Stat()
 	if err != nil || !info.Mode().IsRegular() {
-		writeErr(w, 500, "internal")
-		return
-	}
-	commits, err := s.listCommits(row.ID)
-	if err != nil {
 		writeErr(w, 500, "internal")
 		return
 	}

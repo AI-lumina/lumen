@@ -191,8 +191,7 @@ func parsedJSONString(raw json.RawMessage) json.RawMessage {
 	if json.Unmarshal(raw, &text) != nil || text == "" {
 		return nil
 	}
-	var probe interface{}
-	if json.Unmarshal([]byte(text), &probe) == nil {
+	if json.Valid([]byte(text)) {
 		return json.RawMessage(text)
 	}
 	if quoted, err := json.Marshal(text); err == nil {

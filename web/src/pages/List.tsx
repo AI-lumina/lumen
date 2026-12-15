@@ -2,7 +2,7 @@
 // folder 选择存 URL（?folder=<cwd>），统计卡片跟随；名称/父目录由 lib/folder 派生。
 // 本人会话的行上有「分享」与「关联任务」两个入口。
 
-import { useEffect, useMemo, useRef, useState } from "react";
+import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import { api, fetchMe } from "../api";
@@ -13,8 +13,28 @@ import StatsCards from "../components/StatsCards";
 import TopNav from "../components/TopNav";
 import FolderSidebar from "../components/FolderSidebar";
 import SourceBadge from "../components/SourceBadge";
-import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
-import LinkTaskDialog from "../components/LinkTaskDialog";
+import type { ShareTarget } from "../components/ShareDialog";
+
+const ShareDialog = lazy(() => import("../components/ShareDialog"));
+const LinkTaskDialog = lazy(() => import("../components/LinkTaskDialog"));
+
+// 独立受控防抖输入框：把按键输入状态隔离在内部，防止每敲一个字符都重渲整个列表页与数百张会话卡片。
+function DebouncedSearchInput({ onDebouncedChange }: { onDebouncedChange: (v: string) => void }) {
+  const [val, setVal] = useState("");
+  useEffect(() => {
+    const t = setTimeout(() => onDebouncedChange(val.trim().toLowerCase()), 300);
+    return () => clearTimeout(t);
+  }, [val, onDebouncedChange]);
+  return (
+    <input
+      type="search"
+      placeholder="搜索模型 / 用户 / 目录…"
+      value={val}
+      onChange={(e) => setVal(e.target.value)}
+      className="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-zinc-500"
+    />
+  );
+}
 
 const PAGE_SIZE = 20;
 
@@ -27,8 +47,8 @@ export default function List() {
   const [searchParams, setSearchParams] = useSearchParams();
   const folder = searchParams.has("folder") ? (searchParams.get("folder") ?? "") : null;
   const [repo, setRepo] = useState("");
-  const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
+  const [searchResetKey, setSearchResetKey] = useState(0);
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [linkTarget, setLinkTarget] = useState<{ id: string; label: string } | null>(null);
   // 分享入口只对本人会话显示；wire 上没有 userId（Go json:"-"），按唯一的用户名判断。
@@ -48,15 +68,9 @@ export default function List() {
     );
   }
 
-  // 搜索 300ms 防抖
-  useEffect(() => {
-    const t = setTimeout(() => setSearch(searchInput.trim().toLowerCase()), 300);
-    return () => clearTimeout(t);
-  }, [searchInput]);
-
   const foldersQ = useQuery({
     queryKey: ["folders"],
-    queryFn: () => api<{ folders: FolderGroup[] }>("/api/transcripts/folders"),
+    queryFn: ({ signal }) => api<{ folders: FolderGroup[] }>("/api/transcripts/folders", { signal }),
   });
   const folders = useMemo(() => foldersQ.data?.folders ?? [], [foldersQ.data]);
   const totalSessions = useMemo(
@@ -79,12 +93,12 @@ export default function List() {
 
   const tq = useInfiniteQuery({
     queryKey: ["transcripts", folder, repo],
-    queryFn: ({ pageParam }) => {
+    queryFn: ({ pageParam, signal }) => {
       const qs = new URLSearchParams({ limit: String(PAGE_SIZE) });
       if (folder !== null) qs.set("folder", folder);
       if (repo) qs.set("repo", repo);
       if (pageParam) qs.set("cursor", String(pageParam));
-      return api<TranscriptsPage>(`/api/transcripts?${qs.toString()}`);
+      return api<TranscriptsPage>(`/api/transcripts?${qs.toString()}`, { signal });
     },
     initialPageParam: "",
     getNextPageParam: (last) => last.nextCursor || undefined,
@@ -165,13 +179,7 @@ export default function List() {
             <option value={folderKey}>{folderName(folderKey)}</option>
           )}
         </select>
-        <input
-          type="search"
-          placeholder="搜索模型 / 用户 / 目录…"
-          value={searchInput}
-          onChange={(e) => setSearchInput(e.target.value)}
-          className="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-zinc-500"
-        />
+        <DebouncedSearchInput key={searchResetKey} onDebouncedChange={setSearch} />
         <select
           value={repo}
           onChange={(e) => setRepo(e.target.value)}
@@ -275,7 +283,7 @@ export default function List() {
                     <button
                       type="button"
                       onClick={() => {
-                        setSearchInput("");
+                        setSearchResetKey((k) => k + 1);
                         setSearch("");
                       }}
                       className="text-xs text-sky-400 hover:underline"
@@ -296,7 +304,7 @@ export default function List() {
             {filtered.map((t) => (
               <div
                 key={t.id}
-                className="flex items-stretch rounded-lg border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-zinc-600"
+                className="flex items-stretch rounded-lg border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-zinc-600 [content-visibility:auto] [contain-intrinsic-size:auto_76px]"
               >
                 <Link to={`/t/${t.id}`} className="block min-w-0 flex-1 px-4 py-3">
                   <div className="flex items-center justify-between gap-3">
@@ -379,16 +387,18 @@ export default function List() {
         </main>
       </div>
 
-      {shareTarget && (
-        <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
-      )}
-      {linkTarget && (
-        <LinkTaskDialog
-          transcriptId={linkTarget.id}
-          label={linkTarget.label}
-          onClose={() => setLinkTarget(null)}
-        />
-      )}
+      <Suspense fallback={null}>
+        {shareTarget && (
+          <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
+        )}
+        {linkTarget && (
+          <LinkTaskDialog
+            transcriptId={linkTarget.id}
+            label={linkTarget.label}
+            onClose={() => setLinkTarget(null)}
+          />
+        )}
+      </Suspense>
     </div>
   );
 }

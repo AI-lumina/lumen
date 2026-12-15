@@ -13,16 +13,16 @@ import (
 )
 
 func (s *Server) projectForWrite(w http.ResponseWriter, userID, projectID string) *task.Project {
-	pr, err := s.DB.GetProjectForUser(userID, projectID)
+	role, archived, err := s.DB.CheckProjectAccess(userID, projectID)
 	if err != nil {
 		writeCollabErr(w, err)
 		return nil
 	}
-	if pr.ArchivedAt != nil {
+	if archived {
 		writeErr(w, 403, "read_only")
 		return nil
 	}
-	return pr
+	return &task.Project{ID: projectID, Role: role}
 }
 
 func (s *Server) validateTodoRefs(userID, projectID string, in task.TodoUpdate) (task.ValidationErrors, *task.Task, error) {

@@ -33,7 +33,7 @@ export default function Detail() {
   const meName = meQ.data?.user.username ?? "";
   const q = useQuery({
     queryKey: ["transcript", id],
-    queryFn: () => api<TranscriptDetail>(`/api/transcripts/${id}`),
+    queryFn: ({ signal }) => api<TranscriptDetail>(`/api/transcripts/${id}`, { signal }),
     enabled: !!id,
     // 全站最重的查询（整条会话，可达数 MB）：比全局 staleTime 更宽，来回切页不重复拉取。
     staleTime: 60_000,
@@ -41,7 +41,7 @@ export default function Detail() {
   // 这条会话挂到了哪些任务。数据键与「关联任务」弹窗共用：弹窗里的改动会同步到这一行。
   const tasksQ = useQuery({
     queryKey: ["transcript-tasks", id],
-    queryFn: () => api<TranscriptTasks>(`/api/transcripts/${id}/tasks`),
+    queryFn: ({ signal }) => api<TranscriptTasks>(`/api/transcripts/${id}/tasks`, { signal }),
     enabled: !!id,
   });
 
@@ -182,7 +182,7 @@ export default function Detail() {
       {/* 消息流 + commits 侧栏 */}
       <div className="mt-4 flex gap-6">
         <main className="min-w-0 flex-1">
-          <MessageFlow messages={d.transcript.messages} />
+          <MessageFlow key={d.id} messages={d.transcript.messages} />
         </main>
         <aside className="hidden w-64 shrink-0 lg:block">
           <div className="sticky top-6 rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-3">

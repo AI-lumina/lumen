@@ -2,7 +2,7 @@
 // Claude Code 的 Read 结构化结果常带 cat -n 风格 "   12\t" 前缀——检测到就剥掉前缀、
 // 用行号槽重绘，避免双重编号；没有前缀则自增编号。
 
-import { memo } from "react";
+import { memo, useMemo } from "react";
 import type { Message } from "../../types";
 import { JsonView } from "./json";
 import { ShowAllRowsButton, useBoundedRows } from "./bounded";
@@ -67,7 +67,7 @@ function renderLines(m: Message): { n: number; text: string }[] | null {
 export const FileView = memo(function FileView({ m }: { m: Message }) {
   const inp = inputObj(m);
   const filePath = typeof inp.file_path === "string" ? inp.file_path : "";
-  const lines = renderLines(m);
+  const lines = useMemo(() => renderLines(m), [m]);
   const bounded = useBoundedRows(lines ?? []);
 
   if (lines === null) {

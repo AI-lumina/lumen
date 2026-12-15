@@ -153,3 +153,37 @@ func InspectArchive(data []byte) ([]ArchiveEntry, map[string][]byte, error) {
 	sort.Slice(out, func(i, j int) bool { return out[i].Path < out[j].Path })
 	return out, contents, nil
 }
+
+// ExtractArchiveFile 流式扫描 tar.gz 归档并提取单个指定路径的文件，命中后立即停止解压，
+// 避免像预览 SKILL.md 时将整个 20MB 归档全量读入内存并逐文件计算 SHA256。
+func ExtractArchiveFile(r io.Reader, target string) ([]byte, bool, error) {
+	gz, err := gzip.NewReader(r)
+	if err != nil {
+		return nil, false, fmt.Errorf("不是 gzip 包：%w", err)
+	}
+	defer gz.Close()
+	tr := tar.NewReader(gz)
+	for {
+		hdr, err := tr.Next()
+		if err == io.EOF {
+			return nil, false, nil
+		}
+		if err != nil {
+			return nil, false, fmt.Errorf("包损坏：%w", err)
+		}
+		if hdr.Name != target {
+			continue
+		}
+		if hdr.Typeflag != tar.TypeReg {
+			return nil, false, nil
+		}
+		body, err := io.ReadAll(io.LimitReader(tr, MaxArchiveBytes+1))
+		if err != nil {
+			return nil, false, fmt.Errorf("读 %s：%w", target, err)
+		}
+		if len(body) > MaxArchiveBytes {
+			return nil, false, fmt.Errorf("%s 超过上限 %d 字节", target, MaxArchiveBytes)
+		}
+		return body, true, nil
+	}
+}

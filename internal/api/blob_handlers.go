@@ -151,6 +151,13 @@ func (s *Server) handleBlobServe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 403, "forbidden")
 		return
 	}
+	etag := `"` + sha + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	f, err := os.Open(filepath.Join(s.BlobDir, "blobs", sha))
 	if err != nil {
 		writeErr(w, 500, "internal")
@@ -167,4 +174,22 @@ func (s *Server) handleBlobServe(w http.ResponseWriter, r *http.Request) {
 	}
 	// ServeContent 自动处理 HEAD（只写头不写 body）与 Range/If-* 条件请求。
 	http.ServeContent(w, r, sha, time.Time{}, f)
+}
+
+// etagMatches 检查 If-None-Match 请求头是否命中当前 ETag（支持逗号分隔列表与弱比较）。
+func etagMatches(header, etag string) bool {
+	if header == "" {
+		return false
+	}
+	if strings.TrimSpace(header) == "*" {
+		return true
+	}
+	norm := strings.TrimPrefix(etag, "W/")
+	for _, part := range strings.Split(header, ",") {
+		p := strings.TrimSpace(part)
+		if p == etag || strings.TrimPrefix(p, "W/") == norm {
+			return true
+		}
+	}
+	return false
 }

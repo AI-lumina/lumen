@@ -92,6 +92,13 @@ func (s *Server) handleAttachmentDownload(w http.ResponseWriter, r *http.Request
 		writeCollabErr(w, err)
 		return
 	}
+	etag := `"` + att.SHA256 + `"`
+	w.Header().Set("ETag", etag)
+	w.Header().Set("Cache-Control", "private, max-age=31536000, immutable")
+	if etagMatches(r.Header.Get("If-None-Match"), etag) {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
 	f, err := os.Open(filepath.Join(s.BlobDir, "blobs", att.SHA256))
 	if err != nil {
 		writeErr(w, 500, "internal")
