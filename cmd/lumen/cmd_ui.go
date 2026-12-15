@@ -10,8 +10,8 @@
 //   - 默认构建：浏览器模式——本机界面服务（回环 + 随机令牌）就绪后，打印入口 URL
 //     并自动打开（Edge/Chrome --app 独立窗口，否则系统默认浏览器），Ctrl+C 退出；
 //   - -tags wails：桌面窗口 + 系统托盘——同一个本机界面服务，Wails 窗口直接导航
-//     到入口 URL；窗口关闭即退出本进程（watcher 不受影响）；--browser 回到浏览器
-//     模式（调试与降级口）。
+//     到入口 URL；点击关闭按钮隐藏到系统托盘，从托盘菜单「退出」或 Ctrl+C 退出本进程
+//     （watcher 不受影响）；--browser 回到浏览器模式（调试与降级口）。
 //
 // LUMEN_UI_ADDR / LUMEN_UI_NO_OPEN 环境变量是同一件事的覆盖口（冒烟与测试用）。
 // 壳不新增写入口：hook 动作 = hookcap.Install/Remove、sync 动作 =

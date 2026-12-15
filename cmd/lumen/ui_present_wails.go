@@ -16,9 +16,10 @@ package main
 // 做：下载、流式响应、Range 请求在 WebView2 的自定义协议上各有各的边界，而代理
 // 让本机端点变得敏感，令牌校验也省不得——两种形态共用一份代码、一套测试。
 //
-// 窗口语义：关闭窗口 = 退出 ui 进程（Wails Windows 默认 quit-on-last-window-
-// closed，正是要的行为），本机界面服务随之关停、端口释放；watcher 是另一个进程，
-// 不受影响。托盘：左键显示主窗口，右键菜单（打开主窗口 / 退出）。
+// 窗口语义：点击关闭按钮 = 隐藏主窗口到系统托盘（不退出 ui 进程，本机界面服务
+// 保持运行）；点击托盘图标或右键菜单「打开主窗口」恢复显示；右键菜单「退出」或
+// Ctrl+C 真正退出 ui 进程，本机界面服务随之关停、端口释放；watcher 是另一个进程，
+// 不受影响。
 
 import (
 	"context"
@@ -28,10 +29,12 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync/atomic"
 
 	"lumen/internal/uiconsole"
 
 	"github.com/wailsapp/wails/v3/pkg/application"
+	"github.com/wailsapp/wails/v3/pkg/events"
 )
 
 //go:embed lumen-tray.png
@@ -103,13 +106,35 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 		Height: 820,
 		URL:    url,
 	})
+	// 点击关闭按钮时隐藏到系统托盘，不退出进程；仅托盘「退出」或 Ctrl+C 才真正退出。
+	var quitting atomic.Bool
+	quit := func() {
+		quitting.Store(true)
+		app.Quit()
+	}
+	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
+		if quitting.Load() {
+			return
+		}
+		e.Cancel()
+		win.Hide()
+	})
+
 	// Show/Focus 属窗口方法；照 magpie 的做法包 InvokeSync（已在主线程时立即
 	// 执行），托盘回调与菜单回调都从主线程来，这里包一层不花什么。
-	showMain := func() { application.InvokeSync(func() { win.Show(); win.Focus() }) }
+	showMain := func() {
+		application.InvokeSync(func() {
+			win.Show()
+			if win.IsMinimised() {
+				win.UnMinimise()
+			}
+			win.Focus()
+		})
+	}
 
 	menu := app.NewMenu()
 	menu.Add("打开主窗口").OnClick(func(*application.Context) { showMain() })
-	menu.Add("退出").OnClick(func(*application.Context) { app.Quit() })
+	menu.Add("退出").OnClick(func(*application.Context) { quit() })
 
 	tray := app.SystemTray.New()
 	tray.SetIcon(uiTrayIcon)
@@ -121,7 +146,7 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 	// 是 magpie 验证过的用法）。
 	go func() {
 		<-ctx.Done()
-		app.Quit()
+		quit()
 	}()
 
 	err = app.Run()
