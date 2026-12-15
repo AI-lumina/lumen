@@ -44,6 +44,27 @@ func TestUsageEndpoints(t *testing.T) {
 	if o.Scope != "team" || o.Days != 7 || o.Me != nil || o.Team == nil || o.Team.Total != 4 || o.Team.Active != 1 {
 		t.Fatalf("team overview = %+v / %+v", o.Me, o.Team)
 	}
+	// 按人筛选（user）：成员表还是四个人的花名册，趋势与直方图只剩这个成员的会话。
+	sum := func(buckets []db.UsageBucket) int64 {
+		var n int64
+		for _, b := range buckets {
+			n += b.Sessions
+		}
+		return n
+	}
+	o = overview("root", "/api/stats/usage?scope=team&days=7&user="+f.peer.ID)
+	if o.Team.Total != 4 || len(o.Team.Rows) != 4 || sum(o.Lengths) != 1 || o.Trend.Buckets[6].ActiveSessions != 1 {
+		t.Fatalf("team overview filtered to peer = %+v / %+v / %+v", o.Team, o.Lengths, o.Trend)
+	}
+	o = overview("root", "/api/stats/usage?scope=team&days=7&user="+f.owner.ID)
+	if o.Team.Total != 4 || sum(o.Lengths) != 0 || o.Trend.Buckets[6].ActiveSessions != 0 {
+		t.Fatalf("team overview filtered to owner = %+v / %+v / %+v", o.Team, o.Lengths, o.Trend)
+	}
+	// me 范围不认 user：恒为本人。
+	o = overview("peer", "/api/stats/usage?user="+f.owner.ID)
+	if o.Me == nil || o.Me.User.Username != "peer" || o.Me.Sessions != 1 {
+		t.Fatalf("me overview with user = %+v", o.Me)
+	}
 
 	// 某个项目：项目管理员与站点管理员可以；普通成员看得到项目但不是管理员（403）；圈外人
 	// 连项目都看不到（404）；不带 project 是 400。

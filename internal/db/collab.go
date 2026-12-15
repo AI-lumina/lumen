@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"strconv"
 	"time"
 
 	"lumen/internal/task"
@@ -515,9 +516,11 @@ type EventQuery struct {
 	Limit     int
 }
 
-const eventCols = `e.id, e.project_id, e.task_id, k.title, e.actor_id, u.username, u.display_name, e.kind, e.data, e.created_at`
+const eventCols = `e.id, e.project_id, e.task_id, k.title, e.actor_id, u.username, u.display_name, e.kind, e.data, e.created_at, e.rowid`
 
-// ListEvents 按项目谓词列出调用者可见的事件，(created_at,id) DESC keyset 分页，最新在前。
+// ListEvents 按项目谓词列出调用者可见的事件，(created_at,rowid) DESC keyset 分页，最新在前。
+// 决胜键用 rowid 而不是 id：id 是随机 hex，同一毫秒内的一批事件（单事务常一次写多条）
+// 顺序会抖；rowid 单调递增， tie 时保持插入顺序，界面与分页都稳定。
 func (d *DB) ListEvents(q EventQuery) ([]task.Event, string, error) {
 	if q.Limit <= 0 {
 		q.Limit = 30
@@ -554,30 +557,37 @@ func (d *DB) ListEvents(q EventQuery) ([]task.Event, string, error) {
 		args = append(args, q.UserID, q.UserID, q.UserID, q.UserID)
 	}
 	if q.Cursor != "" {
-		ms, id, err := decodeTranscriptCursor(q.Cursor)
+		ms, ridStr, err := decodeTranscriptCursor(q.Cursor)
 		if err != nil {
 			return nil, "", err
 		}
-		where += ` AND (e.created_at < ? OR (e.created_at = ? AND e.id < ?))`
-		args = append(args, ms, ms, id)
+		rid, perr := strconv.ParseInt(ridStr, 10, 64)
+		if perr != nil {
+			return nil, "", ErrBadCursor
+		}
+		where += ` AND (e.created_at < ? OR (e.created_at = ? AND e.rowid < ?))`
+		args = append(args, ms, ms, rid)
 	}
 	rows, err := d.Query(`SELECT `+eventCols+` FROM project_events e
 		LEFT JOIN tasks k ON k.id = e.task_id
 		LEFT JOIN users u ON u.id = e.actor_id
-		WHERE `+where+` ORDER BY e.created_at DESC, e.id DESC LIMIT ?`, append(args, q.Limit)...)
+		WHERE `+where+` ORDER BY e.created_at DESC, e.rowid DESC LIMIT ?`, append(args, q.Limit)...)
 	if err != nil {
 		return nil, "", err
 	}
 	defer rows.Close()
 	out := []task.Event{}
+	lastRowid := int64(0)
 	for rows.Next() {
 		var e task.Event
 		var taskID, taskTitle, actorID, username, displayName sql.NullString
 		var data string
+		var rowid int64
 		if err := rows.Scan(&e.ID, &e.ProjectID, &taskID, &taskTitle, &actorID, &username, &displayName,
-			&e.Kind, &data, &e.CreatedAt); err != nil {
+			&e.Kind, &data, &e.CreatedAt, &rowid); err != nil {
 			return nil, "", err
 		}
+		lastRowid = rowid
 		if taskID.Valid {
 			e.TaskID = &taskID.String
 		}
@@ -596,7 +606,7 @@ func (d *DB) ListEvents(q EventQuery) ([]task.Event, string, error) {
 	next := ""
 	if len(out) == q.Limit {
 		last := out[len(out)-1]
-		next = fmt.Sprintf("%d.%s", last.CreatedAt, last.ID)
+		next = fmt.Sprintf("%d.%d", last.CreatedAt, lastRowid)
 	}
 	return out, next, nil
 }

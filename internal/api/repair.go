@@ -2,7 +2,6 @@ package api
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -64,14 +63,47 @@ func (s *Server) RepairTranscriptTimes() (int, error) {
 	}
 
 	changed, skipped := 0, 0
+	type pendingTimeUpdate struct {
+		startMs, lastMs int64
+		r               repairRow
+	}
+	flushBatch := func(batch []pendingTimeUpdate) error {
+		if len(batch) == 0 {
+			return nil
+		}
+		tx, err := s.DB.Begin()
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		stmt, err := tx.Prepare(`UPDATE transcripts SET created_at=?, updated_at=?
+			WHERE id=? AND created_at=? AND updated_at=?`)
+		if err != nil {
+			return err
+		}
+		defer stmt.Close()
+		for _, item := range batch {
+			res, err := stmt.Exec(item.startMs, item.lastMs, item.r.id, item.r.created, item.r.updated)
+			if err != nil {
+				return err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				changed++
+			}
+		}
+		return tx.Commit()
+	}
+
+	const batchSize = 200
+	batch := make([]pendingTimeUpdate, 0, batchSize)
 	for _, r := range all {
 		data, err := os.ReadFile(filepath.Join(s.BlobDir, "transcripts", r.userID, r.id+".json"))
 		if err != nil {
 			skipped++
 			continue
 		}
-		var tr transcript.UnifiedTranscript
-		if err := json.Unmarshal(data, &tr); err != nil {
+		tr, err := transcript.ParseLightMeta(data)
+		if err != nil {
 			skipped++
 			continue
 		}
@@ -84,15 +116,16 @@ func (s *Server) RepairTranscriptTimes() (int, error) {
 		if startMs == r.created && lastMs == r.updated {
 			continue
 		}
-		res, err := s.DB.Exec(`UPDATE transcripts SET created_at=?, updated_at=?
-			WHERE id=? AND created_at=? AND updated_at=?`,
-			startMs, lastMs, r.id, r.created, r.updated)
-		if err != nil {
-			return changed, err
+		batch = append(batch, pendingTimeUpdate{startMs: startMs, lastMs: lastMs, r: r})
+		if len(batch) >= batchSize {
+			if err := flushBatch(batch); err != nil {
+				return changed, err
+			}
+			batch = batch[:0]
 		}
-		if n, _ := res.RowsAffected(); n > 0 {
-			changed++
-		}
+	}
+	if err := flushBatch(batch); err != nil {
+		return changed, err
 	}
 
 	// 行时间修正后按会话重算仓库的最后活动；没有会话的仓库保持原值。

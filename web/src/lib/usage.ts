@@ -9,30 +9,51 @@ export interface UsageParams {
   scope: "me" | "team" | "project";
   project?: string;
   days: UsageDays;
+  user?: string; // 按人筛选（管理范围）：只看这个成员。「我的」恒为本人，不设
 }
 
-// parseUsageParams 从网址里读范围与天数。缺省（没写或不合法）：站点管理员进「全站」，其他人进
-// 「我的」，天数 30——不报错，网址是可以手改的。选了别人的项目要等接口回 403/404 才知道（前端
-// 不判断项目管理员），页面据此给出「回到我的」。
+// parseUsageParams 从网址里读范围、天数与按人筛选。缺省（没写或不合法）：站点管理员进「全站」，
+// 其他人进「我的」，天数 30——不报错，网址是可以手改的。选了别人的项目要等接口回 403/404 才知道
+// （前端不判断项目管理员），页面据此给出「回到我的」。
 export function parseUsageParams(search: string, isAdmin: boolean): UsageParams {
   const q = new URLSearchParams(search);
   const scope = q.get("scope");
   const project = q.get("project") ?? undefined;
   const days = Number(q.get("days"));
   const byDefault = isAdmin ? "team" : "me";
-  return {
+  const out: UsageParams = {
     scope: scope === "me" ? "me" : scope === "team" ? (isAdmin ? "team" : "me")
       : scope === "project" && project ? "project" : byDefault,
     project: scope === "project" && project ? project : undefined,
     days: days === 7 || days === 30 || days === 90 ? days : 30,
   };
+  // 按人筛选只对管理范围有意义：「我的」恒为本人，网址里写了也不认。
+  if (out.scope !== "me") out.user = q.get("user") ?? undefined;
+  return out;
 }
 
-// usageQuery 是这三个接口共用的查询串，也是网址里的参数。
+// usageQuery 是这三个接口共用的查询串，也是网址里的参数（按人筛选的 user 也在里面）。
 export function usageQuery(p: UsageParams): string {
   const qs = new URLSearchParams({ scope: p.scope, days: String(p.days) });
   if (p.project) qs.set("project", p.project);
+  if (p.user) qs.set("user", p.user);
   return qs.toString();
+}
+
+// memberName 是成员在下拉、标题里显示的名字：有显示名用显示名，没有用用户名。
+export function memberName(r: UsageMember): string {
+  return r.user.displayName || r.user.username;
+}
+
+const zhCollator = new Intl.Collator("zh-Hans-CN");
+
+// sortMembersByName 按显示名排（成员下拉用）。返回新数组。
+export function sortMembersByName(rows: UsageMember[]): UsageMember[] {
+  return [...rows].sort(
+    (a, b) =>
+      zhCollator.compare(memberName(a), memberName(b)) ||
+      zhCollator.compare(a.user.username, b.user.username),
+  );
 }
 
 export type MemberSortKey =
@@ -68,7 +89,7 @@ export function sortMembers(
     const va = memberSortValue(a, key);
     const vb = memberSortValue(b, key);
     if (va !== vb) return dir === "desc" ? vb - va : va - vb;
-    return a.user.username.localeCompare(b.user.username);
+    return zhCollator.compare(a.user.username, b.user.username);
   });
 }
 
@@ -99,6 +120,18 @@ export function deletionShare(added: number, removed: number): number | null {
   return total > 0 ? Math.round((removed / total) * 100) : null;
 }
 
+const MINUTE = 60_000;
+const HOUR = 60 * MINUTE;
+
+// formatWorkTime 是一段时长（毫秒）的说法：满一小时按小时（一位小数），不满按分钟，不足一分钟是
+// 「不到 1 分钟」，没有是「0」。
+export function formatWorkTime(ms: number): string {
+  if (ms <= 0) return "0";
+  if (ms < MINUTE) return "不到 1 分钟";
+  if (ms < HOUR) return `${Math.floor(ms / MINUTE)} 分钟`;
+  return `${(ms / HOUR).toFixed(1)} 小时`;
+}
+
 // DrillTarget 是「点了一个数字之后列出什么」：会话明细（按 view 取集合）或任务列表（按 filter）。
 export type DrillTarget =
   | { kind: "sessions"; view: "active" | "started" | "compacted"; user: string; title: string }
@@ -125,6 +158,15 @@ export function drillOf(row: UsageMember, key: MemberSortKey): DrillTarget {
   }
 }
 
+export function drillKey(t: DrillTarget): string {
+  return t.kind === "sessions"
+    ? `s:${t.user}:${t.view}:${t.title}`
+    : `t:${t.user}:${t.filter}:${t.title}`;
+}
+
 export function sameTarget(a: DrillTarget | null, b: DrillTarget): boolean {
-  return a !== null && JSON.stringify(a) === JSON.stringify(b);
+  if (a === null || a.kind !== b.kind || a.user !== b.user || a.title !== b.title) {
+    return false;
+  }
+  return a.kind === "sessions" ? a.view === (b as typeof a).view : a.filter === (b as typeof a).filter;
 }

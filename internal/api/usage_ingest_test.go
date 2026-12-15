@@ -111,4 +111,52 @@ func TestIngestDerivedColumnsWithoutTimestamps(t *testing.T) {
 	if compactions != 0 || days != `["`+today+`"]` {
 		t.Fatalf("derived = %d, %s; want 0, [%s]", compactions, days, today)
 	}
+	// 没有 agent 输出，也就没有工作时间：{}，不是 null。
+	if got := agentTimeOf(t, f, row); got != "{}" {
+		t.Fatalf("agent_time = %s, want {}", got)
+	}
+}
+
+// agent 工作时长（agent_time）同样是入库时从内容里算：新建和内容变了的重传都写，跟着内容走。
+// 时间取在 UTC 的上午，服务器落在哪个常见时区，这一天都是 12-02。
+func TestIngestWritesAgentTime(t *testing.T) {
+	f := newCollabFixture(t)
+	tr := transcript.UnifiedTranscript{V: 1, ID: "sess-agent-time", Source: transcript.SourceClaudeCode,
+		Timestamp: *tsPtr("2026-12-02T04:10:00Z"),
+		Messages: []transcript.Message{
+			{Type: transcript.MsgUser, Text: "看看", Timestamp: tsPtr("2026-12-02T04:00:00Z")},
+			{Type: transcript.MsgToolCall, Timestamp: tsPtr("2026-12-02T04:05:00Z")},
+			{Type: transcript.MsgAgent, Text: "好了", Timestamp: tsPtr("2026-12-02T04:10:00Z")},
+		}}
+	raw := func(tr transcript.UnifiedTranscript) string {
+		b, err := json.Marshal(tr) // 这个结构体的序列化不会失败
+		if err != nil {
+			t.Fatal(err)
+		}
+		return string(b)
+	}
+	row, status := f.ingest(t, "owner", raw(tr))
+	if status != "created" {
+		t.Fatalf("status = %q", status)
+	}
+	if got := agentTimeOf(t, f, row); got != `{"2026-12-02":600000}` {
+		t.Fatalf("created: agent_time = %s, want 10 minutes on 12-02", got)
+	}
+
+	tr.Messages = tr.Messages[:2] // 收尾那条没了：这一轮到 04:05 为止
+	if _, status = f.ingest(t, "owner", raw(tr)); status != "updated" {
+		t.Fatalf("second upload status = %q", status)
+	}
+	if got := agentTimeOf(t, f, row); got != `{"2026-12-02":300000}` {
+		t.Fatalf("updated: agent_time = %s, want 5 minutes on 12-02", got)
+	}
+}
+
+func agentTimeOf(t *testing.T, f *collabFixture, row string) string {
+	t.Helper()
+	var v string
+	if err := f.s.DB.QueryRow(`SELECT agent_time FROM transcripts WHERE id = ?`, row).Scan(&v); err != nil {
+		t.Fatal(err)
+	}
+	return v
 }

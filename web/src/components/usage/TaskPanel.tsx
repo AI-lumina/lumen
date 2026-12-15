@@ -1,6 +1,6 @@
 // 统计页的任务区：四个汇总数 + 三个筛选页签（全部 / 完成后又开了会话 / 进行中很久）+ 任务列表。
 
-import { useState } from "react";
+import { memo, useState } from "react";
 import type { UsageTaskSummary } from "../../types";
 import { formatOnTime, formatRate, formatRatio } from "../../lib/usage";
 import TaskRow from "./TaskRow";
@@ -26,14 +26,16 @@ function Stat({ label, value, sub }: { label: string; value: string; sub?: strin
   );
 }
 
-export default function TaskPanel({
+const TaskPanel = memo(function TaskPanel({
   query,
   summary,
   showProject,
+  who,
 }: {
-  query: string; // 范围与天数的查询串
+  query: string; // 范围与天数的查询串（按人筛选时带着 user：只列这个人负责的任务）
   summary: UsageTaskSummary;
   showProject: boolean; // 全站范围要标出任务属于哪个项目
+  who?: string; // 按人筛选时的成员名字，写在标题里
 }) {
   const [filter, setFilter] = useState<TaskFilter>("done");
   const [idle, setIdle] = useState<(typeof IDLE_DAYS)[number]>(14);
@@ -44,7 +46,9 @@ export default function TaskPanel({
   const current = FILTERS.find((f) => f.key === filter) ?? FILTERS[0];
   return (
     <section className="mb-6 rounded-xl border border-zinc-800 bg-zinc-900/30 p-4">
-      <h2 className="mb-3 text-base font-semibold tracking-tight">任务</h2>
+      <h2 className="mb-3 text-base font-semibold tracking-tight">
+        任务{who && <span className="text-sm font-normal text-zinc-400">（{who} 负责的）</span>}
+      </h2>
       <div className="mb-3 flex flex-wrap gap-x-8 gap-y-2">
         <Stat label="完成" value={String(summary.done)} />
         <Stat
@@ -103,4 +107,6 @@ export default function TaskPanel({
       />
     </section>
   );
-}
+});
+
+export default TaskPanel;

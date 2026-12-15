@@ -52,19 +52,24 @@ func TestUsageOverviewTrendAndUsage(t *testing.T) {
 	in := w.From + hour
 	a := `~\code\a`
 	// owner 从 12-04 到 12-08 每天开始一条，peer 在 12-09 开始一条；owner 的第一条与 peer 的那条
-	// 今天也活跃过（active_days 里带 12-10）。
+	// 今天也活跃过（active_days 里带 12-10）。s4 在 12-07 开始、12-08 也活跃过。
+	// agent_time：s1 在 12-04 干了 10 分钟、12-10 干了 5 分钟（11-01 那天在窗口外），s2 在 12-05
+	// 干了 20 分钟，peer 的 s6 在 12-09 干了 7 分钟、12-10 干了 3 分钟。
 	_ = mustUsageSession(t, d, usageSession{user: owner.ID, cwd: a, createdAt: in, updatedAt: in,
-		msgs: 15, tools: 0, prompts: 5, added: 10, days: daysOf(in, now.UnixMilli())})
+		msgs: 15, tools: 0, prompts: 5, added: 10, days: daysOf(in, now.UnixMilli()),
+		agentTime: agentTimeOf(map[string]int64{"2026-11-01": 60, "2026-12-04": 10, "2026-12-10": 5})})
 	s2 := mustUsageSession(t, d, usageSession{user: owner.ID, cwd: a, createdAt: in + 24*hour, updatedAt: in + 24*hour,
-		msgs: 45, tools: 10, prompts: 5, compactions: 3, added: 900, removed: 300, days: daysOf(in + 24*hour)})
+		msgs: 45, tools: 10, prompts: 5, compactions: 3, added: 900, removed: 300, days: daysOf(in + 24*hour),
+		agentTime: agentTimeOf(map[string]int64{"2026-12-05": 20})})
 	s3 := mustUsageSession(t, d, usageSession{user: owner.ID, cwd: a, createdAt: in + 2*24*hour, updatedAt: in + 2*24*hour,
 		msgs: 80, tools: 30, prompts: 5, compactions: 1, added: 100, removed: 300, days: daysOf(in + 2*24*hour)})
-	s4 := mustUsageSession(t, d, usageSession{user: owner.ID, cwd: a, createdAt: in + 3*24*hour, updatedAt: in + 3*24*hour,
-		msgs: 150, tools: 60, prompts: 5, added: 50, removed: 50, days: daysOf(in + 3*24*hour)})
+	s4 := mustUsageSession(t, d, usageSession{user: owner.ID, cwd: a, createdAt: in + 3*24*hour, updatedAt: in + 4*24*hour,
+		msgs: 150, tools: 60, prompts: 5, added: 50, removed: 50, days: daysOf(in+3*24*hour, in+4*24*hour)})
 	_ = mustUsageSession(t, d, usageSession{user: owner.ID, cwd: a, createdAt: in + 4*24*hour, updatedAt: in + 4*24*hour,
 		msgs: 300, tools: 0, prompts: 0, added: 10, removed: 5, days: daysOf(in + 4*24*hour)}) // 没有提问：不进工具分布
 	s6 := mustUsageSession(t, d, usageSession{user: peer.ID, cwd: a, createdAt: in + 5*24*hour, updatedAt: in + 5*24*hour,
-		msgs: 20, tools: 4, prompts: 1, compactions: 2, added: 200, removed: 200, days: daysOf(in+5*24*hour, now.UnixMilli())})
+		msgs: 20, tools: 4, prompts: 1, compactions: 2, added: 200, removed: 200, days: daysOf(in+5*24*hour, now.UnixMilli()),
+		agentTime: agentTimeOf(map[string]int64{"2026-12-09": 7, "2026-12-10": 3})})
 	if err := d.AddProjectFolder(pr.ID, owner.ID, a); err != nil {
 		t.Fatal(err)
 	}
@@ -94,6 +99,17 @@ func TestUsageOverviewTrendAndUsage(t *testing.T) {
 	}
 	if got := trendNumbers(o.Trend, func(b UsageTrendBucket) int64 { return b.Sessions }); !sameInt64s(got, []int64{1, 1, 1, 1, 1, 1, 0}) {
 		t.Errorf("sessions per day = %v", got)
+	}
+	// 有活动的会话数：今天没有新开的，但有两条（12-04、12-09 开始的）还在用；s4 在 12-07、12-08 都活跃。
+	if got := trendNumbers(o.Trend, func(b UsageTrendBucket) int64 { return b.ActiveSessions }); !sameInt64s(got, []int64{1, 1, 1, 1, 2, 1, 2}) {
+		t.Errorf("active sessions per day = %v", got)
+	}
+	// agent 工作时长（分钟）：窗口外的那天不算。
+	workMinutes := func(tr UsageTrend) []int64 {
+		return trendNumbers(tr, func(b UsageTrendBucket) int64 { return b.WorkMs / 60_000 })
+	}
+	if got := workMinutes(o.Trend); !sameInt64s(got, []int64{10, 20, 0, 0, 0, 7, 8}) {
+		t.Errorf("agent minutes per day = %v", got)
 	}
 	// 会话长度：20 以内两条（15 与 20），其余各一档。
 	lengths := []int64{}
@@ -133,6 +149,12 @@ func TestUsageOverviewTrendAndUsage(t *testing.T) {
 	if got := trendNumbers(o.Trend, func(b UsageTrendBucket) int64 { return b.Sessions }); !sameInt64s(got, []int64{1, 1, 1, 1, 1, 0, 0}) {
 		t.Errorf("my sessions per day = %v", got)
 	}
+	if got := trendNumbers(o.Trend, func(b UsageTrendBucket) int64 { return b.ActiveSessions }); !sameInt64s(got, []int64{1, 1, 1, 1, 2, 0, 1}) {
+		t.Errorf("my active sessions per day = %v", got)
+	}
+	if got := workMinutes(o.Trend); !sameInt64s(got, []int64{10, 20, 0, 0, 0, 0, 5}) {
+		t.Errorf("my agent minutes per day = %v", got)
+	}
 	for _, s := range o.TopCompactions {
 		if s.Username != "" {
 			t.Errorf("me scope must not report the owner: %+v", s)
@@ -157,6 +179,14 @@ func TestUsageOverviewTrendAndUsage(t *testing.T) {
 	if got := trendNumbers(o.Trend, func(b UsageTrendBucket) int64 { return b.Active }); !sameInt64s(got, []int64{0, 0, 0, 1, 2}) {
 		t.Errorf("active members per week = %v", got)
 	}
+	// 按周：一条会话在同一周里活跃几天（s4 在 12-07、12-08）只算一次；跨周的（s1 在 12-04 和
+	// 12-10）两周各算一次。
+	if got := trendNumbers(o.Trend, func(b UsageTrendBucket) int64 { return b.ActiveSessions }); !sameInt64s(got, []int64{0, 0, 0, 3, 4}) {
+		t.Errorf("active sessions per week = %v", got)
+	}
+	if got := workMinutes(o.Trend); !sameInt64s(got, []int64{0, 0, 0, 30, 15}) {
+		t.Errorf("agent minutes per week = %v", got)
+	}
 	// To 正好落在周一零点：从它开始的那一格是空的，不生成，也不死循环。
 	midnightMonday := time.Date(2026, 12, 14, 0, 0, 0, 0, time.Local)
 	bs, unit := usageTrendBuckets(NewUsageWindow(30, midnightMonday))
@@ -178,6 +208,146 @@ func TestUsageOverviewTrendAndUsage(t *testing.T) {
 	}
 	if got := sessionIDs(o.TopDeletions); len(got) != 3 || got[0] != s3 || got[1] != s4 || got[2] != s2 {
 		t.Errorf("project admin topDeletions = %v, want [%s %s %s]", got, s3, s4, s2)
+	}
+}
+
+// 按人筛选：管理范围只看一个成员时，趋势、任务汇总、用法都只算他的；活跃数变成活跃天数（同「我的」）。
+// 成员表是花名册，不跟着筛——每行本来就是一个人的数字，页面上的成员下拉靠它列出全部成员。
+func TestUsageOverviewMemberFilter(t *testing.T) {
+	d := newTestDB(t)
+	root, owner, peer, outsider := collabUsers(t, d)
+	pr := mustProject(t, d, owner, peer)
+	_, w := usageClock()
+	hour := int64(time.Hour / time.Millisecond)
+	in := w.From + hour
+	a, b := `~\code\a`, `~\code\b`
+	// owner：o1 在关联到项目的目录里，12-04 与 12-06 有活动；o2 不在项目的目录里，12-10 有活动。
+	_ = mustUsageSession(t, d, usageSession{user: owner.ID, cwd: a, createdAt: in, updatedAt: in,
+		msgs: 15, prompts: 5, days: daysOf(in, in+2*24*hour),
+		agentTime: agentTimeOf(map[string]int64{"2026-12-04": 10, "2026-12-06": 5})})
+	_ = mustUsageSession(t, d, usageSession{user: owner.ID, cwd: b, createdAt: in + 6*24*hour, updatedAt: in + 6*24*hour,
+		msgs: 45, prompts: 5, days: daysOf(in + 6*24*hour),
+		agentTime: agentTimeOf(map[string]int64{"2026-12-10": 30})})
+	// peer：p1 在项目的目录里，压缩过两次。
+	p1 := mustUsageSession(t, d, usageSession{user: peer.ID, cwd: a, createdAt: in + 5*24*hour, updatedAt: in + 5*24*hour,
+		msgs: 20, prompts: 1, compactions: 2, days: daysOf(in + 5*24*hour),
+		agentTime: agentTimeOf(map[string]int64{"2026-12-09": 7})})
+	for _, u := range []*User{owner, peer} {
+		if err := d.AddProjectFolder(pr.ID, u.ID, a); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// 窗口内完成三个任务：owner 负责的、peer 负责的、没有处理人的。
+	_ = mustUsageTask(t, d, pr.ID, owner.ID, usageTask{assignee: owner.ID, status: "done",
+		createdAt: in, doneAt: in + 24*hour, updatedAt: in + 24*hour})
+	_ = mustUsageTask(t, d, pr.ID, owner.ID, usageTask{assignee: peer.ID, status: "done",
+		createdAt: in, doneAt: in + 24*hour, updatedAt: in + 24*hour})
+	_ = mustUsageTask(t, d, pr.ID, owner.ID, usageTask{status: "done",
+		createdAt: in, doneAt: in + 24*hour, updatedAt: in + 24*hour})
+
+	by := func(s *UsageScope) *UsageOverview {
+		t.Helper()
+		o, err := d.UsageOverview(s, w)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return o
+	}
+	minutes := func(tr UsageTrend) []int64 {
+		return trendNumbers(tr, func(b UsageTrendBucket) int64 { return b.WorkMs / 60_000 })
+	}
+	started := func(tr UsageTrend) []int64 {
+		return trendNumbers(tr, func(b UsageTrendBucket) int64 { return b.Sessions })
+	}
+
+	// 全站只看 owner：趋势的四个数都只有他的（o1、o2）；任务汇总只算他负责的那一个；直方图与
+	// 榜单里没有 peer 的会话。
+	team, err := d.ResolveUsageScope(root.ID, "team", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := by(team.WithMember(owner.ID))
+	if o.Me != nil || o.Team == nil || o.Team.Total != 4 || len(o.Team.Rows) != 4 {
+		t.Fatalf("filtered team overview = %+v / %+v", o.Me, o.Team)
+	}
+	for _, r := range o.Team.Rows {
+		switch r.User.Username {
+		case "owner":
+			if r.Sessions != 2 || r.ActiveDays != 3 {
+				t.Errorf("owner row must keep his own numbers: %+v", r)
+			}
+		case "peer":
+			if r.Sessions != 1 || r.ActiveDays != 1 {
+				t.Errorf("peer row must keep his own numbers: %+v", r)
+			}
+		}
+	}
+	if got := trendNumbers(o.Trend, func(b UsageTrendBucket) int64 { return b.Active }); !sameInt64s(got, []int64{1, 0, 1, 0, 0, 0, 1}) {
+		t.Errorf("owner active days = %v", got)
+	}
+	if got := started(o.Trend); !sameInt64s(got, []int64{1, 0, 0, 0, 0, 0, 1}) {
+		t.Errorf("owner sessions = %v", got)
+	}
+	if got := trendNumbers(o.Trend, func(b UsageTrendBucket) int64 { return b.ActiveSessions }); !sameInt64s(got, []int64{1, 0, 1, 0, 0, 0, 1}) {
+		t.Errorf("owner active sessions = %v", got)
+	}
+	if got := minutes(o.Trend); !sameInt64s(got, []int64{10, 0, 5, 0, 0, 0, 30}) {
+		t.Errorf("owner agent minutes = %v", got)
+	}
+	if o.Tasks.Done != 1 || o.Tasks.LinkedDone != 0 {
+		t.Errorf("owner task summary = %+v, want the one task he owns", o.Tasks)
+	}
+	if n := o.Lengths[0].Sessions + o.Lengths[1].Sessions; n != 2 || len(o.TopCompactions) != 0 {
+		t.Errorf("owner usage = %+v / %v, want two sessions and no compaction", o.Lengths, o.TopCompactions)
+	}
+
+	// 项目范围只看 owner：o2 的目录没关联到项目，不算。
+	proj, err := d.ResolveUsageScope(owner.ID, "project", pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o = by(proj.WithMember(owner.ID))
+	if o.Team.Total != 2 || len(o.Team.Rows) != 2 {
+		t.Fatalf("filtered project overview = %+v", o.Team)
+	}
+	if got := started(o.Trend); !sameInt64s(got, []int64{1, 0, 0, 0, 0, 0, 0}) {
+		t.Errorf("owner sessions in the project = %v", got)
+	}
+	if got := minutes(o.Trend); !sameInt64s(got, []int64{10, 0, 5, 0, 0, 0, 0}) {
+		t.Errorf("owner agent minutes in the project = %v", got)
+	}
+	// 同一个项目换看 peer：只剩他的那条会话和他负责的那一个任务。榜单照旧受调用者的可见性
+	// 约束——owner 看不到 peer 的会话，榜单是空的；站点管理员看得到。
+	o = by(proj.WithMember(peer.ID))
+	if got := started(o.Trend); !sameInt64s(got, []int64{0, 0, 0, 0, 0, 1, 0}) {
+		t.Errorf("peer sessions in the project = %v", got)
+	}
+	if o.Tasks.Done != 1 {
+		t.Errorf("peer task summary = %+v, want the one task he owns", o.Tasks)
+	}
+	if got := sessionIDs(o.TopCompactions); len(got) != 0 {
+		t.Errorf("project admin looking at peer: topCompactions = %v, want none visible", got)
+	}
+	adminProj, err := d.ResolveUsageScope(root.ID, "project", pr.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := sessionIDs(by(adminProj.WithMember(peer.ID)).TopCompactions); len(got) != 1 || got[0] != p1 {
+		t.Errorf("site admin looking at peer: topCompactions = %v, want [%s]", got, p1)
+	}
+
+	// 「我的」恒为本人：带上成员也不认。
+	me, err := d.ResolveUsageScope(peer.ID, "me", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if o = by(me.WithMember(owner.ID)); o.Me == nil || o.Me.User.Username != "peer" || o.Me.Sessions != 1 {
+		t.Errorf("me with a member = %+v", o.Me)
+	}
+	// 筛到一个在这个范围里什么都没有的人：全是 0，不报错。
+	o = by(proj.WithMember(outsider.ID))
+	if got := started(o.Trend); !sameInt64s(got, []int64{0, 0, 0, 0, 0, 0, 0}) {
+		t.Errorf("a member with nothing = %v, want zeros", got)
 	}
 }
 

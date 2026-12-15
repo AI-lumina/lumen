@@ -64,13 +64,14 @@ func usageInt(w http.ResponseWriter, v string, def, max int) (int, bool) {
 	return n, true
 }
 
-// handleUsageOverview GET /api/stats/usage：一页的汇总。
+// handleUsageOverview GET /api/stats/usage：一页的汇总。带 user 是按人筛选——除了成员表（花名册），
+// 每一块都只看这个成员；me 范围不认。另两个接口的 user 只是列表条件，各管各的。
 func (s *Server) handleUsageOverview(w http.ResponseWriter, r *http.Request) {
 	sc, win, ok := s.usageParams(w, r)
 	if !ok {
 		return
 	}
-	out, err := s.DB.UsageOverview(sc, win)
+	out, err := s.DB.UsageOverview(sc.WithMember(r.URL.Query().Get("user")), win)
 	if err != nil {
 		writeCollabErr(w, err)
 		return

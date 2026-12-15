@@ -1,6 +1,7 @@
 // 统计页的成员表（管理范围）与「我的」数字卡：每个数字可点，点下去在下方展开它底下的明细。
 // 点表头排序；缺省按活跃天数降序、用户名升序（接口就是这么返回的）。
 
+import { memo } from "react";
 import type { UsageMember } from "../../types";
 import {
   drillOf,
@@ -40,7 +41,7 @@ function cell(row: UsageMember, key: MemberSortKey): string {
   }
 }
 
-export default function MemberTable({
+const MemberTable = memo(function MemberTable({
   rows,
   projectScope,
   sortKey,
@@ -121,10 +122,12 @@ export default function MemberTable({
       {rows.length === 0 && <p className="mt-2 text-xs text-zinc-600">这个范围里还没有成员</p>}
     </div>
   );
-}
+});
+
+export default MemberTable;
 
 // MemberCards 是「我的」：同一行九个数字摆成卡片，同样可点。
-export function MemberCards({
+export const MemberCards = memo(function MemberCards({
   row,
   onPick,
   picked,
@@ -158,4 +161,4 @@ export function MemberCards({
       })}
     </div>
   );
-}
+});

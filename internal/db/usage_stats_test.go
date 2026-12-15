@@ -41,6 +41,16 @@ func sameFloat(a, b *float64) bool {
 	return *a == *b
 }
 
+// agentTimeOf 把「日期 → 分钟」编成 agent_time 列的值（毫秒）。
+func agentTimeOf(minutes map[string]int64) string {
+	ms := map[string]int64{}
+	for day, m := range minutes {
+		ms[day] = m * 60_000
+	}
+	b, _ := json.Marshal(ms)
+	return string(b)
+}
+
 func sameTaskSummary(a, b UsageTaskSummary) bool {
 	return a.Done == b.Done && a.WithDue == b.WithDue && a.OnTime == b.OnTime && a.LinkedDone == b.LinkedDone &&
 		sameFloat(a.SessionsPerDoneTask, b.SessionsPerDoneTask) && sameFloat(a.CycleMedianDays, b.CycleMedianDays)
@@ -55,17 +65,22 @@ type usageSession struct {
 	compactions          int
 	added, removed       int64
 	days                 string
+	agentTime            string // 空 = {}
 }
 
 func mustUsageSession(t *testing.T, d *DB, f usageSession) string {
 	t.Helper()
 	id := NewID()
+	agentTime := f.agentTime
+	if agentTime == "" {
+		agentTime = "{}"
+	}
 	mustExec(t, d, `INSERT INTO transcripts
 		(id, user_id, transcript_id, source, sha256, cwd, message_count, tool_count, user_msg_count,
-			lines_added, lines_removed, compaction_count, active_days, created_at, updated_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
+			lines_added, lines_removed, compaction_count, active_days, created_at, updated_at, agent_time)
+		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`,
 		id, f.user, "tid-"+id, "claude-code", "sha256-"+id, f.cwd, f.msgs, f.tools, f.prompts,
-		f.added, f.removed, f.compactions, f.days, f.createdAt, f.updatedAt)
+		f.added, f.removed, f.compactions, f.days, f.createdAt, f.updatedAt, agentTime)
 	return id
 }
 

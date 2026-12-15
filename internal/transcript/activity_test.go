@@ -86,3 +86,70 @@ func TestActiveDaysJSON(t *testing.T) {
 		t.Errorf("DaysJSON(nil) = %s, want []", got)
 	}
 }
+
+const minute = int64(time.Minute / time.Millisecond)
+
+func TestAgentTime(t *testing.T) {
+	// 两轮：09:00–09:10 与 11:00–11:03。中间等用户的那一段不算。
+	tr := &UnifiedTranscript{Messages: []Message{
+		{Type: MsgUser, Timestamp: at("2026-12-10T01:00:00Z")},     // 09:00
+		{Type: MsgThinking, Timestamp: at("2026-12-10T01:05:00Z")}, // 09:05
+		{Type: MsgToolCall, Timestamp: at("2026-12-10T01:10:00Z")}, // 09:10
+		{Type: MsgUser, Timestamp: at("2026-12-10T03:00:00Z")},     // 11:00
+		{Type: MsgAgent, Timestamp: at("2026-12-10T03:03:00Z")},    // 11:03
+	}}
+	if got := AgentTime(tr, cst); len(got) != 1 || got["2026-12-10"] != 13*minute {
+		t.Errorf("two turns = %v, want 13 minutes on 12-10", got)
+	}
+
+	// 跨零点：23:50–00:10 的 20 分钟，前后两天各 10 分钟。
+	tr = &UnifiedTranscript{Messages: []Message{
+		{Type: MsgUser, Timestamp: at("2026-12-10T15:50:00Z")},  // 23:50
+		{Type: MsgAgent, Timestamp: at("2026-12-10T16:10:00Z")}, // 次日 00:10
+	}}
+	if got := AgentTime(tr, cst); len(got) != 2 || got["2026-12-10"] != 10*minute || got["2026-12-11"] != 10*minute {
+		t.Errorf("across midnight = %v, want 10 minutes on each day", got)
+	}
+
+	// 轮内隔了 15 个小时（多半是等人确认留到了第二天）：这一段最长按 AgentGapCap 计，
+	// 前面那 1 分钟照算。
+	tr = &UnifiedTranscript{Messages: []Message{
+		{Type: MsgUser, Timestamp: at("2026-12-10T10:00:00Z")},     // 18:00
+		{Type: MsgToolCall, Timestamp: at("2026-12-10T10:01:00Z")}, // 18:01
+		{Type: MsgAgent, Timestamp: at("2026-12-11T01:01:00Z")},    // 次日 09:01
+	}}
+	if want := int64(AgentGapCap / time.Millisecond); AgentTime(tr, cst)["2026-12-10"] != minute+want {
+		t.Errorf("overnight wait = %v, want 1 minute + the gap cap on 12-10", AgentTime(tr, cst))
+	}
+
+	// 只有提问、没有 agent 输出的一轮是 0；排在第一条提问之前的输出不算；命令与压缩标记不续轮；
+	// 没有时间戳的消息跳过；早于这一轮已计到的时刻的输出不认（不会算出负数，也不重复计）。
+	tr = &UnifiedTranscript{Messages: []Message{
+		{Type: MsgAgent, Timestamp: at("2026-12-10T01:00:00Z")}, // 没有提问在前
+		{Type: MsgUser, Timestamp: at("2026-12-10T01:10:00Z")},  // 09:10
+		{Type: MsgAgent}, // 没有时间戳
+		{Type: MsgAgent, Timestamp: at("2026-12-10T01:20:00Z")},   // 09:20：这一轮 10 分钟
+		{Type: MsgAgent, Timestamp: at("2026-12-10T01:15:00Z")},   // 倒流到 09:15
+		{Type: MsgCommand, Timestamp: at("2026-12-10T01:40:00Z")}, // 09:40 的斜杠命令
+		{Type: MsgCompactionSummary, Timestamp: at("2026-12-10T01:50:00Z")},
+		{Type: MsgUser, Timestamp: at("2026-12-10T02:00:00Z")}, // 10:00 提问后没有输出
+	}}
+	if got := AgentTime(tr, cst); len(got) != 1 || got["2026-12-10"] != 10*minute {
+		t.Errorf("edges = %v, want 10 minutes on 12-10", got)
+	}
+
+	// 没有任何时间信息：空的 JSON 对象，不是 null。
+	if got := AgentTimeJSON(&UnifiedTranscript{}, cst); got != "{}" {
+		t.Errorf("no time info = %s, want {}", got)
+	}
+	// 值是毫秒，键升序。两轮故意不按时间先后给：每一轮都从它自己的提问起算，输出不跟着输入的
+	// 先后乱。
+	if got := AgentTimeJSON(&UnifiedTranscript{Messages: []Message{
+		{Type: MsgUser, Timestamp: at("2026-12-11T01:00:00Z")},
+		{Type: MsgAgent, Timestamp: at("2026-12-11T01:01:00Z")},
+		{Type: MsgUser, Timestamp: at("2026-12-10T01:00:00Z")},
+		{Type: MsgAgent, Timestamp: at("2026-12-10T01:02:00Z")},
+	}}, cst); got != `{"2026-12-10":120000,"2026-12-11":60000}` {
+		t.Errorf("AgentTimeJSON = %s", got)
+	}
+}

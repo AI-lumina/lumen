@@ -339,3 +339,46 @@ type UsageTask struct {
 - **schema 版本断言**随迁移编号更新。
 - `go test ./...`、`go vet ./...`、`bun run build`、`bun test`。
 - **冒烟**：`scripts/full-pipeline-smoke.sh` 加一段调三个接口，断言成员行、任务汇总和下钻的 `hidden`；`scripts/ui-gui-full-smoke.sh` 加一步走页面——切范围、切天数、点数字展开明细、切任务筛选。
+
+## 12. 增补（2026-12-12）：趋势图的两个新数与按人筛选
+
+本节是定稿后的增补，覆盖上文与之出入的地方（§4.1 与 §6 的趋势、§7、§8 的 `UsageTrendBucket`）。
+
+### 12.1 趋势每格的四个数
+
+- `active`、`sessions` 不变。
+- **`activeSessions`（会话数）**：桶内有活动的会话条数——`active_days` 落在桶内的会话，之前开的、桶里还在用的也算。按周时一条会话在一周里活跃几天只算一次，跨周的每周各算一次。它与成员表的 `sessions`（窗口内新开的）不是一回事。
+- **`workMs`（agent 累计工作时间）**：桶内各天的 `agent_time` 相加，单位毫秒。
+  - **agent 工作时长**：一轮从成员发出提问起，到 agent 这一轮的最后一条输出（`agent` / `thinking` / `tool-call`）止，逐段累加相邻两条 agent 输出之间的间隔（第一段从提问起算），各轮相加。它衡量的是 agent 在干活的时间，不是成员开着会话的时间。
+  - **轮内长等待封顶**：每段最长按 30 分钟（`transcript.AgentGapCap`）计。隔得更久多半是在等人确认或卡住了；取 30 分钟而不是更短，是因为 hook 合成的会话一轮只有「提问」「收尾」两个时间点，封得太短会把长的一轮算小。
+  - 提问之后没有任何 agent 输出的一轮是 0；排在第一条提问之前的 agent 输出无从归属，不算；命令与压缩标记既不起轮也不续轮。
+  - 跨零点的段在零点切开，各归各日（服务器时区，与 `active_days` 一致）。
+- 只看一个人时（`me`，或管理范围按人筛选），`active` 是桶内活跃天数，不是人数。
+
+### 12.2 数据模型
+
+迁移 `0012_agent_time.sql`：`transcripts.agent_time TEXT NOT NULL DEFAULT '{}'`——JSON 对象，键是日期、值是毫秒，如 `{"2026-12-09":1860000,"2026-12-10":720000}`。
+
+- **入库**：`handleIngest` 用 `transcript.AgentTimeJSON` 算出，与 `compaction_count`、`active_days` 一样写进 upsert 的两端。
+- **回填**：`(*Server).RepairTranscriptAgentTime()`，完成标记 `transcript_agent_time_v1`。它与 `RepairTranscriptDerived` 共用骨架 `repairTranscripts`，标记各记各的——前两列早已回填完的库，这一列照样要扫一遍。文件缺失或解析不了的行写 `{}`。
+
+### 12.3 按人筛选
+
+- `GET /api/stats/usage` 加 `user` 参数（`UsageScope.Member`），只对 `team` / `project` 生效，`me` 不认。
+- **成员行不跟着筛**：`team.rows` 永远是范围内的花名册（每行本来就是一个人的数字），页面上的成员下拉靠它列人。
+- 其余每一块只看这个成员：趋势、两个直方图、两个榜单（仍叠调用者的可见性），以及任务汇总——只看处理人是这个成员的任务，与 `me` 走同一条 `taskOwnedCond`。
+- 不校验 `user` 在不在范围里：不在的（例如已离开的成员）数字全是 0，由页面给出「看全部成员」的出路。
+- 另两个接口的 `user` 仍是列表条件，不经 `UsageScope`。
+
+### 12.4 页面
+
+- 顶部控件加一个成员下拉（「全部成员」加花名册，按显示名排），`user` 写进网址；换范围时清掉，换天数时保留。
+- 趋势图每格两排、共用一根横轴：轴上是三个计数（同一把尺），轴下是 agent 累计工作时间（另用一把尺——时长和条数差着量级，画在一起小的那几根就看不见了）。图例第四项带窗口内的合计。窄屏上整张图横向滚动。
+- 按人筛选时：标题是「近 N 天 某人 活跃 x 天」，成员表换成这个成员的数字卡，「任务」「用法」的标题点明是谁的。
+
+### 12.5 测试
+
+- `internal/transcript/activity_test.go`：两轮相加、跨零点、长等待封顶、没有输出的轮、命令与压缩不续轮。
+- `internal/db/usage_stats_lists_test.go`：日与周两种分桶下的 `activeSessions`（一周只算一次、跨周各算一次）与 `workMs`；按人筛选后各块只算这个成员、花名册不变、`me` 不认。
+- `internal/api`：入库写 `agent_time`（新建与更新）、回填与完成标记、`user` 参数。
+- `web/test/usage.test.ts`：网址里的 `user`、查询串、成员下拉的排序、时长的说法。

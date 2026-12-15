@@ -699,7 +699,7 @@ export interface UsageMember {
 export interface UsageMembers {
   total: number;
   active: number; // activeDays ≥ 1 的行数
-  rows: UsageMember[];
+  rows: UsageMember[]; // 范围内的全部成员；按人筛选（网址里的 user）时也不变
 }
 
 export interface UsageTaskSummary {
@@ -713,8 +713,10 @@ export interface UsageTaskSummary {
 
 export interface UsageTrendBucket {
   label: string;
-  active: number; // 管理范围：桶内活跃成员数；me：桶内活跃天数
-  sessions: number;
+  active: number; // 管理范围：桶内活跃成员数；只看一个人（me 或按人筛选）：桶内活跃天数
+  sessions: number; // 桶内开始的会话数
+  activeSessions: number; // 桶内有活动的会话数：之前开的、桶里还在用的也算
+  workMs: number; // 桶内的 agent 工作时长（毫秒）
 }
 
 export interface UsageTrend {

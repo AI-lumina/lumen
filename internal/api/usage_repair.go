@@ -2,7 +2,6 @@ package api
 
 import (
 	"database/sql"
-	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
@@ -16,6 +15,10 @@ import (
 // transcriptDerivedRepairKey 是压缩次数 / 活跃日期回填的完成标记（app_meta 键）。
 const transcriptDerivedRepairKey = "transcript_derived_v1"
 
+// transcriptAgentTimeRepairKey 是 agent 工作时长回填的完成标记。与上面分开记：那一列早已
+// 回填完的库，这一列是新加的，还得再扫一遍。
+const transcriptAgentTimeRepairKey = "transcript_agent_time_v1"
+
 // derivedRow 是回填开始时拍下的行快照：sha 用来做乐观校验，起止时间是文件读不出来时的退化值。
 type derivedRow struct {
 	id, userID, sha  string
@@ -25,18 +28,52 @@ type derivedRow struct {
 // RepairTranscriptDerived 一次性回填 transcripts 的两个派生列（compaction_count、active_days）。
 //
 // 这两列从会话内容里算，入库时写；升级前已有的行缺省是 0 和 []，由这里按落盘的
-// UnifiedTranscript 补齐（统计页的「活跃天数」「反复压缩」靠它们）。与 RepairTranscriptTimes
-// 同一套做法：逐份读 JSON，不能每次启动都做——成功后写 app_meta 标记，之后直接短路。
+// UnifiedTranscript 补齐（统计页的「活跃天数」「反复压缩」靠它们）。
 //
 // 文件缺失、解析失败的行不跳过：active_days 退化成行上起止时间所在的日期，免得这些行的
-// 活跃天数凭空是 0。更新带 sha 乐观校验：扫描期间行内容变过的，并发入库已经带着新内容
-// 算好了，不去覆盖。返回写了多少行；中途出错不写标记，下次启动重跑。
+// 活跃天数凭空是 0。返回写了多少行；做法见 repairTranscripts。
 func (s *Server) RepairTranscriptDerived() (int, error) {
+	return s.repairTranscripts(transcriptDerivedRepairKey, "transcript derived",
+		`UPDATE transcripts SET compaction_count=?, active_days=? WHERE id=? AND sha256=?`,
+		func(r derivedRow) []any {
+			compactions := 0
+			var days []string
+			if tr, ok := s.readTranscriptLight(r); ok {
+				compactions = transcript.CompactionCount(tr)
+				days = transcript.ActiveDays(tr, time.Local)
+			}
+			if len(days) == 0 {
+				days = transcript.InstantsDays(time.Local, r.created, r.updated)
+			}
+			return []any{compactions, transcript.DaysJSON(days), r.id, r.sha}
+		})
+}
+
+// RepairTranscriptAgentTime 一次性回填 transcripts.agent_time（统计页趋势图的「agent 累计
+// 工作时间」）。入库时写；升级前已有的行缺省是 {}，由这里按落盘的 UnifiedTranscript 补齐。
+//
+// 文件缺失、解析失败的行写 {}：没有内容就无从算起。回填跑完之前，趋势图里的工作时间偏小。
+// 返回写了多少行；做法见 repairTranscripts。
+func (s *Server) RepairTranscriptAgentTime() (int, error) {
+	return s.repairTranscripts(transcriptAgentTimeRepairKey, "transcript agent time",
+		`UPDATE transcripts SET agent_time=? WHERE id=? AND sha256=?`,
+		func(r derivedRow) []any {
+			value := "{}"
+			if tr, ok := s.readTranscriptLight(r); ok {
+				value = transcript.AgentTimeJSON(tr, time.Local)
+			}
+			return []any{value, r.id, r.sha}
+		})
+}
+
+// repairTranscripts 是派生列回填共用的骨架：轻量反序列化（跳过大文本字段）+ 每 200 行打包
+// 一个写事务批量提交，消除逐行独立写锁风暴。成功后写 app_meta 标记，之后直接短路。
+func (s *Server) repairTranscripts(marker, name, updateSQL string, buildArgs func(derivedRow) []any) (int, error) {
 	if s.BlobDir == "" {
-		return 0, errors.New("repair transcript derived: BlobDir is empty")
+		return 0, fmt.Errorf("repair %s: BlobDir is empty", name)
 	}
 	var done string
-	err := s.DB.QueryRow(`SELECT value FROM app_meta WHERE key=?`, transcriptDerivedRepairKey).Scan(&done)
+	err := s.DB.QueryRow(`SELECT value FROM app_meta WHERE key=?`, marker).Scan(&done)
 	if err == nil {
 		return 0, nil
 	}
@@ -66,41 +103,61 @@ func (s *Server) RepairTranscriptDerived() (int, error) {
 	}
 
 	changed, stale := 0, 0
-	for _, r := range all {
-		n, err := s.repairDerivedRow(r)
+	const batchSize = 200
+	for start := 0; start < len(all); start += batchSize {
+		end := min(start+batchSize, len(all))
+		// 先在写事务外完成磁盘读取与轻量 JSON 解析，事务内仅做纯 SQL 批量更新。
+		batchArgs := make([][]any, end-start)
+		for i, r := range all[start:end] {
+			batchArgs[i] = buildArgs(r)
+		}
+		tx, err := s.DB.Begin()
 		if err != nil {
 			return changed, err
 		}
-		if n > 0 {
-			changed++
-		} else {
-			stale++
+		stmt, err := tx.Prepare(updateSQL)
+		if err != nil {
+			tx.Rollback()
+			return changed, err
+		}
+		for _, args := range batchArgs {
+			res, err := stmt.Exec(args...)
+			if err != nil {
+				stmt.Close()
+				tx.Rollback()
+				return changed, err
+			}
+			if n, _ := res.RowsAffected(); n > 0 {
+				changed++
+			} else {
+				stale++
+			}
+		}
+		stmt.Close()
+		if err := tx.Commit(); err != nil {
+			return changed, err
 		}
 	}
 
 	if _, err := s.DB.Exec(`INSERT INTO app_meta (key, value) VALUES (?,?)
 		ON CONFLICT(key) DO UPDATE SET value=excluded.value`,
-		transcriptDerivedRepairKey, fmt.Sprintf("%d", time.Now().Unix())); err != nil {
+		marker, fmt.Sprintf("%d", time.Now().Unix())); err != nil {
 		return changed, err
 	}
 	if len(all) > 0 {
-		log.Printf("transcript derived repair: %d/%d rows filled (%d changed during the scan)",
-			changed, len(all), stale)
+		log.Printf("%s repair: %d/%d rows filled (%d changed during the scan)",
+			name, changed, len(all), stale)
 	}
 	return changed, nil
 }
 
-// repairDerivedRow 回填一行，返回写了几行（0 = 行内容在扫描期间变过）。
+// repairDerivedRow 回填单行压缩次数与活跃日期（供测试与单行回填调用）。
 func (s *Server) repairDerivedRow(r derivedRow) (int, error) {
 	compactions := 0
 	var days []string
-	data, err := os.ReadFile(filepath.Join(s.BlobDir, "transcripts", r.userID, r.id+".json"))
-	if err == nil {
-		var tr transcript.UnifiedTranscript
-		if json.Unmarshal(data, &tr) == nil {
-			compactions = transcript.CompactionCount(&tr)
-			days = transcript.ActiveDays(&tr, time.Local)
-		}
+	if tr, ok := s.readTranscriptLight(r); ok {
+		compactions = transcript.CompactionCount(tr)
+		days = transcript.ActiveDays(tr, time.Local)
 	}
 	if len(days) == 0 {
 		days = transcript.InstantsDays(time.Local, r.created, r.updated)
@@ -112,4 +169,32 @@ func (s *Server) repairDerivedRow(r derivedRow) (int, error) {
 	}
 	n, _ := res.RowsAffected()
 	return int(n), nil
+}
+
+// repairAgentTimeRow 回填单行 agent 工作时长（供测试与单行回填调用）。
+func (s *Server) repairAgentTimeRow(r derivedRow) (int, error) {
+	value := "{}"
+	if tr, ok := s.readTranscriptLight(r); ok {
+		value = transcript.AgentTimeJSON(tr, time.Local)
+	}
+	res, err := s.DB.Exec(`UPDATE transcripts SET agent_time=? WHERE id=? AND sha256=?`,
+		value, r.id, r.sha)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	return int(n), nil
+}
+
+// readTranscriptLight 仅读取并解析落盘 UnifiedTranscript 的时间与消息类型，跳过大文本字段。
+func (s *Server) readTranscriptLight(r derivedRow) (*transcript.UnifiedTranscript, bool) {
+	data, err := os.ReadFile(filepath.Join(s.BlobDir, "transcripts", r.userID, r.id+".json"))
+	if err != nil {
+		return nil, false
+	}
+	tr, err := transcript.ParseLightMeta(data)
+	if err != nil {
+		return nil, false
+	}
+	return tr, true
 }

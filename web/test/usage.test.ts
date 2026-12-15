@@ -7,10 +7,13 @@ import {
   formatOnTime,
   formatRate,
   formatRatio,
+  formatWorkTime,
+  memberName,
   memberSortValue,
   parseUsageParams,
   sameTarget,
   sortMembers,
+  sortMembersByName,
   usageQuery,
 } from "../src/lib/usage";
 import type { UsageMember } from "../src/types";
@@ -59,6 +62,54 @@ test("网址参数：缺省值随角色，非法值退回缺省，查询串与�
   expect(usageQuery({ scope: "project", project: "p 1", days: 7 })).toBe(
     "scope=project&days=7&project=p+1",
   );
+});
+
+test("按人筛选：只有管理范围认 user，「我的」里写了也丢掉；查询串带上 user", () => {
+  // 管理范围：网址里写了 user 就筛这个人。
+  expect(parseUsageParams("scope=team&user=u1", true)).toMatchObject({ scope: "team", user: "u1" });
+  expect(parseUsageParams("scope=project&project=p1&user=u 1", false)).toMatchObject({
+    scope: "project",
+    user: "u 1",
+  });
+  // 没写就不设这个键。
+  expect(parseUsageParams("scope=team", true).user).toBeUndefined();
+  // 「我的」恒为本人：普通成员写了 team + user 退回「我的」，显式的「我的」同理；user 一并丢掉。
+  expect(parseUsageParams("scope=team&user=u1", false).scope).toBe("me");
+  expect(parseUsageParams("scope=team&user=u1", false).user).toBeUndefined();
+  expect(parseUsageParams("scope=me&user=u1", true).user).toBeUndefined();
+  // 查询串：user 排在最后。
+  expect(usageQuery({ scope: "team", days: 7, user: "u1" })).toBe("scope=team&days=7&user=u1");
+});
+
+test("成员下拉：显示名与按名排序", () => {
+  const named = (username: string, displayName: string) =>
+    member(username, { user: { id: username, username, displayName } });
+  const anon = member("carl"); // 没有显示名
+  expect(memberName(named("zhang", "张三"))).toBe("张三");
+  expect(memberName(anon)).toBe("carl");
+  // 按显示名排；没有显示名的拿用户名参与。名字只用拉丁字母：汉字的先后随浏览器的语言变，不在这里断言。
+  expect(sortMembersByName([named("u1", "Bob"), anon, named("u2", "Alice")]).map(memberName)).toEqual([
+    "Alice",
+    "Bob",
+    "carl",
+  ]);
+  // 显示名相同的按用户名。
+  const zhang = named("zhang", "同名");
+  const li = named("li", "同名");
+  expect(sortMembersByName([zhang, li]).map((r) => r.user.username)).toEqual(["li", "zhang"]);
+  // 不改原数组。
+  expect([zhang, li].map((r) => r.user.username)).toEqual(["zhang", "li"]);
+});
+
+test("工作时长：小时、分钟、不足一分钟、零", () => {
+  const minute = 60_000;
+  const hour = 60 * minute;
+  expect(formatWorkTime(0)).toBe("0");
+  expect(formatWorkTime(30_000)).toBe("不到 1 分钟");
+  expect(formatWorkTime(42 * minute)).toBe("42 分钟");
+  expect(formatWorkTime(59.9 * minute)).toBe("59 分钟"); // 不满一小时不进位成「60 分钟」
+  expect(formatWorkTime(3.25 * hour)).toBe("3.3 小时");
+  expect(formatWorkTime(hour)).toBe("1.0 小时");
 });
 
 test("成员表排序：按列升降，空比率排在最后，并列按用户名", () => {

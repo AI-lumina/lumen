@@ -5,6 +5,8 @@ import (
 	"errors"
 	"math"
 	"sort"
+	"strconv"
+	"strings"
 	"time"
 
 	"lumen/internal/task"
@@ -34,7 +36,7 @@ type UsageMember struct {
 type UsageMembers struct {
 	Total  int           `json:"total"`  // 成员表的行数
 	Active int           `json:"active"` // ActiveDays ≥ 1 的行数
-	Rows   []UsageMember `json:"rows"`
+	Rows   []UsageMember `json:"rows"`   // 范围内的全部成员，不跟着按人筛选走（见 UsageScope.Member）
 }
 
 type UsageTaskSummary struct {
@@ -47,9 +49,11 @@ type UsageTaskSummary struct {
 }
 
 type UsageTrendBucket struct {
-	Label    string `json:"label"`  // 按日 MM-DD；按周是周一的 MM-DD
-	Active   int64  `json:"active"` // 管理范围：桶内活跃成员数；me：桶内活跃天数
-	Sessions int64  `json:"sessions"`
+	Label          string `json:"label"`          // 按日 MM-DD；按周是周一的 MM-DD
+	Active         int64  `json:"active"`         // 管理范围：桶内活跃成员数；只看一个人（me 或按人筛选）：桶内活跃天数
+	Sessions       int64  `json:"sessions"`       // 桶内开始的会话数
+	ActiveSessions int64  `json:"activeSessions"` // 桶内有活动的会话数：之前开的、桶里还在用的也算
+	WorkMs         int64  `json:"workMs"`         // 桶内的 agent 工作时长，毫秒
 }
 
 type UsageTrend struct {
@@ -116,6 +120,7 @@ type UsageScope struct {
 	Kind      string // me | team | project
 	ProjectID string // 仅 project
 	UserID    string // 调用者
+	Member    string // 按人筛选（仅 team | project）：只看这个成员的数字；空 = 范围内全部人。me 恒为本人
 }
 
 // ResolveUsageScope 判定调用者能不能选这个范围：
@@ -159,17 +164,43 @@ func (d *DB) ResolveUsageScope(userID, scope, projectID string) (*UsageScope, er
 	return nil, ErrNotFound
 }
 
+// WithMember 在管理范围上按人筛选：趋势、任务汇总、用法都只看这个成员。me 范围恒为本人，
+// 传入的 id 不认。
+func (s *UsageScope) WithMember(id string) *UsageScope {
+	if s.Kind != "me" {
+		s.Member = id
+	}
+	return s
+}
+
+// subject 是这一页的数字「属于谁」：me 是本人，管理范围按人筛选时是选定的成员；没筛选是空
+// （全部人）。非空时趋势的活跃数是活跃天数而不是人数，任务汇总只看这个人负责的任务。
+func (s *UsageScope) subject() string {
+	if s.Kind == "me" {
+		return s.UserID
+	}
+	return s.Member
+}
+
 // sessionCond 返回范围内的会话条件（别名 t）及其参数。汇总不按调用者的可见性过滤——管理范围
 // 内成员的数字是全量的；只有下钻列表和两个榜单再叠 TranscriptCanSeeSQL（设计 §5「汇总全量、
-// 下钻受限」）。me 本来就只有本人的会话，且受查看范围约束。
+// 下钻受限」）。me 本来就只有本人的会话，且受查看范围约束。按人筛选（Member）时再限定到这个成员。
 func (s *UsageScope) sessionCond() (string, []any) {
 	switch s.Kind {
 	case "me":
 		return `t.user_id = ? AND ` + TranscriptCanSeeSQL, append([]any{s.UserID}, CanSeeArgs(s.UserID)...)
 	case "project":
-		return projectFolderSQL, []any{s.ProjectID}
+		return s.byMember(projectFolderSQL, []any{s.ProjectID})
 	}
-	return `1=1`, nil
+	return s.byMember(`1=1`, nil)
+}
+
+// byMember 在管理范围的条件上叠「只看某个成员」。筛选不收紧可见性：汇总本来就不按它过滤。
+func (s *UsageScope) byMember(cond string, args []any) (string, []any) {
+	if s.Member == "" {
+		return cond, args
+	}
+	return cond + ` AND t.user_id = ?`, usageArgs(args, s.Member)
 }
 
 // taskScopeCond 返回范围内的任务条件（别名 k）：一律不含回收站，不按人筛。
@@ -184,11 +215,12 @@ func (s *UsageScope) taskScopeCond() (string, []any) {
 	return `k.deleted_at IS NULL`, nil
 }
 
-// taskOwnedCond 是「本人负责的任务」：me 的任务汇总与任务列表只看处理人是本人的（设计 §4.3）。
+// taskOwnedCond 是「某个人负责的任务」：me 是本人，管理范围按人筛选时是选定的那个成员。
+// 任务汇总与任务列表只看这些（设计 §4.3）。
 func (s *UsageScope) taskOwnedCond() (string, []any) {
 	cond, args := s.taskScopeCond()
-	if s.Kind == "me" {
-		return cond + ` AND k.assignee_id = ?`, usageArgs(args, s.UserID)
+	if who := s.subject(); who != "" {
+		return cond + ` AND k.assignee_id = ?`, usageArgs(args, who)
 	}
 	return cond, args
 }
@@ -271,13 +303,25 @@ func (d *DB) usageMemberRows(s *UsageScope) ([]UsageMember, error) {
 
 type usageSessionAgg struct {
 	sessions, prompts, tools, compacted int64
+	lengths                             [5]int64
+	toolsPerPrompt                      [4]int64
 }
 
-// usageSessionAgg 按人汇总窗口内开始的会话：条数、提问数、工具调用数、压缩 2 次及以上的条数。
-func (d *DB) usageSessionAgg(cond string, args []any, w UsageWindow) (map[string]*usageSessionAgg, error) {
+// usageSessionAggAndDist 一次扫描同时按人汇总窗口内开始的会话指标以及两个直方图档位，
+// 将原先 3 次 transcripts 表扫描合并为 1 次。
+func (d *DB) usageSessionAggAndDist(cond string, args []any, w UsageWindow) (map[string]*usageSessionAgg, error) {
 	rows, err := d.Query(`SELECT t.user_id, COUNT(*), COALESCE(SUM(t.user_msg_count),0),
 		COALESCE(SUM(t.tool_count),0),
-		COALESCE(SUM(CASE WHEN t.compaction_count >= 2 THEN 1 ELSE 0 END),0)
+		COALESCE(SUM(CASE WHEN t.compaction_count >= 2 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.message_count <= 20 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.message_count > 20 AND t.message_count <= 50 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.message_count > 50 AND t.message_count <= 100 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.message_count > 100 AND t.message_count <= 200 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.message_count > 200 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.user_msg_count > 0 AND t.tool_count = 0 THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.user_msg_count > 0 AND t.tool_count > 0 AND t.tool_count <= 2 * t.user_msg_count THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.user_msg_count > 0 AND t.tool_count > 2 * t.user_msg_count AND t.tool_count <= 10 * t.user_msg_count THEN 1 ELSE 0 END),0),
+		COALESCE(SUM(CASE WHEN t.user_msg_count > 0 AND t.tool_count > 10 * t.user_msg_count THEN 1 ELSE 0 END),0)
 		FROM transcripts t WHERE `+cond+` AND t.created_at BETWEEN ? AND ?
 		GROUP BY t.user_id`, usageArgs(args, w.From, w.To)...)
 	if err != nil {
@@ -288,7 +332,9 @@ func (d *DB) usageSessionAgg(cond string, args []any, w UsageWindow) (map[string
 	for rows.Next() {
 		var user string
 		var a usageSessionAgg
-		if err := rows.Scan(&user, &a.sessions, &a.prompts, &a.tools, &a.compacted); err != nil {
+		if err := rows.Scan(&user, &a.sessions, &a.prompts, &a.tools, &a.compacted,
+			&a.lengths[0], &a.lengths[1], &a.lengths[2], &a.lengths[3], &a.lengths[4],
+			&a.toolsPerPrompt[0], &a.toolsPerPrompt[1], &a.toolsPerPrompt[2], &a.toolsPerPrompt[3]); err != nil {
 			return nil, err
 		}
 		out[user] = &a
@@ -296,53 +342,129 @@ func (d *DB) usageSessionAgg(cond string, args []any, w UsageWindow) (map[string
 	return out, rows.Err()
 }
 
-type usageDayRow struct{ user, day string }
+// usageDailyStats 从物化日表 transcript_daily_activity 一次范围查询同时算出：
+// 1) 每个成员在窗口内的活跃天数（dayCount，不跟按人筛选走）；
+// 2) 趋势图每格的活跃数、有活动会话数、agent 工作时长（按 s.Member 筛选）。
+// 彻底取代原先 3 次对历史全表 transcripts 做 json_each 展开的扫描。
+func (d *DB) usageDailyStats(s *UsageScope, w UsageWindow, bs []usageTrendBucket, unit string) (map[string]int64, UsageTrend, error) {
+	trend := UsageTrend{Unit: unit, Buckets: make([]UsageTrendBucket, len(bs))}
+	active := make([]map[string]struct{}, len(bs))
+	seen := make([]map[string]struct{}, len(bs))
+	dayToBucket := make(map[string]int, w.Days+2)
+	for i, b := range bs {
+		trend.Buckets[i].Label = b.Label
+		active[i] = map[string]struct{}{}
+		seen[i] = map[string]struct{}{}
+		for cur := b.Start; cur.Before(b.End); cur = cur.AddDate(0, 0, 1) {
+			dayToBucket[cur.Format("2006-01-02")] = i
+		}
+	}
 
-// usageActiveDays 取「某人某天有活动」的去重清单，只含窗口内的日期。活跃天数与趋势图共用它。
-func (d *DB) usageActiveDays(cond string, args []any, fromDay, toDay string) ([]usageDayRow, error) {
-	rows, err := d.Query(`SELECT t.user_id, j.value FROM transcripts t, json_each(t.active_days) j
-		WHERE `+cond+` AND j.value >= ? AND j.value <= ?
-		GROUP BY t.user_id, j.value`, usageArgs(args, fromDay, toDay)...)
+	fromDay, toDay := usageDay(w.From), usageDay(w.To)
+	var q string
+	var args []any
+	switch s.Kind {
+	case "me":
+		q = `SELECT da.day, da.user_id, da.transcript_id, da.is_active, da.work_ms
+			FROM transcript_daily_activity da
+			JOIN transcripts t ON t.id = da.transcript_id
+			WHERE da.day >= ? AND da.day <= ? AND da.user_id = ? AND ` + TranscriptCanSeeSQL
+		args = usageArgs([]any{fromDay, toDay, s.UserID}, CanSeeArgs(s.UserID)...)
+	case "project":
+		q = `SELECT da.day, da.user_id, da.transcript_id, da.is_active, da.work_ms
+			FROM transcript_daily_activity da
+			JOIN transcripts t ON t.id = da.transcript_id
+			WHERE da.day >= ? AND da.day <= ? AND ` + projectFolderSQL
+		args = []any{fromDay, toDay, s.ProjectID}
+	default: // team：不需回表 transcripts，直接走日表索引范围扫描
+		q = `SELECT da.day, da.user_id, da.transcript_id, da.is_active, da.work_ms
+			FROM transcript_daily_activity da
+			WHERE da.day >= ? AND da.day <= ?`
+		args = []any{fromDay, toDay}
+	}
+
+	rows, err := d.Query(q, args...)
 	if err != nil {
-		return nil, err
+		return nil, trend, err
 	}
 	defer rows.Close()
-	out := []usageDayRow{}
+
+	userDays := map[string]map[string]struct{}{}
+	subject := s.subject()
 	for rows.Next() {
-		var r usageDayRow
-		if err := rows.Scan(&r.user, &r.day); err != nil {
-			return nil, err
+		var day, userID, tid string
+		var isActive int
+		var workMs int64
+		if err := rows.Scan(&day, &userID, &tid, &isActive, &workMs); err != nil {
+			return nil, trend, err
 		}
-		out = append(out, r)
+		if isActive != 0 {
+			set := userDays[userID]
+			if set == nil {
+				set = map[string]struct{}{}
+				userDays[userID] = set
+			}
+			set[day] = struct{}{}
+		}
+		if s.Member != "" && userID != s.Member {
+			continue
+		}
+		if idx, ok := dayToBucket[day]; ok {
+			if isActive != 0 {
+				if subject != "" {
+					active[idx][day] = struct{}{}
+				} else {
+					active[idx][userID] = struct{}{}
+				}
+				seen[idx][tid] = struct{}{}
+			}
+			if workMs != 0 {
+				trend.Buckets[idx].WorkMs += workMs
+			}
+		}
 	}
-	return out, rows.Err()
+	if err := rows.Err(); err != nil {
+		return nil, trend, err
+	}
+
+	dayCount := make(map[string]int64, len(userDays))
+	for u, set := range userDays {
+		dayCount[u] = int64(len(set))
+	}
+	for i := range bs {
+		trend.Buckets[i].Active = int64(len(active[i]))
+		trend.Buckets[i].ActiveSessions = int64(len(seen[i]))
+	}
+	return dayCount, trend, nil
 }
 
 // UsageOverview 算一页的汇总（设计 §4）：成员行、任务汇总、趋势、两个直方图、两个榜单。
-// 全部现算，不缓存。
+// 全部现算，不缓存。按人筛选（UsageScope.Member）时，成员行以外的每一块都只看这个成员。
 func (d *DB) UsageOverview(s *UsageScope, w UsageWindow) (*UsageOverview, error) {
 	o := &UsageOverview{Scope: s.Kind, Days: w.Days, From: w.From, To: w.To}
 	cond, args := s.sessionCond()
 
-	rows, err := d.usageMemberRows(s)
+	// 成员表每行本来就是一个人的数字，不跟着按人筛选走：页面上筛选用的成员下拉还要靠它
+	// 列出全部成员。
+	all := *s
+	all.Member = ""
+	rows, err := d.usageMemberRows(&all)
 	if err != nil {
 		return nil, err
 	}
-	agg, err := d.usageSessionAgg(cond, args, w)
+	mcond, margs := all.sessionCond()
+	agg, err := d.usageSessionAggAndDist(mcond, margs, w)
 	if err != nil {
 		return nil, err
 	}
-	days, err := d.usageActiveDays(cond, args, usageDay(w.From), usageDay(w.To))
+	bs, unit := usageTrendBuckets(w)
+	dayCount, trend, err := d.usageDailyStats(s, w, bs, unit)
 	if err != nil {
 		return nil, err
 	}
 	tasks, err := d.usageMemberTasks(s, w)
 	if err != nil {
 		return nil, err
-	}
-	dayCount := map[string]int64{}
-	for _, r := range days {
-		dayCount[r.user]++
 	}
 	for i := range rows {
 		u := rows[i].User.ID
@@ -372,20 +494,37 @@ func (d *DB) UsageOverview(s *UsageScope, w UsageWindow) (*UsageOverview, error)
 		sort.SliceStable(rows, func(i, j int) bool { return rows[i].ActiveDays > rows[j].ActiveDays })
 	}
 
-	if o.Trend, err = d.usageTrend(s, cond, args, w, days); err != nil {
+	if err := d.fillTrendStartedSessions(&trend, bs, cond, args, w); err != nil {
 		return nil, err
 	}
+	o.Trend = trend
+
 	ownedCond, ownedArgs := s.taskOwnedCond()
 	if o.Tasks, err = d.usageTaskSummary(ownedCond, ownedArgs, w); err != nil {
 		return nil, err
 	}
-	if o.Lengths, err = d.usageHistogram(usageLengthBucketSQL, cond, args, w, usageLengthLabels, ``); err != nil {
-		return nil, err
+
+	// 两个直方图直接由 usageSessionAggAndDist 的单次表扫描结果汇总，不再额外扫表。
+	o.Lengths = make([]UsageBucket, len(usageLengthLabels))
+	for i, l := range usageLengthLabels {
+		o.Lengths[i].Label = l
 	}
-	if o.ToolsPerPrompt, err = d.usageHistogram(usageToolBucketSQL, cond, args, w, usageToolLabels,
-		` AND t.user_msg_count > 0`); err != nil {
-		return nil, err
+	o.ToolsPerPrompt = make([]UsageBucket, len(usageToolLabels))
+	for i, l := range usageToolLabels {
+		o.ToolsPerPrompt[i].Label = l
 	}
+	for u, a := range agg {
+		if s.Member != "" && u != s.Member {
+			continue
+		}
+		for i := range a.lengths {
+			o.Lengths[i].Sessions += a.lengths[i]
+		}
+		for i := range a.toolsPerPrompt {
+			o.ToolsPerPrompt[i].Sessions += a.toolsPerPrompt[i]
+		}
+	}
+
 	if o.TopCompactions, err = d.usageTopSessions(s, cond, args, w, `t.compaction_count >= 1`,
 		`t.compaction_count DESC, t.created_at DESC`); err != nil {
 		return nil, err
@@ -572,96 +711,46 @@ func usageTrendBuckets(w UsageWindow) ([]usageTrendBucket, string) {
 	return out, "week"
 }
 
-// usageBucketIndex 找某个时刻落在哪一格（左闭右开）；落在窗口外返回 -1。
-func usageBucketIndex(bs []usageTrendBucket, ms int64) int {
+// fillTrendStartedSessions 按桶边界在 SQL 中直接聚合窗口内开始的会话数，仅返回 ≤len(bs) 行。
+func (d *DB) fillTrendStartedSessions(trend *UsageTrend, bs []usageTrendBucket, cond string, args []any, w UsageWindow) error {
+	if len(bs) == 0 {
+		return nil
+	}
+	var caseSQL strings.Builder
+	caseSQL.WriteString("CASE ")
+	caseArgs := make([]any, 0, len(bs)*2+len(args)+2)
 	for i, b := range bs {
-		if ms >= b.Start.UnixMilli() && ms < b.End.UnixMilli() {
-			return i
-		}
+		caseSQL.WriteString("WHEN t.created_at >= ? AND t.created_at < ? THEN ")
+		caseSQL.WriteString(strconv.Itoa(i))
+		caseSQL.WriteByte(' ')
+		caseArgs = append(caseArgs, b.Start.UnixMilli(), b.End.UnixMilli())
 	}
-	return -1
-}
+	caseSQL.WriteString("ELSE -1 END")
+	caseArgs = append(caseArgs, args...)
+	caseArgs = append(caseArgs, w.From, w.To)
 
-// usageTrend 算趋势：每格的活跃数（管理范围是活跃成员数，me 是活跃天数）与窗口内开始的会话数。
-// days 是 usageActiveDays 的结果（窗口内全部「人 × 日」）。
-func (d *DB) usageTrend(s *UsageScope, cond string, args []any, w UsageWindow, days []usageDayRow) (UsageTrend, error) {
-	bs, unit := usageTrendBuckets(w)
-	t := UsageTrend{Unit: unit, Buckets: make([]UsageTrendBucket, len(bs))}
-	active := make([]map[string]struct{}, len(bs))
-	for i, b := range bs {
-		t.Buckets[i].Label = b.Label
-		active[i] = map[string]struct{}{}
-	}
-	for _, r := range days {
-		day, err := time.ParseInLocation("2006-01-02", r.day, time.Local)
-		if err != nil {
-			continue
-		}
-		if idx := usageBucketIndex(bs, day.UnixMilli()); idx >= 0 {
-			if s.Kind == "me" {
-				active[idx][r.day] = struct{}{}
-			} else {
-				active[idx][r.user] = struct{}{}
-			}
-		}
-	}
-	for i := range active {
-		t.Buckets[i].Active = int64(len(active[i]))
-	}
-
-	rows, err := d.Query(`SELECT t.created_at FROM transcripts t
-		WHERE `+cond+` AND t.created_at BETWEEN ? AND ?`, usageArgs(args, w.From, w.To)...)
+	rows, err := d.Query(`SELECT `+caseSQL.String()+` AS b, COUNT(*) FROM transcripts t
+		WHERE `+cond+` AND t.created_at BETWEEN ? AND ? GROUP BY b`, caseArgs...)
 	if err != nil {
-		return t, err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var ms int64
-		if err := rows.Scan(&ms); err != nil {
-			return t, err
-		}
-		if idx := usageBucketIndex(bs, ms); idx >= 0 {
-			t.Buckets[idx].Sessions++
-		}
-	}
-	return t, rows.Err()
-}
-
-const usageLengthBucketSQL = `CASE WHEN t.message_count <= 20 THEN 0 WHEN t.message_count <= 50 THEN 1
-	WHEN t.message_count <= 100 THEN 2 WHEN t.message_count <= 200 THEN 3 ELSE 4 END`
-
-const usageToolBucketSQL = `CASE WHEN t.tool_count = 0 THEN 0 WHEN t.tool_count <= 2 * t.user_msg_count THEN 1
-	WHEN t.tool_count <= 10 * t.user_msg_count THEN 2 ELSE 3 END`
-
-var (
-	usageLengthLabels = []string{"≤20", "21–50", "51–100", "101–200", ">200"}
-	usageToolLabels   = []string{"0", "0–2", "2–10", ">10"}
-)
-
-// usageHistogram 数窗口内开始的会话落在各档的数量。桶号从 0 起连续，空档也占位。
-func (d *DB) usageHistogram(bucket, cond string, args []any, w UsageWindow, labels []string, extra string) ([]UsageBucket, error) {
-	out := make([]UsageBucket, len(labels))
-	for i, l := range labels {
-		out[i].Label = l
-	}
-	rows, err := d.Query(`SELECT `+bucket+` AS b, COUNT(*) FROM transcripts t
-		WHERE `+cond+` AND t.created_at BETWEEN ? AND ?`+extra+` GROUP BY b`,
-		usageArgs(args, w.From, w.To)...)
-	if err != nil {
-		return nil, err
+		return err
 	}
 	defer rows.Close()
 	for rows.Next() {
 		var b, n int64
 		if err := rows.Scan(&b, &n); err != nil {
-			return nil, err
+			return err
 		}
-		if b >= 0 && b < int64(len(out)) {
-			out[b].Sessions = n
+		if b >= 0 && int(b) < len(trend.Buckets) {
+			trend.Buckets[b].Sessions = n
 		}
 	}
-	return out, rows.Err()
+	return rows.Err()
 }
+
+var (
+	usageLengthLabels = []string{"≤20", "21–50", "51–100", "101–200", ">200"}
+	usageToolLabels   = []string{"0", "0–2", "2–10", ">10"}
+)
 
 const usageSessionCols = `t.id, t.transcript_id, t.source, t.model, t.cwd, u.username,
 	t.created_at, t.updated_at, t.message_count, t.tool_count, t.user_msg_count,
