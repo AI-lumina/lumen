@@ -220,14 +220,9 @@ export interface CatalogEntry {
   contentSha: string;
   validName: boolean; // 名字能否用于分享
   nameClash: boolean; // 某台设备上另有同名而不同内容的条目
-  description?: string; // skill
-  size?: number; // skill，字节
-  fileCount?: number; // skill
-  transport?: string; // mcp：stdio | http | sse
-  command?: string; // mcp：可执行文件名
-  secrets?: string[]; // mcp：需要录入的密钥槽名
-  hasLeftover?: boolean; // mcp：有像密钥、却无法自动变成槽的值
-  localOnly?: boolean; // mcp：仅本机可用（回环地址，或命令是绝对路径）
+  description?: string;
+  size?: number; // 字节
+  fileCount?: number;
   problem?: string; // 进不了清单的原因（目录里有链接、超过体积上限……）；此时没有内容指纹
   devices: CatalogDeviceRef[];
 }
@@ -236,7 +231,6 @@ export interface CatalogEntry {
 export interface CatalogView {
   devices: Device[];
   skills: CatalogEntry[];
-  mcps: CatalogEntry[];
 }
 
 // GET /api/shares 的行（db.ShareRow 的 JSON 投影；ListSharesForUser 按
@@ -244,7 +238,7 @@ export interface CatalogView {
 // 「我的」tab 的已发布判断共用。
 export interface ShareRow {
   id: string;
-  kind: "skill" | "mcp";
+  kind: "skill"; // MCP 分享已移除；旧服务端可能仍返回别的值，按不存在处理
   name: string;
   ownerUsername: string;
   visibility: string;
@@ -255,16 +249,14 @@ export interface ShareRow {
 }
 
 // GET /api/shares/drafts 的行（db.DraftListRow 的 JSON 投影）。资源库
-// 「我的」tab 的草稿确认卡用；S3 的导入预览可复用 definition/secrets。
+// 「我的」tab 的草稿确认卡用。
 export interface DraftRow {
   id: string;
   shareId: string; // 空串 = 新分享的草稿
-  kind: "skill" | "mcp";
+  kind: "skill";
   name: string;
   deviceId: string;
   state: "pending" | "ready" | "failed";
-  definition?: string; // 打包时的定义原文（JSON 串），完整预览渲染在 S3
-  secrets?: string; // JSON 数组串：MCP 是槽名清单
   error?: string;
 }
 
@@ -288,9 +280,9 @@ export interface DeviceJobStatus {
 }
 
 // 一个分享版本的完整定义（GET /api/shares/{kind}/{id}/versions/{v}），
-// 导入确认框的数据源：MCP 展示 command/args/url 与密钥槽；skill 另取 preview。
+// 导入确认框先探一次可读性；正文展示走 preview 的 SKILL.md。
 export interface ShareVersion {
-  kind: "skill" | "mcp";
+  kind: "skill"; // MCP 分享已移除
   name: string;
   version: number;
   contentSha: string;
@@ -298,7 +290,6 @@ export interface ShareVersion {
   definition: string;
   secrets: string[];
   size: number;
-  localOnly?: boolean; // mcp：仅本机可用；导入确认框据此提醒
 }
 
 // ---- 协作：项目与任务（internal/task/types.go；协作设计 2026-12-03 §5.2/§12.6）----

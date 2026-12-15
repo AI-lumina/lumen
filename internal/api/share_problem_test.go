@@ -20,7 +20,6 @@ func TestCatalogProblemItems(t *testing.T) {
 	}
 	if err := putCatalogBody(t, tsrv.URL, env.userToken, share.CatalogReport{
 		Skills: []share.CatalogItem{bad},
-		MCPs:   []share.CatalogItem{},
 	}); err != nil {
 		t.Fatalf("带着问题的条目应被接受：%v", err)
 	}

@@ -1,5 +1,5 @@
 // Package library 是客户端的分享循环（设计文档 docs/superpowers/specs/
-// 2026-11-27-lumen-share-design.md §7.1、§7.2、§7.5）：扫描本机的 skill 与 MCP，
+// 2026-11-27-lumen-share-design.md §7.1、§7.2、§7.5）：扫描本机的 skill，
 // 把清单上报给服务端，并取回服务端的指令。
 //
 // 它跑在 watcher 进程的独立 goroutine 里。任何失败只写日志，不向上冒泡，
@@ -139,16 +139,15 @@ func (s *Syncer) Tick(ctx context.Context) {
 	s.wrapUp(ctx, agents, revoked)
 }
 
-// wrapUp 是一轮的收尾：撤回标记 → 槽已录齐的重试 → 安装状态全量上报 → 清单
-// 有变化才上报（§7.1 第 2 步）。前三步不依赖清单上报，关掉清单的设备也要装
-// 与卸。返回 false 表示这一轮在这里失败（清单上报被跳过，下一轮重来）。
+// wrapUp 是一轮的收尾：撤回标记 → 安装状态全量上报 → 清单有变化才上报
+// （§7.1 第 2 步）。前两步不依赖清单上报，关掉清单的设备也要装与卸。
+// 返回 false 表示这一轮在这里失败（清单上报被跳过，下一轮重来）。
 func (s *Syncer) wrapUp(ctx context.Context, agents []string, revoked []share.ShareRef) bool {
 	ctx, cancel := context.WithTimeout(ctx, tickTimeout)
 	defer cancel()
 	catalogOn := s.catalogEnabled()
 	if s.cfg.Ledger != nil {
 		s.handleRevoked(revoked)
-		s.retryNeedsSecret(ctx)
 		s.reportInstalls(ctx)
 	}
 	if !catalogOn {

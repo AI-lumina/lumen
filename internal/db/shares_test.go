@@ -3,6 +3,7 @@ package db
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"path/filepath"
 	"reflect"
 	"testing"
@@ -58,8 +59,68 @@ func TestShareMigrationCreatesTables(t *testing.T) {
 		}
 	}
 	var version int
-	if err := d.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 13 {
-		t.Errorf("schema 版本 = %d, %v；want 13", version, err)
+	if err := d.QueryRow(`SELECT MAX(version) FROM schema_migrations`).Scan(&version); err != nil || version != 14 {
+		t.Errorf("schema 版本 = %d, %v；want 14", version, err)
+	}
+}
+
+// 迁移 0014 把分享流里的 MCP 历史数据整表清掉：jobs → versions → installs → drafts
+// → shares → catalog 按依赖顺序删，skill 数据原样保留。
+func TestMigration0014PurgesMCPShares(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+	if _, err := d.UpsertDevice(alice.ID, "hash-a", DeviceUpsert{Name: "pc-1", Platform: "windows"}); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UnixMilli()
+	later := now + 86_400_000
+	devID := d.deviceIDBySessionForTest(t, "hash-a")
+	seed := []string{
+		fmt.Sprintf(`INSERT INTO shares (id, kind, owner_id, name, visibility, shared, current_version, created_at, updated_at)
+		 VALUES ('s-skill','skill','%s','demo','team',1,1,%d,%d)`, alice.ID, now, now),
+		fmt.Sprintf(`INSERT INTO shares (id, kind, owner_id, name, visibility, shared, current_version, created_at, updated_at)
+		 VALUES ('s-mcp','mcp','%s','github','team',1,1,%d,%d)`, alice.ID, now, now),
+		fmt.Sprintf(`INSERT INTO share_versions (share_id, version, content_sha, archive_sha, definition, secrets, size, created_at)
+		 VALUES ('s-skill',1,'sha-demo',NULL,'{}','[]',10,%d),('s-mcp',1,'sha-mcp',NULL,'{}','[]',10,%d)`, now, now),
+		fmt.Sprintf(`INSERT INTO device_catalog (device_id, kind, item_key, name, content_sha, meta, updated_at)
+		 VALUES ('%s','skill','/demo','demo','sha-demo','{}',%d),('%s','mcp','claude/github','github','sha-mcp','{}',%d)`, devID, now, devID, now),
+		fmt.Sprintf(`INSERT INTO drafts (id, owner_id, share_id, kind, name, device_id, item_key, state, created_at, expires_at)
+		 VALUES ('d-mcp','%s',NULL,'mcp','github','%s','claude/github','pending',%d,%d)`, alice.ID, devID, now, later),
+		fmt.Sprintf(`INSERT INTO jobs (id, device_id, user_id, share_id, draft_id, kind, version, reason, state, created_by, created_at, expires_at)
+		 VALUES ('j-install','%s','%s','s-mcp',NULL,'install',1,'','pending','%s',%d,%d),
+				('j-prepare','%s','%s','s-skill','d-mcp','prepare',0,'','pending','%s',%d,%d)`, devID, alice.ID, alice.ID, now, later, devID, alice.ID, alice.ID, now, later),
+		fmt.Sprintf(`INSERT INTO device_installs (device_id, share_id, version, state, agents, detail, updated_at)
+		 VALUES ('%s','s-mcp',1,'ok','[]','',%d)`, devID, now),
+	}
+	for _, q := range seed {
+		if _, err := d.Exec(q); err != nil {
+			t.Fatalf("seed: %v", err)
+		}
+	}
+	body, err := migrationsFS.ReadFile("migrations/0014_drop_mcp_shares.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(string(body)); err != nil {
+		t.Fatalf("重放 0014：%v", err)
+	}
+	var n int
+	for _, q := range []string{
+		"SELECT COUNT(*) FROM shares WHERE kind='mcp'",
+		"SELECT COUNT(*) FROM drafts WHERE kind='mcp'",
+		"SELECT COUNT(*) FROM device_catalog WHERE kind='mcp'",
+		"SELECT COUNT(*) FROM jobs",
+		"SELECT COUNT(*) FROM device_installs",
+	} {
+		if err := d.QueryRow(q).Scan(&n); err != nil || n != 0 {
+			t.Errorf("%s：剩 %d，%v", q, n, err)
+		}
+	}
+	if err := d.QueryRow("SELECT COUNT(*) FROM shares WHERE kind='skill'").Scan(&n); err != nil || n != 1 {
+		t.Errorf("skill 分享不该被清：%d, %v", n, err)
+	}
+	if err := d.QueryRow("SELECT COUNT(*) FROM device_catalog WHERE kind='skill'").Scan(&n); err != nil || n != 1 {
+		t.Errorf("skill catalog 不该被清：%d, %v", n, err)
 	}
 }
 
@@ -467,4 +528,14 @@ func TestHasPendingJob(t *testing.T) {
 	if pending, err := d.HasPendingJob(devID); err != nil || pending {
 		t.Fatalf("回报之后 = %v, %v", pending, err)
 	}
+}
+
+// deviceIDBySessionForTest 按 session_hash 取设备 id（迁移测试种子用）。
+func (d *DB) deviceIDBySessionForTest(t *testing.T, sessionHash string) string {
+	t.Helper()
+	var id string
+	if err := d.QueryRow(`SELECT id FROM devices WHERE session_hash=?`, sessionHash).Scan(&id); err != nil {
+		t.Fatalf("device by session %s: %v", sessionHash, err)
+	}
+	return id
 }

@@ -1,7 +1,6 @@
-// MCP 密钥槽值（主设计 §7.8）：OS keyring service "lumen"，键名
-// secret:<shareID>:<槽名>，与 token 的 user=host 键互不冲突。keyring 取不到
-// 时查进程环境变量 LUMEN_SECRET_<槽名>（CI 与无 keyring 环境的兜底）。
-// 卸载保留已录值；lumen secret rm 走 DeleteSecret。
+// MCP 密钥槽值：OS keyring service "lumen"，键名 secret:<shareID>:<槽名>。
+// keyring 取不到时查进程环境变量 LUMEN_SECRET_<槽名>（CI 与无 keyring 环境的
+// 兜底；团队仓库对账的 mcp/*.yaml 就是走这条路）。卸载保留已录值。
 package client
 
 import (
@@ -24,8 +23,8 @@ func SecretEnvName(slot string) string {
 // 据此把安装记成 needs_secret。keyring 取不到条目（KeyringStore.Load 把
 // go-keyring 的 ErrNotFound 映射成 ErrNoToken）与 keyring 服务整体不可用都落
 // 环境变量：前者是常规路径；后者静默兜底——本包没有 logger，取值路径也不该
-// 因 keyring 故障而报错（缺值最终以 needs_secret 状态显形，录入时的
-// SaveSecret 会把 keyring 故障如实上抛），不在安装循环里吞掉整轮 tick。
+// 因 keyring 故障而报错（缺值最终以 needs_secret 状态显形），不在安装循环里
+// 吞掉整轮 tick。
 func LoadSecret(shareID, slot string) (string, error) {
 	if v, err := (KeyringStore{}).Load(SecretKeyringName(shareID, slot)); err == nil && v != "" {
 		return v, nil
@@ -34,14 +33,4 @@ func LoadSecret(shareID, slot string) (string, error) {
 		return v, nil
 	}
 	return "", nil
-}
-
-// SaveSecret 存槽值进 keyring。
-func SaveSecret(shareID, slot, value string) error {
-	return (KeyringStore{}).Save(SecretKeyringName(shareID, slot), value)
-}
-
-// DeleteSecret 删槽值。不存在不报错（KeyringStore.Delete 幂等）。
-func DeleteSecret(shareID, slot string) error {
-	return (KeyringStore{}).Delete(SecretKeyringName(shareID, slot))
 }

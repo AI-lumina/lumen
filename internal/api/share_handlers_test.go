@@ -6,7 +6,6 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"reflect"
 	"strings"
 	"testing"
 
@@ -191,12 +190,7 @@ func TestDeviceCatalogAndShareCatalog(t *testing.T) {
 				Description: "演示", Size: 120, FileCount: 2},
 			{Key: "/home/alice/.agents/skills/中文 名", Name: "中文 名", ContentSHA: "sha-bad", Agents: bothAgents()},
 		},
-		MCPs: []share.CatalogItem{
-			{Key: "claude/github", Name: "github", ContentSHA: "sha-github", Agents: []string{"claude"},
-				Transport: "stdio", Command: "npx", Secrets: []string{"GITHUB_TOKEN"}},
-		},
 	}
-	// pc1 与 pc2 上有同一个 demo 和同一个 MCP；pc2 上多一个别的 skill。
 	if code, body := jsonRequest(t, ts, http.MethodPut, "Bearer "+aliceTok, "/api/device/catalog", report); code != 200 {
 		t.Fatalf("put catalog: %d %s", code, body)
 	}
@@ -204,7 +198,6 @@ func TestDeviceCatalogAndShareCatalog(t *testing.T) {
 		share.CatalogReport{
 			Skills: []share.CatalogItem{{Key: "/pc2/demo", Name: "demo", ContentSHA: "sha-demo", Agents: bothAgents()},
 				{Key: "/pc2/only-here", Name: "only-here", ContentSHA: "sha-only", Agents: bothAgents()}},
-			MCPs: []share.CatalogItem{{Key: "codex/github", Name: "github", ContentSHA: "sha-github", Agents: []string{"codex"}, Transport: "stdio", Command: "npx", Secrets: []string{"GITHUB_TOKEN"}}},
 		}); code != 200 {
 		t.Fatalf("put catalog pc2: %d %s", code, body)
 	}
@@ -214,7 +207,7 @@ func TestDeviceCatalogAndShareCatalog(t *testing.T) {
 	}
 
 	view := decode[catalogView](t, mustGet(t, ts, "Bearer "+aliceTok, "/api/shares/catalog"))
-	if len(view.Devices) != 2 || len(view.Skills) != 3 || len(view.MCPs) != 1 {
+	if len(view.Devices) != 2 || len(view.Skills) != 3 {
 		t.Fatalf("视图 = %+v", view)
 	}
 	for _, dev := range view.Devices {
@@ -232,11 +225,6 @@ func TestDeviceCatalogAndShareCatalog(t *testing.T) {
 	}
 	if bad := skills["中文 名"]; bad.ValidName || len(bad.Devices) != 1 || bad.Devices[0].DeviceID != pc1 {
 		t.Errorf("名字不合格的条目 = %+v", bad)
-	}
-	// MCP 归并成一个，槽名带出来。
-	if github := view.MCPs[0]; github.Name != "github" || github.Transport != "stdio" || github.Command != "npx" ||
-		len(github.Devices) != 2 || !reflect.DeepEqual(github.Secrets, []string{"GITHUB_TOKEN"}) {
-		t.Errorf("github = %+v", github)
 	}
 	// bob 只看得到自己的。
 	bobView := decode[catalogView](t, mustGet(t, ts, "Bearer "+bobTok, "/api/shares/catalog"))
@@ -266,8 +254,8 @@ func TestDeviceCatalogAndShareCatalog(t *testing.T) {
 		}}); code != 400 {
 		t.Errorf("重复 Key = %d，want 400", code)
 	}
-	if view := decode[catalogView](t, mustGet(t, ts, "Bearer "+aliceTok, "/api/shares/catalog")); len(view.Skills) != 3 || len(view.MCPs) != 1 {
-		t.Errorf("被拒的报告改动了对侧清单：skills=%d mcps=%d", len(view.Skills), len(view.MCPs))
+	if view := decode[catalogView](t, mustGet(t, ts, "Bearer "+aliceTok, "/api/shares/catalog")); len(view.Skills) != 3 {
+		t.Errorf("被拒的报告改动了对侧清单：skills=%d", len(view.Skills))
 	}
 
 	// 再次上报是整体替换：pc1 的清单清空，剩下的都只在 pc2 上。
@@ -275,10 +263,10 @@ func TestDeviceCatalogAndShareCatalog(t *testing.T) {
 		t.Fatal("put empty catalog failed")
 	}
 	view = decode[catalogView](t, mustGet(t, ts, "Bearer "+aliceTok, "/api/shares/catalog"))
-	if len(view.Skills) != 2 || len(view.MCPs) != 1 {
+	if len(view.Skills) != 2 {
 		t.Fatalf("整体替换后 = %+v", view)
 	}
-	for _, e := range append(view.Skills, view.MCPs...) {
+	for _, e := range view.Skills {
 		if len(e.Devices) != 1 || e.Devices[0].DeviceID != pc2 {
 			t.Errorf("%s 整体替换后还在别的设备上：%+v", e.Name, e.Devices)
 		}

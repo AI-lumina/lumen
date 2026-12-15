@@ -35,7 +35,6 @@ func TestPublishSameNameNeedsConfirm(t *testing.T) {
 			{Key: "C:\\u\\skills2\\demo", Name: "demo", ContentSHA: other.ContentSHA(),
 				Agents: []string{"claude"}, Description: "d", Size: 7, FileCount: 1},
 		},
-		MCPs: []share.CatalogItem{},
 	}
 	if err := putCatalogBody(t, tsrv.URL, env.userToken, rep); err != nil {
 		t.Fatal(err)

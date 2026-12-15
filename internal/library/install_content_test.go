@@ -2,6 +2,7 @@ package library
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -121,6 +122,95 @@ func TestInstallMCPFromContentEquivalence(t *testing.T) {
 	rec, _ := f.s.cfg.Ledger.Get("git/github.com/o/r/bytemcp")
 	if rec == nil || rec.State != "ok" || rec.EntrySHA == "" || rec.Version != 1 {
 		t.Fatalf("rec = %+v", rec)
+	}
+	// 记账存的是槽引用版定义，明文只进 agent 配置（不存明文裁决）
+	if rec.EntrySlots == "" || !strings.Contains(rec.EntrySlots, "{{lumen-secret:DEMO_K}}") {
+		t.Fatalf("entry slots = %s", rec.EntrySlots)
+	}
+	if strings.Contains(rec.EntrySlots, "plain-value") {
+		t.Fatal("plaintext leaked into ledger")
+	}
+}
+
+// contentMCPVersion 构造一个 MCP 版本定义（InstallMCPFromContent 的输入）。
+func contentMCPVersion(name, transport string, ver int) *share.ShareVersion {
+	var d []byte
+	secrets := []string{}
+	if transport == share.TransportSSE {
+		d, _ = json.Marshal(map[string]any{"name": name, "transport": transport,
+			"url": "https://mcp.example/s"})
+	} else {
+		d, _ = json.Marshal(map[string]any{"name": name, "transport": transport,
+			"command": "npx", "args": []string{"-y", "srv"},
+			"env": map[string]string{"DEMO_K": "{{lumen-secret:DEMO_K}}"}})
+		secrets = []string{"DEMO_K"}
+	}
+	return &share.ShareVersion{Kind: share.KindMCP, Name: name, Version: ver,
+		ContentSHA: "m" + fmt.Sprint(ver), Definition: string(d), Secrets: secrets}
+}
+
+// 同名条目是用户自己的 → 该 agent 跳过、其余照装（部分成功），用户条目原样。
+func TestInstallMCPFromContentConflictPreservesForeign(t *testing.T) {
+	ver := contentMCPVersion("bytemcp", share.TransportStdio, 1)
+	f := newInstallFixture(t, http.NewServeMux())
+	if err := os.WriteFile(filepath.Join(f.agents.CodexDir, "config.toml"),
+		[]byte("# my config\n\n[mcp_servers.bytemcp]\ncommand = \"other\"\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
+	status, detail, err := f.s.InstallMCPFromContent("git/github.com/o/r/bytemcp", ver)
+	if err != nil || status != "partial" {
+		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
+	}
+	if !strings.Contains(detail, "codex/bytemcp") {
+		t.Fatalf("detail = %s", detail)
+	}
+	b, err := os.ReadFile(filepath.Join(f.agents.CodexDir, "config.toml"))
+	if err != nil || string(b) != "# my config\n\n[mcp_servers.bytemcp]\ncommand = \"other\"\n" {
+		t.Fatalf("foreign entry disturbed:\n%s err=%v", b, err)
+	}
+	rec, _ := f.s.cfg.Ledger.Get("git/github.com/o/r/bytemcp")
+	if rec == nil || rec.State != "partial" || len(rec.Agents) != 1 || rec.Agents[0] != "claude" {
+		t.Fatalf("rec = %+v", rec)
+	}
+}
+
+// SSE 无密钥槽 → 直接装；codex 不支持 sse 被跳过；只有 codex 的机器 → unsupported。
+func TestInstallMCPFromContentSSESkipsCodex(t *testing.T) {
+	ver := contentMCPVersion("bytemcp", share.TransportSSE, 1)
+	f := newInstallFixture(t, http.NewServeMux())
+	status, detail, err := f.s.InstallMCPFromContent("git/github.com/o/r/bytemcp", ver)
+	if err != nil || status != "ok" {
+		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
+	}
+	if !strings.Contains(detail, "codex") || !strings.Contains(detail, "跳过") {
+		t.Fatalf("detail = %s", detail)
+	}
+	cb, err := os.ReadFile(f.agents.ClaudeJSON)
+	if err != nil || !strings.Contains(string(cb), `"type":"sse"`) || !strings.Contains(string(cb), "https://mcp.example/s") {
+		t.Fatalf("claude.json = %s err=%v", cb, err)
+	}
+	if b, err := os.ReadFile(filepath.Join(f.agents.CodexDir, "config.toml")); err == nil && strings.Contains(string(b), "bytemcp") {
+		t.Fatalf("codex should be skipped: %s", b)
+	}
+
+	// 只有 codex 的机器 → unsupported
+	home := t.TempDir()
+	agents2 := agentcfg.Config{CodexDir: filepath.Join(home, "codex"),
+		ClaudeDir: filepath.Join(home, "claude")}
+	if err := os.MkdirAll(agents2.CodexDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	ledger2, err := OpenLedger(filepath.Join(t.TempDir(), "s.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer ledger2.Close()
+	s2 := New(Config{ServerURL: "http://127.0.0.1:1", Token: "t", Agents: agents2,
+		LibraryDir: filepath.Join(t.TempDir(), "lib"), Ledger: ledger2, Quiet: true})
+	status, _, err = s2.InstallMCPFromContent("git/x/sse", ver)
+	if err != nil || status != "unsupported" {
+		t.Fatalf("status=%s err=%v", status, err)
 	}
 }
 

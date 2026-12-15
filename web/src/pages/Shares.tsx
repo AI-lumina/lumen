@@ -1,10 +1,11 @@
 // /shares 资源库：我的 / 共享 / 设备 三个 tab（S2「发布」，本地 state 切换 tab）。
 //
-// 「我的」= 各台设备上报的 skill 与 MCP 清单（跨设备归并视图）+ 分享开关：
+// 「我的」= 各台设备上报的 skill 清单（跨设备归并视图）+ 分享开关：
 // 开启分享只是给设备下发 prepare 指令，设备打包完成后生成草稿，用户在草稿
 // 确认卡里选可见性发布或放弃；全程默认不分享。「共享」= 我可见的
-// 全部分享（@发布者 + 导入：设备下拉、完整定义确认、3s 轮询、状态徽标）。「设备」=
-// 只读展示；S1 的改名 / 移除操作按钮暂缺，S3 随安装功能一起恢复。
+// 全部分享（@发布者 + 导入：设备下拉、SKILL.md 预览、3s 轮询、状态徽标）。
+// 「设备」= 展示 + 删除登记（两步确认，级联清该设备的清单 / 安装状态 / 指令）；
+// 改名暂缺。
 //
 // 数据源（internal/api/share_handlers.go）：GET /api/shares/catalog（归并清单）、
 // GET /api/shares/drafts（草稿确认卡）、GET /api/shares、GET /api/devices。
@@ -16,7 +17,6 @@ import { api, apiPost, ApiError, fetchMe } from "../api";
 import { formatRelativeTime } from "../lib/format";
 import {
   AGENT_LABEL,
-  TRANSPORT_LABEL,
   catalogAction,
   clashWhere,
   describeShareError,
@@ -33,12 +33,13 @@ import type {
   ShareVersion,
 } from "../types";
 import TopNav from "../components/TopNav";
+import ConfirmButton from "../components/ConfirmButton";
 
 type Tab = "mine" | "shared" | "devices";
 
-// 归并清单里的一行：kind 来自它在 skills / mcps 哪个数组。
+// 归并清单里的一行：资源库只有 skill 一种条目（MCP 分享已移除）。
 interface CatalogRow {
-  kind: "skill" | "mcp";
+  kind: "skill";
   entry: CatalogEntry;
 }
 
@@ -70,14 +71,8 @@ const BADGE_CLASS: Record<string, string> = {
 
 function KindBadge({ kind }: { kind: string }) {
   return (
-    <span
-      className={`shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-medium ${
-        kind === "skill"
-          ? "border-sky-800 bg-sky-950/60 text-sky-300"
-          : "border-amber-800 bg-amber-950/60 text-amber-300"
-      }`}
-    >
-      {kind === "skill" ? "Skill" : "MCP"}
+    <span className="shrink-0 rounded border border-sky-800 bg-sky-950/60 px-1.5 py-0.5 text-[10px] font-medium text-sky-300">
+      {kind === "skill" ? "Skill" : kind}
     </span>
   );
 }
@@ -110,17 +105,6 @@ function TabButton({
 function describeActionError(err: unknown): string {
   if (err instanceof ApiError) return describeShareError(err.code);
   return err instanceof Error ? err.message : "操作失败";
-}
-
-// secrets 落库是 JSON 数组串；解析失败原样兜底成单元素，不让确认卡崩掉。
-function parseSecrets(s: string | undefined): string[] {
-  if (!s) return [];
-  try {
-    const v: unknown = JSON.parse(s);
-    return Array.isArray(v) ? v.map(String) : [s];
-  } catch {
-    return [s];
-  }
 }
 
 // DraftCard 是单条草稿：打包中只展示，失败给出原因，就绪后选可见性发布或放弃。
@@ -158,11 +142,6 @@ function DraftCard({
           )}
         </span>
       </div>
-      {draft.state === "ready" && parseSecrets(draft.secrets).length > 0 && (
-        <p className="mt-1 text-xs text-amber-400">
-          需要录入的密钥槽：{parseSecrets(draft.secrets).join("、")}
-        </p>
-      )}
       {draft.state === "ready" && askReplace && (
         <p className="mt-2 text-xs text-amber-400">
           你已经分享过「{draft.name}」
@@ -236,17 +215,17 @@ export default function Shares() {
   const agentsQ = useQuery({
     queryKey: ["agents"],
     queryFn: ({ signal }) =>
-      api<{ agents: { id: string; skillsTier: string; mcpTier: string }[] }>("/api/agents", {
+      api<{ agents: { id: string; skillsTier: string }[] }>("/api/agents", {
         signal,
       }),
     staleTime: Infinity,
   });
-  // agent id → 证据级别（/api/agents 的 skillsTier/mcpTier）：assumed 的通道在
+  // agent id → 证据级别（/api/agents 的 skillsTier）：assumed 的通道在
   // 设备行上带一个「≈」，提示路径是推断的、未在真机验证。
   const agentTiers = useMemo(() => {
     const next: Record<string, string> = {};
     for (const a of agentsQ.data?.agents ?? []) {
-      if (a.skillsTier === "assumed" || a.mcpTier === "assumed") next[a.id] = "assumed";
+      if (a.skillsTier === "assumed") next[a.id] = "assumed";
     }
     return next;
   }, [agentsQ.data]);
@@ -308,10 +287,30 @@ export default function Shares() {
     void qc.invalidateQueries({ queryKey: ["shares-drafts"] });
   }
 
+  // 删除设备登记（DELETE /api/devices/{id}）：服务端级联清掉该设备的清单、
+  // 安装状态与待执行指令；设备本机已安装的内容不受影响。删掉的是登记行，
+  // 那台机器上的客户端 token 随之失效（取指令报未登记），重新登录会登记成新设备。
+  const [deletingId, setDeletingId] = useState<string | null>(null);
+  async function deleteDevice(d: Device) {
+    setActionError(null);
+    setDeletingId(d.id);
+    try {
+      await api(`/api/devices/${d.id}`, { method: "DELETE" });
+      reload();
+    } catch (err) {
+      setActionError(describeActionError(err));
+    } finally {
+      setDeletingId(null);
+    }
+  }
+
   const now = Date.now();
+  // MCP 分享已移除：旧服务端可能仍返回 kind 为别的值的分享行，不渲染也不可导入
+  // （装不上去——新版设备端会终态失败）。
+  const visibleShares = useMemo(() => shares.filter((s) => s.kind === "skill"), [shares]);
   const myShares = useMemo(
-    () => shares.filter((s) => s.ownerUsername === me?.username),
-    [shares, me?.username],
+    () => visibleShares.filter((s) => s.ownerUsername === me?.username),
+    [visibleShares, me?.username],
   );
   const myShareMap = useMemo(() => {
     const map = new Map<string, ShareRow>();
@@ -321,13 +320,10 @@ export default function Shares() {
     return map;
   }, [myShares]);
 
-  // 归并清单摊平成行（kind 取自所在数组），再按"最近在线的那台设备"分组。
+  // 归并清单摊平成行，再按"最近在线的那台设备"分组。
   const catalogRows = useMemo<CatalogRow[]>(() => {
     if (!view) return [];
-    return [
-      ...view.skills.map((entry) => ({ kind: "skill" as const, entry })),
-      ...view.mcps.map((entry) => ({ kind: "mcp" as const, entry })),
-    ];
+    return view.skills.map((entry) => ({ kind: "skill" as const, entry }));
   }, [view]);
 
   const catalogByDevice = useMemo(() => {
@@ -360,16 +356,11 @@ export default function Shares() {
     return `${row.kind}:${row.entry.contentSha}:${row.entry.name}${where}`;
   }
 
-  // 清单行的小字：skill 是文件数，MCP 是传输方式与命令；已发布的带上版本号。
+  // 清单行的小字：描述，没有描述就给文件数；已发布的带上版本号。
   function rowDetail(row: CatalogRow, published?: ShareRow): string {
     const e = row.entry;
     const base =
-      row.kind === "skill"
-        ? e.description ||
-          (e.fileCount !== undefined ? `${e.fileCount} 个文件` : "")
-        : [TRANSPORT_LABEL[e.transport ?? ""], e.command]
-            .filter(Boolean)
-            .join(" · ");
+      e.description || (e.fileCount !== undefined ? `${e.fileCount} 个文件` : "");
     const extra: string[] = [];
     if (published) extra.push(`v${published.currentVersion}`);
     if (e.devices.length > 1) extra.push(`也在其他 ${e.devices.length - 1} 台设备`);
@@ -522,7 +513,7 @@ export default function Shares() {
           )}
 
           <p className="rounded-lg border border-zinc-800 bg-zinc-900/50 px-4 py-3 text-sm text-zinc-400">
-            这是各台设备上报的 skill 与 MCP 清单（只有名字、描述等元数据）。点「开启分享」
+            这是各台设备上报的 skill 清单（只有名字、描述等元数据）。点「开启分享」
             后设备打包内容生成草稿，确认发布才进入共享；全程默认不分享。
           </p>
 
@@ -604,16 +595,6 @@ export default function Shares() {
                             {clashWhere(row.kind, e) || "当前这一行"}
                           </div>
                         )}
-                        {row.kind === "mcp" && e.hasLeftover && (
-                          <div className="text-xs text-amber-400">
-                            有像密钥、却无法自动处理的值
-                          </div>
-                        )}
-                        {row.kind === "mcp" && e.localOnly && (
-                          <div className="text-xs text-amber-400">
-                            仅本机可用：地址是本机回环地址，或命令是这台机器上的路径，装到别的设备上不能用
-                          </div>
-                        )}
                       </div>
                       {blocked || action.type === "share" ? (
                         <button
@@ -675,10 +656,10 @@ export default function Shares() {
               共享列表加载失败，请刷新重试。
             </p>
           )}
-          {!sharesFailed && shares.length === 0 && (
-            <p className="text-sm text-zinc-500">团队还没有共享任何 skill 或 MCP。</p>
+          {!sharesFailed && visibleShares.length === 0 && (
+            <p className="text-sm text-zinc-500">团队还没有共享任何 skill。</p>
           )}
-          {shares.map((s) => (
+          {visibleShares.map((s) => (
             <div
               key={s.id}
               className="flex items-center gap-3 rounded-lg border border-zinc-800 bg-zinc-900/50 px-3 py-2"
@@ -754,6 +735,16 @@ export default function Shares() {
                   {d.catalogEnabled ? "开" : "关"}
                 </div>
               </div>
+              <ConfirmButton
+                onConfirm={() => void deleteDevice(d)}
+                confirmLabel="确认删除"
+                className="shrink-0 rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-300 hover:border-zinc-500 hover:text-zinc-100"
+                confirmClassName="shrink-0 rounded-md border border-red-700 bg-red-950/40 px-2.5 py-1 text-xs text-red-300 hover:border-red-500"
+                disabled={deletingId !== null}
+                title="移除这台设备的登记：清单、安装状态与指令一并删除；设备本机已安装的内容不受影响"
+              >
+                删除
+              </ConfirmButton>
             </div>
           ))}
           {!devicesFailed && devices.length === 0 && (
@@ -776,10 +767,9 @@ export default function Shares() {
   );
 }
 
-// 导入确认框（主设计 §9）：设备下拉（无受支持 agent 的置灰）→ 展示完整定义
-// （MCP：command/args/url + 密钥槽名；skill：SKILL.md 正文）→ 确认后建 install
-// 指令并每 3s 轮询指令状态，2 分钟没回报提示设备可能离线。needs_secret 给出
-// lumen secret set 的行内提示；装完/失败关闭时 reload 拉最新安装状态。
+// 导入确认框（主设计 §9）：设备下拉（无受支持 agent 的置灰）→ SKILL.md 预览 →
+// 确认后建 install 指令并每 3s 轮询指令状态，2 分钟没回报提示设备可能离线。
+// 装完/失败关闭时 reload 拉最新安装状态。
 function ImportDialog({
   row,
   devices,
@@ -790,7 +780,6 @@ function ImportDialog({
   onClose: () => void;
 }) {
   const [deviceId, setDeviceId] = useState("");
-  const [ver, setVer] = useState<ShareVersion | null>(null);
   const [skillMd, setSkillMd] = useState("");
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -800,22 +789,18 @@ function ImportDialog({
 
   useEffect(() => {
     let alive = true;
+    // 版本定义是安装的内容来源：先探一次可读性（404 即不可见），失败置灰确认按钮。
     api<ShareVersion>(`/api/shares/${row.kind}/${row.id}/versions/${row.currentVersion}`)
-      .then((v) => {
-        if (alive) setVer(v);
-      })
       .catch(() => alive && setVerFailed(true));
-    if (row.kind === "skill") {
-      api<{ skillMd: string }>(
-        `/api/shares/${row.kind}/${row.id}/versions/${row.currentVersion}/preview`,
-      )
-        .then((r) => {
-          if (alive) setSkillMd(r.skillMd);
-        })
-        .catch(() => {
-          /* 预览缺失不阻塞：确认框仍显示名称与版本 */
-        });
-    }
+    api<{ skillMd: string }>(
+      `/api/shares/${row.kind}/${row.id}/versions/${row.currentVersion}/preview`,
+    )
+      .then((r) => {
+        if (alive) setSkillMd(r.skillMd);
+      })
+      .catch(() => {
+        /* 预览缺失不阻塞：确认框仍显示名称与版本 */
+      });
     return () => {
       alive = false;
     };
@@ -871,21 +856,6 @@ function ImportDialog({
     }
   };
 
-  // MCP 的定义字段（command/args/url）从 definition JSON 解出来展示
-  const mcpView = useMemo(() => {
-    if (row.kind !== "mcp" || !ver) return null;
-    try {
-      return JSON.parse(ver.definition) as {
-        command?: string;
-        args?: string[];
-        url?: string;
-        transport?: string;
-      };
-    } catch {
-      return null;
-    }
-  }, [row.kind, ver]);
-
   return (
     <div
       className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
@@ -929,7 +899,7 @@ function ImportDialog({
               {result.state === "done" && result.status === "ok"
                 ? `安装完成${result.detail ? `：${result.detail}` : ""}`
                 : result.state === "done" && result.status === "needs_secret"
-                  ? `设备缺少密钥${result.detail ? `：${result.detail}` : ""}。在本机运行 lumen secret set ${row.name} <槽名>，设备一分钟内自动重试。`
+                  ? `设备缺少密钥${result.detail ? `：${result.detail}` : ""}。在本机配置好后设备一分钟内自动重试。`
                   : `安装未完成（${result.status || result.state}）${result.detail ? `：${result.detail}` : ""}`}
             </p>
             <button
@@ -975,44 +945,12 @@ function ImportDialog({
               )}
             </div>
 
-            {row.kind === "mcp" && (
-              <div className="rounded-md border border-zinc-800 bg-zinc-900/50 p-3 text-sm">
-                <div className="mb-1 text-xs text-zinc-500">将写入的 MCP 定义</div>
-                {mcpView?.command && (
-                  <div className="text-zinc-300">
-                    命令：<code className="text-zinc-100">{mcpView.command}</code>
-                    {mcpView.args && mcpView.args.length > 0 && (
-                      <span className="text-zinc-400"> {mcpView.args.join(" ")}</span>
-                    )}
-                  </div>
-                )}
-                {mcpView?.url && (
-                  <div className="text-zinc-300">
-                    地址：<code className="text-zinc-100">{mcpView.url}</code>
-                  </div>
-                )}
-                {ver && ver.secrets.length > 0 && (
-                  <div className="mt-1 text-xs text-amber-400">
-                    密钥：{ver.secrets.join("、")}
-                    （安装时需要本机录入，网页上永远看不到值）
-                  </div>
-                )}
-                {ver?.localOnly && (
-                  <div className="mt-2 text-xs text-amber-300">
-                    仅发布者的机器可用：地址是本机回环地址，或命令是那台机器上的路径。
-                    导入到别的设备上大概率不能用。
-                  </div>
-                )}
-              </div>
-            )}
-            {row.kind === "skill" && (
-              <div className="rounded-md border border-zinc-800 bg-zinc-900/50 p-3">
-                <div className="mb-1 text-xs text-zinc-500">SKILL.md 正文</div>
-                <pre className="max-h-56 overflow-auto whitespace-pre-wrap text-xs text-zinc-300">
-                  {skillMd || "（加载中…）"}
-                </pre>
-              </div>
-            )}
+            <div className="rounded-md border border-zinc-800 bg-zinc-900/50 p-3">
+              <div className="mb-1 text-xs text-zinc-500">SKILL.md 正文</div>
+              <pre className="max-h-56 overflow-auto whitespace-pre-wrap text-xs text-zinc-300">
+                {skillMd || "（加载中…）"}
+              </pre>
+            </div>
 
             <div className="flex justify-end gap-2">
               <button

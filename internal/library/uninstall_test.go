@@ -124,12 +124,13 @@ func TestUninstallSkillRepointedLinkUntouched(t *testing.T) {
 	}
 }
 
+// MCP 记账行来自团队仓库对账（InstallMCPFromContent）。用户改过条目 →
+// 卸载保留条目只清记账；干净 → 逐 agent 删除。
 func TestUninstallMCPModifiedKeptAndClean(t *testing.T) {
-	mux := http.NewServeMux()
-	serveMCPVersion(mux, "um1", 1, share.TransportStdio)
-	f := newInstallFixture(t, mux)
+	f := newInstallFixture(t, http.NewServeMux())
 	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
-	if status, detail, err := f.s.runInstall(context.Background(), installJob("um1", 1, "mcp")); err != nil || status != "ok" {
+	ver := contentMCPVersion("gitum", share.TransportStdio, 1)
+	if status, detail, err := f.s.InstallMCPFromContent("git/o/gitum", ver); err != nil || status != "ok" {
 		t.Fatalf("install status=%s detail=%s err=%v", status, detail, err)
 	}
 	// 用户改了 codex 里的条目值
@@ -139,10 +140,13 @@ func TestUninstallMCPModifiedKeptAndClean(t *testing.T) {
 	if err := os.WriteFile(cfgPath, []byte(modified), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	status, detail, err := f.s.runUninstall(context.Background(),
-		share.Job{ID: "jum1", Kind: "uninstall", ShareID: "um1"})
-	if err != nil || status != "ok" {
-		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
+	rec, _ := f.s.cfg.Ledger.Get("git/o/gitum")
+	if rec == nil {
+		t.Fatal("install did not record")
+	}
+	detail, err := f.s.uninstallRecord(*rec)
+	if err != nil {
+		t.Fatal(err)
 	}
 	if !strings.Contains(detail, "保留未删") {
 		t.Fatalf("detail = %s", detail)
@@ -151,36 +155,37 @@ func TestUninstallMCPModifiedKeptAndClean(t *testing.T) {
 		t.Fatal("modified codex entry disturbed")
 	}
 	cb, err := os.ReadFile(f.agents.ClaudeJSON)
-	if err != nil || strings.Contains(string(cb), "s3mcp") {
+	if err != nil || strings.Contains(string(cb), "gitum") {
 		t.Fatalf("claude entry not removed: %s err=%v", cb, err)
 	}
-	if got, _ := f.s.cfg.Ledger.Get("um1"); got != nil {
+	if got, _ := f.s.cfg.Ledger.Get("git/o/gitum"); got != nil {
 		t.Fatal("ledger should be cleared")
 	}
 }
 
 func TestUninstallMCPCleanRemovesBothAgents(t *testing.T) {
-	mux := http.NewServeMux()
-	serveMCPVersion(mux, "um2", 1, share.TransportStdio)
-	f := newInstallFixture(t, mux)
+	f := newInstallFixture(t, http.NewServeMux())
 	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
-	if status, _, err := f.s.runInstall(context.Background(), installJob("um2", 1, "mcp")); err != nil || status != "ok" {
-		t.Fatalf("install status=%s", status)
+	ver := contentMCPVersion("gitclean", share.TransportStdio, 1)
+	if status, _, err := f.s.InstallMCPFromContent("git/o/gitclean", ver); err != nil || status != "ok" {
+		t.Fatalf("install status=%s err=%v", status, err)
 	}
-	status, _, err := f.s.runUninstall(context.Background(),
-		share.Job{ID: "jum2", Kind: "uninstall", ShareID: "um2"})
-	if err != nil || status != "ok" {
-		t.Fatalf("status=%s err=%v", status, err)
+	rec, _ := f.s.cfg.Ledger.Get("git/o/gitclean")
+	if rec == nil {
+		t.Fatal("install did not record")
+	}
+	if _, err := f.s.uninstallRecord(*rec); err != nil {
+		t.Fatal(err)
 	}
 	cb, err := os.ReadFile(f.agents.ClaudeJSON)
-	if err != nil || strings.Contains(string(cb), "s3mcp") {
+	if err != nil || strings.Contains(string(cb), "gitclean") {
 		t.Fatalf("claude entry kept: %s", cb)
 	}
 	tb, err := os.ReadFile(filepath.Join(f.agents.CodexDir, "config.toml"))
-	if err != nil || strings.Contains(string(tb), "s3mcp") {
+	if err != nil || strings.Contains(string(tb), "gitclean") {
 		t.Fatalf("codex entry kept: %s", tb)
 	}
-	if got, _ := f.s.cfg.Ledger.Get("um2"); got != nil {
+	if got, _ := f.s.cfg.Ledger.Get("git/o/gitclean"); got != nil {
 		t.Fatal("ledger should be cleared")
 	}
 }

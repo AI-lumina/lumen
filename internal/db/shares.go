@@ -762,13 +762,13 @@ func (d *DB) PublishDraft(draftID, visibility string, now int64, replace bool) e
 		}
 	}
 
-	// share_versions 的 archive_sha：skill 从草稿带过来（blobs 主键），MCP 为 NULL
+	// share_versions 的 archive_sha：skill 从草稿带过来（blobs 主键）。kind 只
+	// 会是 skill（MCP 分享已移除，迁移 0014 清库）。
 	var archive any
 	if kind == share.KindSkill && archiveSHA.Valid {
 		archive = archiveSHA.String
 	}
-	// size：skill 从 manifest 的文件尺寸求和（drafts 没有 size 列，schema 冻结）；
-	// MCP 没有包体，记 0。
+	// size：skill 从 manifest 的文件尺寸求和（drafts 没有 size 列，schema 冻结）。
 	var size int64
 	if kind == share.KindSkill {
 		var m share.SkillManifest

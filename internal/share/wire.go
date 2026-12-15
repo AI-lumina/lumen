@@ -26,36 +26,27 @@ type Device struct {
 	CreatedAt      int64    `json:"createdAt"`
 }
 
-// CatalogItem 是设备清单里的一条。只有元数据（设计文档 §7.2）：args、url、
-// env 与 header 的值不上报，它们只在用户开启分享之后的草稿里上传。
+// CatalogItem 是设备清单里的一条 skill。只有元数据（设计文档 §7.2）：
+// 文件的值不上报，它们只在用户开启分享之后的草稿里上传。
 type CatalogItem struct {
-	Key        string   `json:"key"`                 // 设备内唯一：skill 是真实路径，mcp 是 <agent>/<name>
-	Name       string   `json:"name"`                // 目录名或 server 名
-	ContentSHA string   `json:"contentSha"`          // skill：文件清单的指纹；mcp：换成密钥槽之后的定义的指纹
+	Key        string   `json:"key"`                 // 设备内唯一：skill 是真实路径
+	Name       string   `json:"name"`                // 目录名
+	ContentSHA string   `json:"contentSha"`          // skill：文件清单的指纹
 	Agents     []string `json:"agents"`              // 哪些 agent 能看到它
 	NameClash  bool     `json:"nameClash,omitempty"` // 另有一份不同内容的同名条目
 	// Problem 非空表示这个条目进不了清单（目录里有链接、超过体积上限……）。
 	// 列出它只为让用户在网页上看到原因：此时 ContentSHA 为空，不能发起发布。
 	Problem string `json:"problem,omitempty"`
 
-	// skill
 	Description string `json:"description,omitempty"`
 	Size        int64  `json:"size,omitempty"`
 	FileCount   int    `json:"fileCount,omitempty"`
-
-	// mcp
-	Transport   string   `json:"transport,omitempty"`
-	Command     string   `json:"command,omitempty"`     // 只报可执行文件名
-	Secrets     []string `json:"secrets,omitempty"`     // 密钥槽名
-	HasLeftover bool     `json:"hasLeftover,omitempty"` // 有像密钥、却没有任何规则能把它变成槽的值
-	LocalOnly   bool     `json:"localOnly,omitempty"`   // 仅本机可用：地址是回环地址，或命令是绝对路径（MCPLocalOnly）
 }
 
-// CatalogReport 是设备整体上报的清单（PUT /api/device/catalog）。两个切片由
+// CatalogReport 是设备整体上报的清单（PUT /api/device/catalog）。切片由
 // library.Scan 保证非 nil 且有序，所以指纹是确定的。
 type CatalogReport struct {
 	Skills []CatalogItem `json:"skills"`
-	MCPs   []CatalogItem `json:"mcps"`
 }
 
 // SHA 是清单的指纹：规范化的内容。清单没变就不必再上报。
@@ -83,9 +74,9 @@ type Job struct {
 	Version int    `json:"version,omitempty"`
 	DraftID string `json:"draftId,omitempty"`
 	ItemKey string `json:"itemKey,omitempty"` // prepare：设备上的真实路径或 <agent>/<name>
-	// TargetKind 是 prepare 的打包目标（skill|mcp，取自草稿行）：客户端按它
-	// 分流打包路径，不从 itemKey 形状猜——冒烟发现两边的隐式约定不一致
-	// （扫描端 <agent>/<name>，打包端 mcp/<agent>/<name>），MCP prepare 全挂。
+	// TargetKind 是 prepare 的打包目标（取自草稿行；历史上有 skill|mcp 两种，
+	// mcp 分享已移除）：客户端按它分流打包路径。旧服务端可能仍发非 skill 的值，
+	// 客户端按不支持终态失败。
 	TargetKind string `json:"targetKind,omitempty"`
 	Reason     string `json:"reason,omitempty"` // uninstall：user 或 revoked
 }
@@ -142,8 +133,9 @@ type InstallReport struct {
 }
 
 // ShareVersion 是一个分享版本的完整定义（GET /api/shares/{kind}/{id}/versions/{v}）。
-// 设备装 MCP 时从这里取定义（含密钥槽），装 skill 时用它核对 archive_sha 与密钥
-// 槽清单。Definition 是原始 JSON：skill 是 SkillManifest，MCP 是 MCPSpec。
+// 设备装 skill 时用它核对 archive_sha 与密钥槽清单。Definition 是原始 JSON：
+// skill 是 SkillManifest。Definition/Secrets 也被团队仓库对账本地构造使用
+// （internal/reconcile 把 mcp/*.yaml 装进 agent 配置时走同一条落地段）。
 type ShareVersion struct {
 	Kind       string   `json:"kind"`
 	Name       string   `json:"name"`
@@ -153,9 +145,6 @@ type ShareVersion struct {
 	Definition string   `json:"definition"`
 	Secrets    []string `json:"secrets"`
 	Size       int64    `json:"size"`
-	// LocalOnly：仅本机可用的 MCP（share.MCPLocalOnly 按定义算出，服务端填）。
-	// 导入确认框看不到设备清单，靠它提醒「装到别的设备上大概率不能用」。
-	LocalOnly bool `json:"localOnly,omitempty"`
 }
 
 // DeviceJobStatus 是一条指令的状态（GET /api/jobs/{id}，前端导入轮询用）。

@@ -115,13 +115,14 @@ func (d *DB) createInstallJobRow(deviceID, ownerID, shareID, kind string, versio
 	return id, version, nil
 }
 
-// ShareVersionDetail 是一个版本的全部内容（设备装的时候用）。
+// ShareVersionDetail 是一个版本的全部内容（设备装的时候用）。分享流只有
+// skill（Kind/Definition/Secrets 字段保留是为兼容历史行与 wire 形态）。
 type ShareVersionDetail struct {
 	Kind       string
 	Name       string
 	Version    int
 	ContentSHA string
-	ArchiveSHA string // skill 才有；MCP 空串
+	ArchiveSHA string // skill 的包指纹
 	Definition string
 	Secrets    string // JSON 数组原文
 	Size       int64

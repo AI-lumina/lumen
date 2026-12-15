@@ -43,7 +43,7 @@ func New(d *db.DB, secret string) *Server {
 			// 会话侧「关联任务」：已挂的任务 + 可挑选的项目与任务。
 			prot.Get("/transcripts/{id}/tasks", s.handleTranscriptTasks)
 			// 普通成员分享自己的会话：单会话/整文件夹，指定成员/全体成员。
-			// 与技能/MCP 的 /api/shares 分开命名，避免两套「分享」混淆。
+			// 与技能资源库的 /api/shares 分开命名，避免两套「分享」混淆。
 			prot.Get("/users/directory", s.handleUserDirectory)
 			prot.Get("/session-shares", s.handleListSessionShares)
 			prot.Post("/session-shares", s.handleCreateSessionShare)
@@ -117,7 +117,7 @@ func New(d *db.DB, secret string) *Server {
 			prot.Post("/tasks/{id}/collaborators", s.handleTaskCollaboratorSet)
 			prot.Delete("/tasks/{id}/collaborators/{userId}", s.handleTaskCollaboratorRemove)
 
-			// Skill / MCP 分享（设计文档 2026-11-27-lumen-share-design.md §8）。
+			// Skill 分享（设计文档 2026-11-27-lumen-share-design.md §8）。
 			// S2 发布：prepare、草稿确认、列表、详情、开关。静态段 /shares/catalog、
 			// /shares/drafts 在 {kind} 参数段之前注册，详情路由内部再校验 kind 的合法值。
 			prot.Get("/shares/catalog", s.handleShareCatalog)

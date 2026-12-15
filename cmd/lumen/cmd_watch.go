@@ -83,7 +83,7 @@ func cmdWatch(args []string) error {
 		Quiet:     *quiet,
 	}
 
-	// 分享循环（skill / MCP 的清单上报、取指令与安装）跟着 watcher 一起跑；
+	// 分享循环（skill 的清单上报、取指令与安装）跟着 watcher 一起跑；
 	// 两家的目录与采集用的是同几个。安装记账在 state.db；打不开时安装停用
 	// 但采集与清单不受影响（Ledger=nil，Tick 对 install/uninstall 记日志跳过）。
 	// 取指令开等待式：网页点了分享/导入/卸载之后几乎立刻执行，不用等下一轮

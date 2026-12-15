@@ -85,7 +85,7 @@ func TestScanNoAgents(t *testing.T) {
 	if err != nil {
 		t.Fatalf("空扫描不该整轮失败：%v", err)
 	}
-	if rep.Skills == nil || rep.MCPs == nil || len(rep.Skills)+len(rep.MCPs) != 0 || len(problems) != 0 {
+	if rep.Skills == nil || len(rep.Skills) != 0 || len(problems) != 0 {
 		t.Errorf("空扫描 = %+v, %v", rep, problems)
 	}
 	if rep.SHA() == "" {
@@ -287,152 +287,6 @@ func TestScanSkillsFollowsLinkChain(t *testing.T) {
 	}
 }
 
-// 扫描时给「仅本机可用」的 MCP 打标：地址是本机回环的、命令写成绝对路径的。
-// 装到别的设备上不能用，清单行和导入确认框靠这个标记提醒。
-func TestScanMCPMarksLocalOnly(t *testing.T) {
-	c := setUp(t)
-	writeFile(t, c.ClaudeJSON, `{"mcpServers": {
-	  "local-proxy": {"type": "http", "url": "http://127.0.0.1:3425/mcp"},
-	  "absolute": {"type": "stdio", "command": "C:\\Users\\me\\bin\\tool.exe"},
-	  "portable": {"type": "stdio", "command": "npx", "args": ["-y", "server-x"]}
-	}}`)
-
-	rep, problems, err := Scan(c, []string{share.AgentClaude})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(problems) != 0 {
-		t.Errorf("problems = %v", problems)
-	}
-	byName := map[string]share.CatalogItem{}
-	for _, it := range rep.MCPs {
-		byName[it.Name] = it
-	}
-	for _, name := range []string{"local-proxy", "absolute"} {
-		if !byName[name].LocalOnly {
-			t.Errorf("%s 仅本机可用，该标 localOnly：%+v", name, byName[name])
-		}
-	}
-	if byName["portable"].LocalOnly {
-		t.Errorf("portable 可以装到别的机器上，不该标：%+v", byName["portable"])
-	}
-}
-
-func TestScanMCPMergesAndMasks(t *testing.T) {
-	c := setUp(t)
-	const (
-		apiKey       = "sk-ant-" + "ABCDEFGHIJKLMNOPQRSTUVWXYZ" // 符合真实密钥的形态
-		queryToken   = "query-secret-value-0001"
-		bearerToken  = "bearer-secret-value-0001"
-		fsArgsMarker = "/tmp-workspace-marker"
-	)
-	writeFile(t, c.ClaudeJSON, `{"oauthAccount": {"accountUuid": "private-account-uuid"},
-	  "mcpServers": {
-	    "filesystem": {"type": "stdio", "command": "npx", "args": ["-y", "server-fs", "`+fsArgsMarker+`"],
-	                   "env": {"API_KEY": "`+apiKey+`", "NODE_ENV": "production"}},
-	    "remote": {"type": "http", "url": "https://mcp.example.invalid/mcp?token=`+queryToken+`",
-	               "headers": {"Authorization": "Bearer `+bearerToken+`"}}
-	  }}`)
-	// Codex 里有一份完全相同的 filesystem 定义：归并成一个条目。
-	writeFile(t, filepath.Join(c.CodexDir, "config.toml"), `
-[mcp_servers.filesystem]
-command = "npx"
-args = ["-y", "server-fs", "`+fsArgsMarker+`"]
-[mcp_servers.filesystem.env]
-API_KEY = "`+apiKey+`"
-NODE_ENV = "production"
-
-[mcp_servers.github]
-url = "https://api.githubcopilot.com/mcp/"
-bearer_token_env_var = "GITHUB_TOKEN"
-`)
-
-	rep, problems, err := Scan(c, bothAgents())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(problems) != 0 {
-		t.Errorf("problems = %v", problems)
-	}
-	if len(rep.MCPs) != 3 {
-		t.Fatalf("mcps = %+v", rep.MCPs)
-	}
-	byName := map[string]share.CatalogItem{}
-	for _, item := range rep.MCPs {
-		byName[item.Name] = item
-	}
-	fs := byName["filesystem"]
-	if !reflect.DeepEqual(fs.Agents, bothAgents()) || fs.Key != "claude/filesystem" || fs.Transport != "stdio" ||
-		fs.Command != "npx" || !reflect.DeepEqual(fs.Secrets, []string{"API_KEY"}) || fs.HasLeftover {
-		t.Errorf("filesystem = %+v", fs)
-	}
-	remote := byName["remote"]
-	if !reflect.DeepEqual(remote.Agents, []string{"claude"}) || remote.Transport != "http" ||
-		remote.Command != "" || !reflect.DeepEqual(remote.Secrets, []string{"HEADER__AUTHORIZATION", "URL__TOKEN"}) {
-		t.Errorf("remote = %+v", remote)
-	}
-	if github := byName["github"]; !reflect.DeepEqual(github.Secrets, []string{"GITHUB_TOKEN"}) {
-		t.Errorf("github = %+v", github)
-	}
-
-	// 不变量（设计文档 §7.2、§10.3）：清单里没有配置值。
-	b, _ := json.Marshal(rep)
-	for _, leak := range []string{apiKey, queryToken, bearerToken, fsArgsMarker, "mcp.example.invalid",
-		"production", "api.githubcopilot.com", "private-account-uuid"} {
-		if strings.Contains(string(b), leak) {
-			t.Errorf("清单里带出了 %q", leak)
-		}
-	}
-}
-
-// 单个 agent 的配置文件手改坏了：记一条 problem，skill 照常上报，整轮不失败。
-func TestScanBadClaudeJSONKeepsSkills(t *testing.T) {
-	c := setUp(t)
-	writeFile(t, filepath.Join(c.AgentsDir, "demo", "SKILL.md"), "---\ndescription: d\n---\n")
-	writeFile(t, c.ClaudeJSON, "{not json")
-
-	rep, problems, err := Scan(c, bothAgents())
-	if err != nil {
-		t.Fatalf("单个配置坏了不该整轮失败：%v", err)
-	}
-	if len(problems) != 1 || !strings.Contains(problems[0], "claude") || !strings.Contains(problems[0], "失败") {
-		t.Errorf("problems = %v", problems)
-	}
-	if len(rep.Skills) != 1 || rep.Skills[0].Name != "demo" {
-		t.Errorf("skills = %+v；坏了的配置不该拖累 skill 上报", rep.Skills)
-	}
-	if len(rep.MCPs) != 0 {
-		t.Errorf("mcps = %+v", rep.MCPs)
-	}
-}
-
-// 同名但内容不同的 MCP 定义跨 agent：两条都进清单，都标 nameClash。
-func TestScanMCPNameClashAcrossAgents(t *testing.T) {
-	c := setUp(t)
-	writeFile(t, c.ClaudeJSON, `{"mcpServers": {"shared": {"type": "stdio", "command": "npx", "args": ["a"]}}}`)
-	writeFile(t, filepath.Join(c.CodexDir, "config.toml"), `
-[mcp_servers.shared]
-command = "bun"
-args = ["b"]
-`)
-
-	rep, problems, err := Scan(c, bothAgents())
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(problems) != 0 {
-		t.Errorf("problems = %v", problems)
-	}
-	if len(rep.MCPs) != 2 {
-		t.Fatalf("mcps = %+v", rep.MCPs)
-	}
-	for _, item := range rep.MCPs {
-		if item.Name != "shared" || !item.NameClash {
-			t.Errorf("%+v 该标 nameClash", item)
-		}
-	}
-}
-
 // fakeServer 记录设备发来的请求，并能让某一步失败。
 type fakeServer struct {
 	t         *testing.T
@@ -616,8 +470,8 @@ func TestTickNoDetectedAgents(t *testing.T) {
 	if len(f.registers) != 1 || f.registers[0].Agents == nil || len(f.registers[0].Agents) != 0 {
 		t.Errorf("没有 agent 时 agents 应当是空切片而不是 null：%+v", f.registers)
 	}
-	if len(f.catalogs) != 1 || f.catalogs[0].Skills == nil || f.catalogs[0].MCPs == nil {
-		t.Errorf("空清单的两个切片应当是 [] 而不是 null：%+v", f.catalogs)
+	if len(f.catalogs) != 1 || f.catalogs[0].Skills == nil {
+		t.Errorf("空清单的切片应当是 [] 而不是 null：%+v", f.catalogs)
 	}
 }
 

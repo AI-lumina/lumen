@@ -71,7 +71,7 @@ type Config struct {
 	Backfill  bool // 全量发现（忽略每来源 limit）
 	Quiet     bool // 静默进度输出（后台自启模式；错误仍输出到 stderr）
 
-	// ShareLoop 是 skill / MCP 的分享循环，由 CLI 层注入（library.Run）。nil 表示
+	// ShareLoop 是 skill 的分享循环，由 CLI 层注入（library.Run）。nil 表示
 	// 不跑。watcher 不认识 library 包，两个包互不依赖。
 	ShareLoop func(ctx context.Context)
 
@@ -704,7 +704,7 @@ func openStateStore() (*LocalStore, error) {
 // 供 lumen logout 使用：登录身份变了，指纹属于旧身份，保留会让新账号
 // "看不到任何上传"；清掉后下一轮按新账号重新采集（全量历史用 --backfill）。
 //
-// 只清 kv 表，不删文件：state.db 里还有安装账本（installed 表，skill / MCP 的
+// 只清 kv 表，不删文件：state.db 里还有安装账本（installed 表，skill 的
 // 记账）——「本机装了什么」与登录的是谁无关，删了会让卸载找不到记录；而且
 // lumen ui 自己就开着这个库（Windows 下删正在使用的文件会失败）。库不存在视为
 // 成功（幂等）。

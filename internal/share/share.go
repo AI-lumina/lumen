@@ -9,8 +9,9 @@ import (
 	"strings"
 )
 
-// Package share 是 skill / MCP 分享功能两端共享的 wire 类型与纯函数
-// （设计文档 docs/superpowers/specs/2026-11-27-lumen-share-design.md §4）。
+// Package share 是 skill 分享功能两端共享的 wire 类型与纯函数
+// （设计文档 docs/superpowers/specs/2026-11-27-lumen-share-design.md §4），
+// 也包含团队仓库对账共用的 MCP 定义类型与密钥槽写法。
 // 这里不碰文件系统、网络和数据库：目录扫描在 internal/library，agent 配置的
 // 读写与密钥正则在各自的包里，通过参数注入进来。客户端与服务端只通过这里的
 // 类型交换数据。

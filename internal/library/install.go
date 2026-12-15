@@ -1,5 +1,5 @@
 // install 指令的执行（主设计 §7.6）。skill 五步：下载校验 → 解包到 tmp →
-// 冲突检查（全有或全无）→ 实体入库 + 各 agent 建链接 → 记账。MCP 四步：
+// 冲突检查（全有或全无）→ 实体入库 + 各 agent 建链接 → 记账。MCP 落地四步：
 // 槽解析 → 冲突检查 → 写入（三件保障在 agentcfg.WriteMCP）→ 记账。
 // 需要重试的失败分两类回报：判定性的终态（conflict/unsupported/needs_secret/
 // failed）直接回报；环境级（网络、IO、ErrHeld）返回 error 不回报，下一轮重来。
@@ -37,12 +37,10 @@ func (s *Syncer) runInstall(ctx context.Context, job share.Job) (string, string,
 		return "failed", "指令缺少版本号", nil
 	}
 	// 指令按 TargetKind 分流（服务端从分享行的 kind 带出；见 handleDeviceJobs）。
-	// 空值只可能来自旧服务端或分享行已删——重试不会变好，终态失败。
+	// 分享流只剩 skill；mcp 是历史指令或旧服务端下发——重试不会变好，终态失败。
 	switch job.TargetKind {
 	case share.KindSkill:
 		return s.installSkill(ctx, job)
-	case share.KindMCP:
-		return s.installMCP(ctx, job)
 	default:
 		return "failed", fmt.Sprintf("指令缺少安装目标（targetKind=%q）", job.TargetKind), nil
 	}
@@ -292,19 +290,6 @@ func skillConflictDetail(conflicts, foreign []string) string {
 	return strings.Join(parts, "；")
 }
 
-// installMCP 实现 §7.6 的 MCP 四步的取输入段，落地交给 InstallMCPFromContent。
-func (s *Syncer) installMCP(ctx context.Context, job share.Job) (string, string, error) {
-	detected := s.cfg.Agents.Detected()
-	if len(detected) == 0 {
-		return "unsupported", "设备上没有受支持的 agent", nil
-	}
-	ver, status, detail, err := s.installVersion(ctx, job)
-	if err != nil || status != "" {
-		return status, detail, err
-	}
-	return s.InstallMCPFromContent(job.ShareID, ver)
-}
-
 // InstallMCPFromContent 从版本定义安装一个 MCP——定义（含密钥槽）已在本地
 // （团队仓库对账的入口），只差落地段：transport 分流 → 槽解析 → 冲突检查 →
 // 写入 → 记账。槽值经 client.LoadSecret(shareID, 槽)（keyring → 环境变量
@@ -359,8 +344,8 @@ func (s *Syncer) InstallMCPFromContent(shareID string, ver *share.ShareVersion) 
 	}
 	if len(missing) > 0 {
 		sort.Strings(missing)
-		// 记账只含 ID/版本/缺失槽名（retryNeedsSecret 按 Detail 的逗号分隔
-		// 槽名重试），槽引用版定义随之存档；EntrySHA 沿用旧版（配置未动）。
+		// 记账只含 ID/版本/缺失槽名（团队仓库对账按 Detail 的逗号分隔槽名
+		// 重试），槽引用版定义随之存档；EntrySHA 沿用旧版（配置未动）。
 		rec := InstallRecord{Kind: share.KindMCP, ShareID: shareID, Name: ver.Name,
 			Version: ver.Version, ContentSHA: ver.ContentSHA,
 			EntrySlots: ver.Definition, State: "needs_secret",
@@ -372,7 +357,7 @@ func (s *Syncer) InstallMCPFromContent(shareID string, ver *share.ShareVersion) 
 			return "", "", err
 		}
 		return "needs_secret", "缺少密钥槽：" + strings.Join(missing, ", ") +
-			"（lumen secret set " + ver.Name + " <槽名>）", nil
+			"（录入环境变量 LUMEN_SECRET_<槽名> 后下轮自动装上）", nil
 	}
 	// 槽引用替换成真实值（值只进 agent 配置，§7.8：与手工配置 MCP 同果）。
 	resolved := spec

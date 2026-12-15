@@ -15,11 +15,10 @@ import (
 	"time"
 
 	"lumen/internal/agentcfg"
-	"lumen/internal/redact"
 	"lumen/internal/share"
 )
 
-// 扫描本机的 skill 与 MCP，产出要上报的清单（设计文档 §7.2）。
+// 扫描本机的 skill，产出要上报的清单（设计文档 §7.2）。
 
 const (
 	// maxSkillFile 与 maxSkillTotal 是一个 skill 能被分享的体积上限，与接收端
@@ -42,13 +41,13 @@ type fileStamp struct {
 // 跨轮复用，60 秒一轮的扫描里没变的文件不再重读；一次性扫描传 nil（不缓存）。
 type scanCache map[string]fileStamp
 
-// Scan 扫描 detected 这几个 agent 能看到的 skill 与 MCP。同一份内容经链接或
+// Scan 扫描 detected 这几个 agent 能看到的 skill。同一份内容经链接或
 // 共享目录出现在多个 agent 面前时是一个条目，Agents 列出谁能看到它。
 //
-// problems 是单个条目的毛病：读不了或含链接的 skill 目录、解析不了的 MCP 配置。
-// 有毛病的 skill 不丢——带着原因（Problem）、没有内容指纹留在清单里，网页上才
-// 看得到它、知道为什么分享不了；解析不了的 MCP 配置则整个跳过。都不影响其余
-// 条目。两个切片总是非 nil 且有序，所以 CatalogReport.SHA 是确定的。
+// problems 是单个条目的毛病：读不了或含链接的 skill 目录。有毛病的 skill
+// 不丢——带着原因（Problem）、没有内容指纹留在清单里，网页上才看得到它、
+// 知道为什么分享不了。不影响其余条目。切片总是非 nil 且有序，所以
+// CatalogReport.SHA 是确定的。
 //
 // error 只用于整轮性失败（agent 目录解析不了）：这时不能返回空报告——上报端
 // 无法区分「环境坏了」和「真的没有条目」，而 PutCatalog 是整体替换，会把服务端
@@ -62,7 +61,7 @@ func Scan(c agentcfg.Config, detected []string) (share.CatalogReport, []string, 
 // 文件的重复读取——分享循环（Syncer.Tick）每 60 秒扫一遍，绝大多数文件是稳定
 // 的，省下的是整轮的文件读取与哈希。
 func scanWithCache(c agentcfg.Config, detected []string, cache scanCache) (share.CatalogReport, []string, error) {
-	rep := share.CatalogReport{Skills: []share.CatalogItem{}, MCPs: []share.CatalogItem{}}
+	rep := share.CatalogReport{Skills: []share.CatalogItem{}}
 	if len(detected) == 0 {
 		return rep, nil, nil
 	}
@@ -71,9 +70,6 @@ func scanWithCache(c agentcfg.Config, detected []string, cache scanCache) (share
 	}
 	skills, problems := scanSkills(c, detected, cache)
 	rep.Skills = skills
-	mcps, mcpProblems := scanMCP(c, detected)
-	rep.MCPs = mcps
-	problems = append(problems, mcpProblems...)
 	return rep, problems, nil
 }
 
@@ -236,59 +232,6 @@ func scanSkill(realDir string, cache scanCache) (m share.SkillManifest, found bo
 	}
 	m.Name, m.Description = share.ParseFrontmatter(data)
 	return m, true, nil
-}
-
-// scanMCP 读各 agent 的 MCP 配置。每个定义先换成密钥槽再进清单，所以清单里
-// 没有任何配置值（设计文档 §7.2）。名字与指纹都相同的定义归并成一个条目。
-func scanMCP(c agentcfg.Config, detected []string) ([]share.CatalogItem, []string) {
-	var problems []string
-	byContent := map[string]*share.CatalogItem{}
-	for _, agent := range detected {
-		specs, err := c.ReadMCP(agent)
-		if err != nil {
-			problems = append(problems, fmt.Sprintf("读取 %s 的 MCP 配置失败：%v", agent, err))
-			continue
-		}
-		for _, spec := range specs {
-			masked, slots, leftover := share.ExtractSecrets(spec, redact.ContainsSecret)
-			sha := masked.ContentSHA()
-			key := spec.Name + "\x00" + sha
-			if item, ok := byContent[key]; ok {
-				item.Agents = appendUnique(item.Agents, agent)
-				continue
-			}
-			command := ""
-			if spec.Command != "" {
-				command = filepath.Base(spec.Command) // 只报可执行文件名
-			}
-			// 名字也过一遍密钥检查：粘进密钥的名字（复制粘贴事故）leftover
-			// 覆盖不到，标上 HasLeftover 才会被发布拦截。
-			byContent[key] = &share.CatalogItem{
-				Key:         agent + "/" + spec.Name,
-				Name:        spec.Name,
-				ContentSHA:  sha,
-				Agents:      []string{agent},
-				Transport:   spec.Transport,
-				Command:     command,
-				Secrets:     slots,
-				HasLeftover: len(leftover) > 0 || redact.ContainsSecret(spec.Name),
-				// 回环地址、绝对路径的命令：装到别的设备上不能用。只提醒不拦截。
-				LocalOnly: share.MCPLocalOnly(masked),
-			}
-		}
-	}
-	items := make([]share.CatalogItem, 0, len(byContent))
-	for _, item := range byContent {
-		items = append(items, *item)
-	}
-	slices.SortFunc(items, func(a, b share.CatalogItem) int {
-		if n := strings.Compare(a.Name, b.Name); n != 0 {
-			return n
-		}
-		return strings.Compare(a.Key, b.Key)
-	})
-	markNameClashes(items)
-	return items, problems
 }
 
 // markNameClashes 给同名的条目打上标记：两份不同内容叫同一个名字，装到别的

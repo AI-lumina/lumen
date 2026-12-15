@@ -1,4 +1,4 @@
-// 撤回处理、缺密钥重试与安装状态全量上报（§7.5 revoked、§7.1 第 2 步、§8）。
+// 撤回处理与安装状态全量上报（§7.5 revoked、§7.1 第 2 步、§8）。
 package library
 
 import (
@@ -37,67 +37,9 @@ func (s *Syncer) handleRevoked(revoked []share.ShareRef) {
 	}
 }
 
-// retryNeedsSecret 重试槽已录齐的 needs_secret 安装（§7.1 第 2 步）：重新向
-// 服务端取该版本的定义，分享已不可见就不装（§7.8）。记账 Detail 是逗号分隔
-// 的缺失槽名（installMCP 的约定）。
-func (s *Syncer) retryNeedsSecret(ctx context.Context) {
-	recs, err := s.cfg.Ledger.List()
-	if err != nil {
-		s.errorf("list installs: %v", err)
-		return
-	}
-	for _, rec := range recs {
-		if rec.Kind != share.KindMCP || rec.State != "needs_secret" {
-			continue
-		}
-		// 先探一次可见性（§7.8：分享已不可见就不装）；真正安装由 runInstall
-		// 自取定义，这里只消费它的 404。
-		if _, err := client.GetShareVersion(ctx, s.cfg.ServerURL, s.cfg.Token,
-			share.KindMCP, rec.ShareID, rec.Version); err != nil {
-			if st, rejected := client.IsRejected(err); rejected {
-				// 只有不可见（404）才终态撤回；401/403 等其他 4xx 按本轮
-				// 环境问题跳过（§11：401 本轮放弃），needs_secret 记账保留
-				if st == http.StatusNotFound {
-					rec.State = "source_revoked"
-					if uerr := s.cfg.Ledger.Upsert(rec); uerr != nil {
-						s.errorf("标记撤回 %s: %v", rec.ShareID, uerr)
-					}
-					continue
-				}
-				s.errorf("retry %s: 取定义被拒（%d），本轮跳过", rec.Name, st)
-				continue
-			}
-			s.errorf("retry %s: 取定义失败: %v", rec.Name, err)
-			continue
-		}
-		var missing []string
-		for _, slot := range strings.Split(rec.Detail, ",") {
-			slot = strings.TrimSpace(slot)
-			if slot == "" {
-				continue
-			}
-			v, err := client.LoadSecret(rec.ShareID, slot)
-			if err != nil || v == "" {
-				missing = append(missing, slot)
-			}
-		}
-		if len(missing) > 0 {
-			continue // 还没录齐：保持 needs_secret，下轮再看
-		}
-		job := share.Job{ID: "retry-" + rec.ShareID, Kind: "install",
-			ShareID: rec.ShareID, Version: rec.Version, TargetKind: share.KindMCP}
-		status, detail, err := s.runInstall(ctx, job)
-		if err != nil {
-			continue // 环境级：下轮重试
-		}
-		s.infof("重试安装 %s → %s（%s）", rec.Name, status, detail)
-	}
-}
-
 // reportInstalls 从记账生成全量安装状态上报（§8：PUT /api/device/installs，
 // 整表替换）。上报前做一次轻量核对，让服务端看到本机当前真状态：
-// skill——实体与链接还在、内容没改则 ok，否则 missing/modified；mcp——条目
-// sha 与记账一致则 ok，不一致 modified，条目没了 missing。conflict 与
+// skill——实体与链接还在、内容没改则 ok，否则 missing/modified。conflict 与
 // source_revoked 由指令链路写入并保持原值。
 func (s *Syncer) reportInstalls(ctx context.Context) {
 	recs, err := s.cfg.Ledger.List()
@@ -106,20 +48,6 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 		return
 	}
 	reports := make([]share.InstallReport, 0, len(recs))
-	// 单轮缓存各 agent 的 MCP 配置，避免 M 条已装 MCP × K 个 agent 重复读盘与解析。
-	type mcpRead struct {
-		specs []share.MCPSpec
-		err   error
-	}
-	mcpCache := make(map[string]mcpRead)
-	readMCP := func(agent string) ([]share.MCPSpec, error) {
-		if r, ok := mcpCache[agent]; ok {
-			return r.specs, r.err
-		}
-		specs, err := s.cfg.Agents.ReadMCP(agent)
-		mcpCache[agent] = mcpRead{specs: specs, err: err}
-		return specs, err
-	}
 	for _, rec := range recs {
 		// git/ 前缀是团队仓库对账（stage-2 设计 §1）的本地事实：服务端
 		// ReplaceDeviceInstalls 只认已知 share_id（WHERE EXISTS shares），
@@ -128,9 +56,14 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 		if strings.HasPrefix(rec.ShareID, "git/") {
 			continue
 		}
+		// MCP 分享已移除：分享来源的 mcp 记账行是历史遗留，服务端对应的分享
+		// 行也已清库（迁移 0014），上报会被整体丢弃——跳过，省掉每轮读配置。
+		if rec.Kind == share.KindMCP {
+			continue
+		}
 		state := rec.State
 		if state != "source_revoked" && state != "conflict" {
-			state = s.currentInstallStateWithMCP(rec, readMCP)
+			state = s.currentInstallState(rec)
 		}
 		reports = append(reports, share.InstallReport{
 			ShareID: rec.ShareID, Version: rec.Version, State: state,
@@ -173,50 +106,26 @@ func installDigest(reports []share.InstallReport) string {
 	return hex.EncodeToString(sum[:])
 }
 
-// currentInstallState 核对本机现状（记账之外的真实状态）。
+// currentInstallState 核对本机现状（记账之外的真实状态）：实体与链接还在、
+// 链接仍指向这个分享、内容没改 → ok，否则 missing/modified。
 func (s *Syncer) currentInstallState(rec InstallRecord) string {
-	return s.currentInstallStateWithMCP(rec, s.cfg.Agents.ReadMCP)
-}
-
-func (s *Syncer) currentInstallStateWithMCP(rec InstallRecord, readMCP func(string) ([]share.MCPSpec, error)) string {
-	switch rec.Kind {
-	case share.KindSkill:
-		if _, err := os.Stat(rec.EntityDir); err != nil {
+	if rec.Kind != share.KindSkill {
+		return rec.State
+	}
+	if _, err := os.Stat(rec.EntityDir); err != nil {
+		return "missing"
+	}
+	// 链接得还是这个分享的：被用户换了指向、或被别的同名分享占了，这条
+	// 安装在 agent 目录里就已经不在了，不能因为路径上还有个链接就报 ok。
+	shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", rec.ShareID)
+	for _, p := range rec.LinkPaths {
+		if !agentcfg.SkillLinkPointsInto(p, shareRoot) {
 			return "missing"
 		}
-		// 链接得还是这个分享的：被用户换了指向、或被别的同名分享占了，这条
-		// 安装在 agent 目录里就已经不在了，不能因为路径上还有个链接就报 ok。
-		shareRoot := filepath.Join(s.cfg.LibraryDir, "skills", rec.ShareID)
-		for _, p := range rec.LinkPaths {
-			if !agentcfg.SkillLinkPointsInto(p, shareRoot) {
-				return "missing"
-			}
-		}
-		manifest, found, err := scanSkill(rec.EntityDir, s.shaCache)
-		if err != nil || !found || manifest.ContentSHA() != rec.ContentSHA {
-			return "modified"
-		}
-		return "ok"
-	case share.KindMCP:
-		for _, a := range rec.Agents {
-			current, err := readMCP(a)
-			if err != nil {
-				return rec.State // 读不了：保持上次状态
-			}
-			found := false
-			for _, e := range current {
-				if e.Name == rec.Name {
-					found = true
-					if specSHA(e) != rec.EntrySHA {
-						return "modified"
-					}
-				}
-			}
-			if !found {
-				return "missing"
-			}
-		}
-		return "ok"
 	}
-	return rec.State
+	manifest, found, err := scanSkill(rec.EntityDir, s.shaCache)
+	if err != nil || !found || manifest.ContentSHA() != rec.ContentSHA {
+		return "modified"
+	}
+	return "ok"
 }

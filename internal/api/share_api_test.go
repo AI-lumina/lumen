@@ -69,7 +69,6 @@ func newShareEnv(t *testing.T) (*Server, *httptest.Server, *shareAPIEnv) {
 			Key: "C:\\u\\skills\\demo", Name: "demo", ContentSHA: demoContentSHA(),
 			Agents: []string{"claude"}, Description: "d", Size: 5, FileCount: 1,
 		}},
-		MCPs: []share.CatalogItem{},
 	}
 	if err := putCatalogBody(t, tsrv.URL, env.userToken, rep); err != nil {
 		t.Fatal(err)
@@ -254,7 +253,6 @@ func TestDraftUploadServerSideScan(t *testing.T) {
 			Key: "C:\\u\\skills\\demo", Name: "demo", ContentSHA: badManifest.ContentSHA(),
 			Agents: []string{"claude"},
 		}},
-		MCPs: []share.CatalogItem{},
 	}
 	if err := putCatalogBody(t, tsrv.URL, env.userToken, rep); err != nil {
 		t.Fatal(err)
@@ -373,7 +371,6 @@ func TestDeviceCatalogE12Validation(t *testing.T) {
 		Skills: []share.CatalogItem{{
 			Key: "k", Name: "n", ContentSHA: "s", Agents: []string{"claude"},
 		}},
-		MCPs: []share.CatalogItem{},
 	}
 	body, _ := json.Marshal(rep)
 	body = []byte(strings.Replace(string(body),

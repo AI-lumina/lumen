@@ -30,7 +30,7 @@
 6. [团队仓库对账（lumen sync）](#6-团队仓库对账lumen-sync)
 7. [hook 会话采集（lumen hooks）](#7-hook-会话采集lumen-hooks)
 8. [lumen mcp（agent 的看板工具）](#8-lumen-mcpagent-的看板工具)
-9. [skill / MCP 分享与密钥](#9-skill--mcp-分享与密钥)
+9. [skill 分享](#9-skill-分享)
 10. [服务器网页：同一份界面](#10-服务器网页同一份界面)
 11. [CLI 参考](#11-cli-参考)
 12. [配置与环境变量](#12-配置与环境变量)
@@ -210,19 +210,19 @@ Codex 会话按**线程**计，与 Codex 客户端的项目视图对得上：一
 
 ### 4.7 共享资源库（我的 / 共享 / 设备）
 
-「共享」页把各台设备上检测到的 skill 与 MCP 汇总成团队资源库。三个 tab：
+「共享」页把各台设备上检测到的 skill 汇总成团队资源库。三个 tab：
 
-**我的**——这台设备上报的清单（只有名字、描述等**元数据**，不含密钥值；上报开关默认开，`lumen share off` 可关）。点某个条目的「开启分享」：服务端给设备下发 prepare 指令 → 设备在后台打包（密钥换成槽引用，敏感内容命中会被阻止）→ **待确认的草稿**卡出现在页面顶部（设备取指令循环 60 秒一轮，页面会自动等它）：
+**我的**——这台设备上报的清单（只有名字、描述等**元数据**；上报开关默认开，`lumen share off` 可关）。点某个条目的「开启分享」：服务端给设备下发 prepare 指令 → 设备在后台打包（敏感内容命中会被阻止）→ **待确认的草稿**卡出现在页面顶部（设备取指令循环 60 秒一轮，页面会自动等它）：
 
 ![共享库 · 草稿确认卡（桌面客户端）](docs/images/usage-gui-share-draft.png)
 
 选可见性（**团队** / 仅自己）→「发布」→ 进入共享库。全程默认不分享；放弃草稿会删掉设备已打包的内容。
 
-**共享**——你能看到的全部分享（`@发布者` 标注）：条目带完整定义确认框与设备下拉，点导入 → 服务端给你的设备下发 install 指令 → 后台装进你的 agent（skill 建链接、MCP 写配置；缺密钥槽会停在 `needs_secret`，录入后自动重试）。安装状态七种徽标（排队 / 打包中 / 已安装 / 缺密钥 / 冲突 / 已失效 / 安装失败），页面 3 秒轮询刷新。
+**共享**——你能看到的全部分享（`@发布者` 标注）：条目带 SKILL.md 预览确认框与设备下拉，点导入 → 服务端给你的设备下发 install 指令 → 后台装进你的 agent（skill 建链接）。安装状态七种徽标（排队 / 打包中 / 已安装 / 部分安装 / 冲突 / 已失效 / 安装失败），页面 3 秒轮询刷新。
 
 ![共享库 · 已发布条目（桌面客户端）](docs/images/usage-gui-shares.png)
 
-**设备**——你的设备列表（名字、平台、在线状态、检测到的 agent）。设备由后台采集自动登记。
+**设备**——你的设备列表（名字、平台、在线状态、检测到的 agent）。设备由后台采集自动登记；行内可删除登记（级联清该设备的清单 / 安装状态 / 指令）。
 
 ### 4.8 「本机」页：这台设备的状态与动作
 
@@ -338,7 +338,7 @@ lumen.yaml、rules/       # 预留，v1 对账忽略
 
 ### 6.2 密钥槽
 
-`mcp/*.yaml` 里写 `{{lumen-secret:槽名}}`，**值永不进仓库**。槽值的来源按顺序：OS keyring（`lumen secret set` 录入，见 §9）→ 环境变量 `LUMEN_SECRET_<槽名>`。槽名用**大写字母/数字/下划线**（与环境变量约定一致；小写会被拒装）。缺值的条目停在 `needs_secret`，补上后下一轮自动装上。
+`mcp/*.yaml` 里写 `{{lumen-secret:槽名}}`，**值永不进仓库**。槽值的来源按顺序：OS keyring → 环境变量 `LUMEN_SECRET_<槽名>`。槽名用**大写字母/数字/下划线**（与环境变量约定一致；小写会被拒装）。缺值的条目停在 `needs_secret`，补上后下一轮自动装上。
 
 示例（[lumen-test](https://github.com/JJFighting/lumen-test) 是一个可参照的测试仓库）：
 
@@ -418,18 +418,16 @@ lumen mcp uninstall
 - 未登录时工具返回登录指引，进程不退出；登录后不用重启 agent。
 - Codex 沙盒/审批下的表现是已知验收项：不能用就退回简报粘贴 + 界面操作（任务闭环不依赖 MCP）。
 
-## 9. skill / MCP 分享与密钥
+## 9. skill 分享
 
-除对账外，lumen 还有**分享流**（§4.7 的图形入口）：成员本机检测到的 skill 与 MCP 清单自动上报（`lumen share on|off`，默认开、只含元数据不含密钥值）→ 在客户端「共享」页把某个 skill/MCP 发布给团队 → 其他成员一键导入（装进自己的 agent，密钥槽缺值会提示）。
+除对账外，lumen 还有**分享流**（§4.7 的图形入口）：成员本机检测到的 skill 清单自动上报（`lumen share on|off`，默认开、只含元数据）→ 在客户端「共享」页把某个 skill 发布给团队 → 其他成员一键导入（建链接装进自己的 agent）。
 
 ```bash
-lumen secret set <MCP名> <槽名>   # 隐藏输入，存 OS keyring
-lumen secret rm  <MCP名> <槽名>
 lumen library list                # 本机装了哪些分享
 lumen library uninstall <name>    # 本地卸载（服务端状态由守护进程下轮上报收敛）
 ```
 
-密钥槽的取值顺序（分享与对账共用）：keyring → 环境变量 `LUMEN_SECRET_<槽名>`。
+MCP 的分发只走两条路：团队仓库对账（§6 的 `mcp/*.yaml`）与 `lumen mcp`（§8 的看板工具）；资源库里不再分享 MCP。对账条目的密钥槽值来自环境变量 `LUMEN_SECRET_<槽名>`（§6.2）。
 
 ## 10. 服务器网页：同一份界面
 
@@ -452,13 +450,12 @@ lumen library uninstall <name>    # 本地卸载（服务端状态由守护进�
 | `lumen pull <会话行 id> [--cwd <目录>]` | 把 Codex 会话同步到本机 Codex（`$CODEX_HOME/sessions`，未设则 `~/.codex`）并生成一条新会话（§4.3）。`--cwd` 缺省取目录建议（会话原目录 / 同仓库的本机目录），候选不是恰好一个时必须指定。会话行 id 就是详情页地址 `/t/<id>` 里那一个 |
 | `lumen prune-codex` | 清掉老版本误传的 Codex subagent 线程（只删当前登录用户自己的行；升级后跑一次即可） |
 | `lumen allow` / `deny` | 允许/禁止当前目录对应仓库的上传 |
-| `lumen share on\|off` | 打开/关闭 skill 与 MCP **清单**的上报 |
+| `lumen share on\|off` | 打开/关闭 skill **清单**的上报 |
 | `lumen hooks install\|remove\|status [--tool <id>]` | hook 采集条目的安装/卸载/查看（§7；GUI 见 §4.8） |
 | `lumen hook <event> --tool <id>` | hook 接收器（由 agent 工具调用，一般不用手敲；stdin JSON → 本机 spool，永远 exit 0） |
 | `lumen sync <仓库地址> [--ref main]` \| `off` \| `status` | 团队仓库对账（§6；GUI 见 §4.8） |
 | `lumen mcp` | 运行 MCP server（由 agent 启动） |
 | `lumen mcp install [--print]` \| `uninstall` \| `status` | 两家的 lumen MCP 条目（§8） |
-| `lumen secret set\|rm <MCP名> <槽名>` | 共享 MCP 密钥的录入/删除（OS keyring） |
 | `lumen library list` \| `uninstall <name>` | 本机已装分享 / 本地卸载 |
 | `lumen ui` | lumen 界面（§4）：登录与登录后的全部业务。`-tags wails` 构建=桌面窗口+托盘（双击 exe 即是）；默认构建=浏览器窗口。`[--detach] [--browser] [--addr] [--no-open]` |
 | `lumen --host <服务器>` | 无参数启动（双击 exe 等价）时指定登录页预填的服务器地址 |
@@ -482,7 +479,7 @@ lumen library uninstall <name>    # 本地卸载（服务端状态由守护进�
 {
   "mode": "denylist",          // 上传过滤：denylist（默认，deny 才屏蔽）| allowlist（allow 才上传）
   "repos": { "github.com/o/r": { "allowed": false } },
-  "share":  { "catalog": true },   // skill/MCP 清单上报开关（null 视为开）
+  "share":  { "catalog": true },   // skill 清单上报开关（null 视为开）
   "sync":   { "repo": "https://github.com/<团队>/<仓库>.git", "ref": "main" },  // lumen sync 写入
   "theme":  "light"   // 界面主题：省略/“dark”=深色（默认），“light”=亮色；客户端 ☀️/🌙 按钮写入
 }
@@ -518,7 +515,7 @@ lumen library uninstall <name>    # 本地卸载（服务端状态由守护进�
 团队仓库的 `mcp/*.yaml` 用手写子集解析：`args`/`env` 写成下一行缩进的块列表/块映射，不支持流式 `args: [a, b]` 与行内注释；整行注释安全。
 
 **Q：对账装 MCP 时提示密钥缺失？**
-`lumen secret set` 目前只覆盖分享来源；对账条目用环境变量 `LUMEN_SECRET_<槽名>`（槽名原样拼接，推荐全大写）提供值，下一轮自动装上。
+用环境变量 `LUMEN_SECRET_<槽名>`（槽名原样拼接，推荐全大写）提供值，下一轮自动装上。
 
 **Q：卸载 hook / sync 会不会动我自己的配置？**
 不会。hook 安装只写带 lumen 标记的条目（manifest 记账），卸载逐条摘除、他人条目原样；对账卸载遇到成员手改过的内容会自动进备份目录而不是覆盖。

@@ -91,26 +91,6 @@ func serveSkillVersion(mux *http.ServeMux, id string, ver int, files map[string]
 	})
 }
 
-// serveMCPVersion 注册 MCP 版本端点。definition 里 DEMO_K 是槽引用。
-func serveMCPVersion(mux *http.ServeMux, id string, ver int, transport string) {
-	def := map[string]any{"name": "s3mcp", "transport": transport, "command": "npx",
-		"args": []string{"-y", "srv"}, "env": map[string]string{"DEMO_K": "{{lumen-secret:DEMO_K}}"}}
-	if transport == share.TransportSSE {
-		def = map[string]any{"name": "s3mcp", "transport": transport, "url": "https://mcp.example/s"}
-	}
-	d, _ := json.Marshal(def)
-	secrets := []string{"DEMO_K"}
-	if transport == share.TransportSSE {
-		secrets = []string{}
-	}
-	body, _ := json.Marshal(share.ShareVersion{Kind: "mcp", Name: "s3mcp",
-		Version: ver, ContentSHA: "m" + fmt.Sprint(ver),
-		Definition: string(d), Secrets: secrets, Size: 0})
-	mux.HandleFunc("/api/shares/mcp/"+id+"/versions/"+fmt.Sprint(ver), func(w http.ResponseWriter, r *http.Request) {
-		w.Write(body)
-	})
-}
-
 func installJob(id string, ver int, kind string) share.Job {
 	return share.Job{ID: "job-" + id, Kind: "install", ShareID: id,
 		Version: ver, TargetKind: kind}
@@ -227,136 +207,6 @@ func TestInstallSkillRollsBackOnLinkFailure(t *testing.T) {
 	}
 }
 
-func TestInstallMCPSecretFlow(t *testing.T) {
-	mux := http.NewServeMux()
-	serveMCPVersion(mux, "mcp1", 1, share.TransportStdio)
-	f := newInstallFixture(t, mux)
-
-	// keyring 没有值、环境变量没有 → needs_secret，不写任何配置
-	status, detail, err := f.s.runInstall(context.Background(), installJob("mcp1", 1, "mcp"))
-	if err != nil || status != "needs_secret" {
-		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
-	}
-	if !strings.Contains(detail, "DEMO_K") || !strings.Contains(detail, "lumen secret set") {
-		t.Fatalf("detail = %s", detail)
-	}
-	if b, err := os.ReadFile(f.agents.ClaudeJSON); err == nil && strings.Contains(string(b), "npx") {
-		t.Fatalf("claude.json written on needs_secret: %s", b)
-	}
-	if b, err := os.ReadFile(filepath.Join(f.agents.CodexDir, "config.toml")); err == nil && strings.Contains(string(b), "s3mcp") {
-		t.Fatalf("config.toml written on needs_secret: %s", b)
-	}
-	rec, _ := f.s.cfg.Ledger.Get("mcp1")
-	if rec == nil || rec.State != "needs_secret" || rec.Detail != "DEMO_K" {
-		t.Fatalf("rec = %+v", rec)
-	}
-	if rec.EntrySlots == "" || !strings.Contains(rec.EntrySlots, "{{lumen-secret:DEMO_K}}") {
-		t.Fatalf("entry slots = %s", rec.EntrySlots)
-	}
-
-	// 录入（环境变量兜底）→ 下一轮重试 → ok，配置里是明文值
-	t.Setenv("LUMEN_SECRET_DEMO_K", "S3SMOKE-SECRET-PROBE")
-	status, detail, err = f.s.runInstall(context.Background(), installJob("mcp1", 1, "mcp"))
-	if err != nil || status != "ok" {
-		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
-	}
-	if !strings.Contains(detail, "claude") || !strings.Contains(detail, "codex") {
-		t.Fatalf("detail = %s", detail)
-	}
-	// claude.json 与 config.toml 都有条目且值是明文（展开进配置是 §7.8 明示的语义）
-	cb, err := os.ReadFile(f.agents.ClaudeJSON)
-	if err != nil || !strings.Contains(string(cb), "npx") || !strings.Contains(string(cb), "S3SMOKE-SECRET-PROBE") {
-		t.Fatalf("claude.json = %s err=%v", cb, err)
-	}
-	tb, err := os.ReadFile(filepath.Join(f.agents.CodexDir, "config.toml"))
-	if err != nil || !strings.Contains(string(tb), "s3mcp") || !strings.Contains(string(tb), "S3SMOKE-SECRET-PROBE") {
-		t.Fatalf("config.toml = %s err=%v", tb, err)
-	}
-	// 记账 ok，槽引用版条目里没有明文（不存明文裁决）
-	rec, _ = f.s.cfg.Ledger.Get("mcp1")
-	if rec == nil || rec.State != "ok" || rec.EntrySHA == "" {
-		t.Fatalf("rec = %+v", rec)
-	}
-	if strings.Contains(rec.EntrySlots, "S3SMOKE-SECRET-PROBE") {
-		t.Fatal("plaintext leaked into ledger")
-	}
-	// 服务端下发的定义里只有槽引用（LUMEN_SECRET_ 只在本进程内）
-	_ = detail
-}
-
-func TestInstallMCPConflictPreservesForeign(t *testing.T) {
-	mux := http.NewServeMux()
-	serveMCPVersion(mux, "mcp2", 1, share.TransportStdio)
-	f := newInstallFixture(t, mux)
-
-	// codex 预置同名条目（用户自己的），claude 干净
-	if err := os.MkdirAll(f.agents.CodexDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	cfgPath := filepath.Join(f.agents.CodexDir, "config.toml")
-	orig := "# my config\n\n[mcp_servers.s3mcp]\ncommand = \"other\"\n"
-	if err := os.WriteFile(cfgPath, []byte(orig), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
-	status, detail, err := f.s.runInstall(context.Background(), installJob("mcp2", 1, "mcp"))
-	if err != nil || status != "partial" {
-		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
-	}
-	if !strings.Contains(detail, "codex/s3mcp") {
-		t.Fatalf("detail = %s", detail)
-	}
-	// 用户条目原样；claude 照装
-	if b, _ := os.ReadFile(cfgPath); string(b) != orig {
-		t.Fatalf("foreign entry disturbed:\n%s", b)
-	}
-	rec, _ := f.s.cfg.Ledger.Get("mcp2")
-	if rec == nil || rec.State != "partial" || len(rec.Agents) != 1 || rec.Agents[0] != "claude" {
-		t.Fatalf("rec = %+v", rec)
-	}
-}
-
-func TestInstallMCPSSESkipsCodex(t *testing.T) {
-	mux := http.NewServeMux()
-	serveMCPVersion(mux, "mcp3", 1, share.TransportSSE)
-	f := newInstallFixture(t, mux)
-
-	// SSE 无密钥槽 → 直接装；codex 被跳过
-	status, detail, err := f.s.runInstall(context.Background(), installJob("mcp3", 1, "mcp"))
-	if err != nil || status != "ok" {
-		t.Fatalf("status=%s detail=%s err=%v", status, detail, err)
-	}
-	if !strings.Contains(detail, "codex") || !strings.Contains(detail, "跳过") {
-		t.Fatalf("detail = %s", detail)
-	}
-	cb, err := os.ReadFile(f.agents.ClaudeJSON)
-	if err != nil || !strings.Contains(string(cb), `"type":"sse"`) || !strings.Contains(string(cb), "https://mcp.example/s") {
-		t.Fatalf("claude.json = %s err=%v", cb, err)
-	}
-	if b, err := os.ReadFile(filepath.Join(f.agents.CodexDir, "config.toml")); err == nil && strings.Contains(string(b), "s3mcp") {
-		t.Fatalf("codex should be skipped: %s", b)
-	}
-	// 只有 codex 的机器 → unsupported
-	home := t.TempDir()
-	f2agents := agentcfg.Config{CodexDir: filepath.Join(home, "codex"),
-		ClaudeDir: filepath.Join(home, "claude")}
-	if err := os.MkdirAll(f2agents.CodexDir, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	mux2 := http.NewServeMux()
-	serveMCPVersion(mux2, "mcp3b", 1, share.TransportSSE)
-	srv2 := httptest.NewServer(mux2)
-	defer srv2.Close()
-	ledger2, _ := OpenLedger(filepath.Join(t.TempDir(), "s.db"))
-	defer ledger2.Close()
-	s2 := New(Config{ServerURL: srv2.URL, Token: "t", Agents: f2agents,
-		LibraryDir: filepath.Join(t.TempDir(), "lib"), Ledger: ledger2, Quiet: true})
-	status, _, err = s2.runInstall(context.Background(), installJob("mcp3b", 1, "mcp"))
-	if err != nil || status != "unsupported" {
-		t.Fatalf("status=%s err=%v", status, err)
-	}
-}
-
 func TestInstallUnsupportedNoAgents(t *testing.T) {
 	files := map[string][]byte{"SKILL.md": []byte("---\nname: s3demo\ndescription: d\n---\n")}
 	mux := http.NewServeMux()
@@ -388,13 +238,17 @@ func TestInstallSkillVisibleGone(t *testing.T) {
 }
 
 func TestInstallBadTargetKind(t *testing.T) {
+	// mcp 分享已移除：旧服务端下发的 mcp 安装指令走 default 分支终态失败，
+	// 绝不无限重试。空 TargetKind（分享行已删/坏指令）同路。
 	f := newInstallFixture(t, http.NewServeMux())
-	status, detail, err := f.s.runInstall(context.Background(), installJob("x", 1, ""))
-	if err != nil || status != "failed" {
-		t.Fatalf("status=%s err=%v", status, err)
-	}
-	if !strings.Contains(detail, "targetKind") {
-		t.Fatalf("detail = %s", detail)
+	for _, kind := range []string{share.KindMCP, ""} {
+		status, detail, err := f.s.runInstall(context.Background(), installJob("x", 1, kind))
+		if err != nil || status != "failed" {
+			t.Fatalf("targetKind=%q status=%s err=%v", kind, status, err)
+		}
+		if !strings.Contains(detail, "targetKind") {
+			t.Fatalf("detail = %s", detail)
+		}
 	}
 }
 

@@ -113,7 +113,7 @@ func TestPrepareDraftBlocksOnSecret(t *testing.T) {
 	}
 }
 
-// ---- 以下为 2026-11-29 质量审查补的用例：MCP 打包、终态回报、字段契约 ----
+// ---- 以下为 2026-11-29 质量审查补的用例：终态回报、字段契约 ----
 
 // capturedRequest 记一次假服务端收到的请求：原始 body 与 Content-Type（解析
 // multipart 边界要用后者）。
@@ -166,108 +166,6 @@ func skillFixture(t *testing.T) (string, agentcfg.Config) {
 	return dir, agents
 }
 
-// codexMCPFixture 隔离 HOME 并写入给定的 ~/.codex/config.toml，返回填好的
-// agent 配置。
-func codexMCPFixture(t *testing.T, configTOML string) agentcfg.Config {
-	t.Helper()
-	home := t.TempDir()
-	t.Setenv("USERPROFILE", home)
-	t.Setenv("HOME", home)
-	codex := filepath.Join(home, ".codex")
-	if err := os.MkdirAll(codex, 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if err := os.WriteFile(filepath.Join(codex, "config.toml"), []byte(configTOML), 0o644); err != nil {
-		t.Fatal(err)
-	}
-	agents := agentcfg.Config{}
-	if err := agents.Fill(); err != nil {
-		t.Fatal(err)
-	}
-	return agents
-}
-
-// githubTOML 是带 env 密钥的 Codex MCP 配置。
-const githubTOML = `[mcp_servers.github]
-command = "npx"
-args = ["-y", "@modelcontextprotocol/server-github"]
-
-[mcp_servers.github.env]
-GITHUB_TOKEN = "ghp_16C7e42F292c6912E7710c838347Ae178B4a"
-`
-
-// MCP 打包：读原始定义 → 密钥换槽 → 上传。上传里必须有槽引用与槽名清单，
-// 绝不能有原始值。
-func TestPrepareMCPFromCodexConfig(t *testing.T) {
-	agents := codexMCPFixture(t, githubTOML)
-	srv, captured := captureDraftServer(t)
-	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j3", Kind: "prepare", DraftID: "d3", ItemKey: "codex/github", TargetKind: share.KindMCP}
-	status, detail, err := s.runPrepare(context.Background(), job, agents)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status != "ok" {
-		t.Fatalf("status = %s detail = %s", status, detail)
-	}
-	reqs := captured()
-	if len(reqs) != 1 {
-		t.Fatalf("requests = %d", len(reqs))
-	}
-	body := reqs[0].body
-	if strings.Contains(body, "ghp_16C7e42F292c6912E7710c838347Ae178B4a") {
-		t.Fatal("原始密钥值出现在上传里")
-	}
-	if !strings.Contains(body, "{{lumen-secret:GITHUB_TOKEN}}") {
-		t.Fatalf("上传里没有槽引用：%s", body)
-	}
-	if !strings.Contains(body, `["GITHUB_TOKEN"]`) {
-		t.Fatalf("上传里没有槽名清单：%s", body)
-	}
-}
-
-// MCP 有像密钥、却没有规则能成槽的值（--note 不命中敏感词，值像密钥）：
-// 阻断为 failed，明细给出位置，不上传任何东西。
-func TestPrepareMCPBlocksOnLeftover(t *testing.T) {
-	agents := codexMCPFixture(t, `[mcp_servers.leaky]
-command = "some-tool"
-args = ["--note", "sk-ant-abcdefghijklmnopqrst"]
-`)
-	srv, captured := captureDraftServer(t)
-	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j4", Kind: "prepare", DraftID: "d4", ItemKey: "codex/leaky", TargetKind: share.KindMCP}
-	status, detail, err := s.runPrepare(context.Background(), job, agents)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status != "failed" || !strings.Contains(detail, "args[1]") {
-		t.Fatalf("status = %s detail = %s; want failed with leftover args[1]", status, detail)
-	}
-	if reqs := captured(); len(reqs) != 0 {
-		t.Fatalf("被阻断的条目不应有任何上传：%d", len(reqs))
-	}
-}
-
-// MCP 名字本身像密钥：名字会原样进 definition 回显且服务端不扫它，客户端必须拦。
-func TestPrepareMCPNameSecret(t *testing.T) {
-	agents := codexMCPFixture(t, `[mcp_servers.sk-ant-abcdefghijklmnopqrst]
-command = "x"
-`)
-	srv, captured := captureDraftServer(t)
-	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j7", Kind: "prepare", DraftID: "d7", ItemKey: "codex/sk-ant-abcdefghijklmnopqrst", TargetKind: share.KindMCP}
-	status, detail, err := s.runPrepare(context.Background(), job, agents)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if status != "failed" {
-		t.Fatalf("status = %s detail = %s; want failed", status, detail)
-	}
-	if reqs := captured(); len(reqs) != 0 {
-		t.Fatalf("名字命中密钥不应有任何上传：%d", len(reqs))
-	}
-}
-
 // multipartParts 解析捕获到的 multipart 请求，返回表单字段名与文件部件名
 // （各自有序，因为 UploadDraft 按排序写入）。
 func multipartParts(t *testing.T, c capturedRequest) (fields, files []string) {
@@ -297,11 +195,10 @@ func multipartParts(t *testing.T, c capturedRequest) (fields, files []string) {
 }
 
 // 契约（AGENTS.md：协议接缝配契约测试）：两端 multipart 字段名不漂移——
-// skill 恰好是七个表单字段 + archive 文件；MCP 恰好是五个表单字段、无包体。
+// skill 恰好是七个表单字段 + archive 文件。
 // 字段名与服务端 handleDraftUpload 的 FormValue/FormFile 一一对应。
 func TestPrepareDraftMultipartFields(t *testing.T) {
 	dir, agents := skillFixture(t)
-	mcpAgents := codexMCPFixture(t, githubTOML)
 	srv, captured := captureDraftServer(t)
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
 
@@ -309,13 +206,9 @@ func TestPrepareDraftMultipartFields(t *testing.T) {
 	if status, detail, err := s.runPrepare(context.Background(), job, agents); err != nil || status != "ok" {
 		t.Fatalf("skill prepare = %s/%v（detail %s）", status, err, detail)
 	}
-	jobMCP := share.Job{ID: "j6", Kind: "prepare", DraftID: "d6", ItemKey: "codex/github", TargetKind: share.KindMCP}
-	if status, detail, err := s.runPrepare(context.Background(), jobMCP, mcpAgents); err != nil || status != "ok" {
-		t.Fatalf("mcp prepare = %s/%v（detail %s）", status, err, detail)
-	}
 
 	reqs := captured()
-	if len(reqs) != 2 {
+	if len(reqs) != 1 {
 		t.Fatalf("requests = %d", len(reqs))
 	}
 	fields, files := multipartParts(t, reqs[0])
@@ -325,14 +218,6 @@ func TestPrepareDraftMultipartFields(t *testing.T) {
 	}
 	if !slices.Equal(files, []string{"archive"}) {
 		t.Fatalf("skill files = %v; want [archive]", files)
-	}
-	fields, files = multipartParts(t, reqs[1])
-	wantMCPFields := []string{"contentSha", "definition", "kind", "name", "secrets"}
-	if !slices.Equal(fields, wantMCPFields) {
-		t.Fatalf("mcp fields = %v; want %v", fields, wantMCPFields)
-	}
-	if len(files) != 0 {
-		t.Fatalf("mcp 不应有包体文件：%v", files)
 	}
 }
 
@@ -354,19 +239,21 @@ func TestPrepareAbandonedDraft(t *testing.T) {
 	}
 }
 
-// 缺 TargetKind 的指令（旧服务端或坏指令）：终态失败而不是按 itemKey 形状
-// 猜测去重试——冒烟抓到的 bug 就是两端形状约定不一致。
+// 缺 TargetKind 的指令（旧服务端或坏指令）与已移除的 mcp 打包目标：终态失败
+// 而不是按 itemKey 形状猜测去重试——冒烟抓到的 bug 就是两端形状约定不一致。
 func TestPrepareMissingTargetKind(t *testing.T) {
 	_, agents := skillFixture(t)
 	srv, captured := captureDraftServer(t)
 	s := &Syncer{cfg: Config{ServerURL: srv.URL, Token: "tok"}}
-	job := share.Job{ID: "j10", Kind: "prepare", DraftID: "d10", ItemKey: "codex/github"}
-	status, detail, err := s.runPrepare(context.Background(), job, agents)
-	if err != nil {
-		t.Fatalf("缺 TargetKind 应是 failed 终态，不是环境错误：%v", err)
-	}
-	if status != "failed" || detail == "" {
-		t.Fatalf("status = %s detail = %s; want failed with detail", status, detail)
+	for _, target := range []string{"", share.KindMCP} {
+		job := share.Job{ID: "j10", Kind: "prepare", DraftID: "d10", ItemKey: "codex/github", TargetKind: target}
+		status, detail, err := s.runPrepare(context.Background(), job, agents)
+		if err != nil {
+			t.Fatalf("targetKind=%q 应是 failed 终态，不是环境错误：%v", target, err)
+		}
+		if status != "failed" || detail == "" {
+			t.Fatalf("targetKind=%q status = %s detail = %s; want failed with detail", target, status, detail)
+		}
 	}
 	if reqs := captured(); len(reqs) != 0 {
 		t.Fatalf("不应有任何上传：%d", len(reqs))

@@ -243,41 +243,36 @@ func (s *Server) handleDeviceCatalog(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var rep share.CatalogReport
 	if err := json.NewDecoder(r.Body).Decode(&rep); err != nil ||
-		len(rep.Skills)+len(rep.MCPs) > maxCatalogItems {
+		len(rep.Skills) > maxCatalogItems {
 		writeErr(w, 400, "bad_request")
 		return
 	}
-	rows := make([]db.CatalogRow, 0, len(rep.Skills)+len(rep.MCPs))
+	rows := make([]db.CatalogRow, 0, len(rep.Skills))
 	// seen 挡住同一份报告里的重复 Key：device_catalog 的主键是 (device_id, kind,
 	// item_key)，不挡的话重复会撞主键、被误报成 500——那是服务端的错，不是客户端的。
-	seen := make(map[string]bool, len(rep.Skills)+len(rep.MCPs))
-	for _, group := range []struct {
-		kind  string
-		items []share.CatalogItem
-	}{{share.KindSkill, rep.Skills}, {share.KindMCP, rep.MCPs}} {
-		for _, item := range group.items {
-			meta, err := json.Marshal(item)
-			if err != nil || item.Key == "" || item.Name == "" ||
-				len(item.Key) > maxCatalogKey || len(item.Name) > share.MaxNameLen {
-				writeErr(w, 400, "bad_request")
-				return
-			}
-			// E12：行校验（meta 合法 JSON 且非空对象、name 非空），坏行整批 400。
-			if !validCatalogRow(item.Name, string(meta)) {
-				writeErr(w, 400, "bad_catalog_row")
-				return
-			}
-			key := group.kind + "\x00" + item.Key
-			if seen[key] {
-				writeErr(w, 400, "bad_request")
-				return
-			}
-			seen[key] = true
-			rows = append(rows, db.CatalogRow{
-				Kind: group.kind, ItemKey: item.Key, Name: item.Name,
-				ContentSHA: item.ContentSHA, Meta: string(meta),
-			})
+	seen := make(map[string]bool, len(rep.Skills))
+	for _, item := range rep.Skills {
+		meta, err := json.Marshal(item)
+		if err != nil || item.Key == "" || item.Name == "" ||
+			len(item.Key) > maxCatalogKey || len(item.Name) > share.MaxNameLen {
+			writeErr(w, 400, "bad_request")
+			return
 		}
+		// E12：行校验（meta 合法 JSON 且非空对象、name 非空），坏行整批 400。
+		if !validCatalogRow(item.Name, string(meta)) {
+			writeErr(w, 400, "bad_catalog_row")
+			return
+		}
+		key := share.KindSkill + "\x00" + item.Key
+		if seen[key] {
+			writeErr(w, 400, "bad_request")
+			return
+		}
+		seen[key] = true
+		rows = append(rows, db.CatalogRow{
+			Kind: share.KindSkill, ItemKey: item.Key, Name: item.Name,
+			ContentSHA: item.ContentSHA, Meta: string(meta),
+		})
 	}
 	if err := s.DB.ReplaceCatalog(dev.ID, rows); err != nil {
 		writeErr(w, 500, "internal")
@@ -309,35 +304,27 @@ type catalogDeviceRef struct {
 
 // catalogEntry 是归并之后的一个清单条目。
 type catalogEntry struct {
-	Name        string   `json:"name"`
-	ContentSHA  string   `json:"contentSha"`
-	ValidName   bool     `json:"validName"` // 名字能否用于分享
-	NameClash   bool     `json:"nameClash"` // 某台设备上另有同名而不同内容的条目
-	Description string   `json:"description,omitempty"`
-	Size        int64    `json:"size,omitempty"`
-	FileCount   int      `json:"fileCount,omitempty"`
-	Transport   string   `json:"transport,omitempty"`
-	Command     string   `json:"command,omitempty"`
-	Secrets     []string `json:"secrets,omitempty"`
-	HasLeftover bool     `json:"hasLeftover,omitempty"`
-	// LocalOnly：仅本机可用的 MCP（回环地址、绝对路径的命令）。哪台设备上的
-	// 定义是这样的就标上——清单行据此提醒。
-	LocalOnly bool `json:"localOnly,omitempty"`
+	Name        string `json:"name"`
+	ContentSHA  string `json:"contentSha"`
+	ValidName   bool   `json:"validName"` // 名字能否用于分享
+	NameClash   bool   `json:"nameClash"` // 某台设备上另有同名而不同内容的条目
+	Description string `json:"description,omitempty"`
+	Size        int64  `json:"size,omitempty"`
+	FileCount   int    `json:"fileCount,omitempty"`
 	// Problem：这个条目进不了清单的原因（目录里有链接、超过体积上限……）。
 	// 列出它只为让用户看到原因；没有内容指纹，不能发起发布。
 	Problem string             `json:"problem,omitempty"`
 	Devices []catalogDeviceRef `json:"devices"` // 同一份内容在哪几台设备上
 }
 
-// catalogView 是"我的清单"：我的设备，加上它们上报的 skill 与 MCP。
+// catalogView 是"我的清单"：我的设备，加上它们上报的 skill。
 type catalogView struct {
 	Devices []db.Device    `json:"devices"`
 	Skills  []catalogEntry `json:"skills"`
-	MCPs    []catalogEntry `json:"mcps"`
 }
 
 // handleShareCatalog 返回"我的清单"（GET /api/shares/catalog）：当前用户的设备与
-// 清单，跨设备归并——种类、名字、指纹都相同的条目只有一个，Devices 列出它在
+// 清单，跨设备归并——名字、指纹都相同的条目只有一个，Devices 列出它在
 // 哪几台设备上。只看得到自己的设备。
 func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
@@ -354,21 +341,21 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	view := catalogView{Devices: devices, Skills: []catalogEntry{}, MCPs: []catalogEntry{}}
+	view := catalogView{Devices: devices, Skills: []catalogEntry{}}
 	order := make(map[string]int, len(devices)) // 设备在列表里的位置：最近在线的在前
 	for i, d := range devices {
 		order[d.ID] = i
 	}
-	index := map[string]int{} // 内容键 → 在 Skills 或 MCPs 里的下标
+	index := map[string]int{} // 内容键 → 在 Skills 里的下标
 	for _, e := range entries {
+		// 旧服务端二进制对着已迁移的库仍可能写入 mcp 行：归并视图不列。
+		if e.Kind != share.KindSkill {
+			continue
+		}
 		var item share.CatalogItem
 		if err := json.Unmarshal([]byte(e.Meta), &item); err != nil {
 			writeErr(w, 500, "internal")
 			return
-		}
-		list := &view.Skills
-		if e.Kind == share.KindMCP {
-			list = &view.MCPs
 		}
 		// 进不了清单的条目没有内容指纹可归并，而且每台设备上的原因未必一样：
 		// 按设备和条目各列一条。
@@ -378,16 +365,16 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		}
 		i, ok := index[key]
 		if !ok {
-			i = len(*list)
+			i = len(view.Skills)
 			index[key] = i
-			*list = append(*list, catalogEntry{
+			view.Skills = append(view.Skills, catalogEntry{
 				Name:       e.Name,
 				ContentSHA: e.ContentSHA,
 				ValidName:  share.ValidName(e.Name),
 				Problem:    item.Problem,
 			})
 		}
-		entry := &(*list)[i]
+		entry := &view.Skills[i]
 		// 同一份内容的元数据在任何设备上都相同；万一哪台报得不全，用别的设备补上。
 		// 设备的先后取决于 ID，所以不能只认第一台。
 		if entry.Description == "" {
@@ -399,31 +386,18 @@ func (s *Server) handleShareCatalog(w http.ResponseWriter, r *http.Request) {
 		if entry.FileCount == 0 {
 			entry.FileCount = item.FileCount
 		}
-		if entry.Transport == "" {
-			entry.Transport = item.Transport
-		}
-		if entry.Command == "" {
-			entry.Command = item.Command
-		}
-		if len(entry.Secrets) == 0 {
-			entry.Secrets = item.Secrets
-		}
-		entry.HasLeftover = entry.HasLeftover || item.HasLeftover
 		entry.NameClash = entry.NameClash || item.NameClash
-		entry.LocalOnly = entry.LocalOnly || item.LocalOnly
 		entry.Devices = append(entry.Devices, catalogDeviceRef{DeviceID: e.DeviceID, ItemKey: e.ItemKey})
 	}
 	// 设备按"最近在线的在前"排：发布时默认取第一台。同一台设备上有几份时按
 	// 设备上的位置排——SortFunc 不保证稳定，并列时的先后得自己定。
-	for _, list := range [][]catalogEntry{view.Skills, view.MCPs} {
-		for i := range list {
-			slices.SortFunc(list[i].Devices, func(a, b catalogDeviceRef) int {
-				if c := order[a.DeviceID] - order[b.DeviceID]; c != 0 {
-					return c
-				}
-				return strings.Compare(a.ItemKey, b.ItemKey)
-			})
-		}
+	for i := range view.Skills {
+		slices.SortFunc(view.Skills[i].Devices, func(a, b catalogDeviceRef) int {
+			if c := order[a.DeviceID] - order[b.DeviceID]; c != 0 {
+				return c
+			}
+			return strings.Compare(a.ItemKey, b.ItemKey)
+		})
 	}
 	writeJSON(w, 200, view)
 }
@@ -520,7 +494,7 @@ func (s *Server) handleSharePrepare(w http.ResponseWriter, r *http.Request) {
 		ShareID  string `json:"shareId,omitempty"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil ||
-		(in.Kind != share.KindSkill && in.Kind != share.KindMCP) ||
+		in.Kind != share.KindSkill ||
 		in.DeviceID == "" || in.ItemKey == "" {
 		writeErr(w, 400, "bad_request")
 		return
@@ -558,10 +532,10 @@ func writeDBErr(w http.ResponseWriter, err error) {
 }
 
 // handleDraftUpload 设备上传打包好的草稿（只认 Bearer；主设计 §8）。
-// multipart 字段：kind、name、contentSha、definition（JSON）、secrets（JSON 数组：
-// MCP 是槽名清单、skill 必须是空数组——打包时密钥命中是阻断不是转槽）、
-// archiveSha（skill）+ 文件字段 archive（仅 skill）。size 与 fileCount 是客户端
-// 协议字段、服务端不读（drafts 表无对应列，size 在发布时从 manifest 求和）。
+// multipart 字段：kind（只有 skill）、name、contentSha、definition（JSON）、
+// secrets（JSON 数组，必须是空数组——打包时密钥命中是阻断不是转槽）、
+// archiveSha + 文件字段 archive。size 与 fileCount 是客户端协议字段、服务端
+// 不读（drafts 表无对应列，size 在发布时从 manifest 求和）。
 // 服务端纵深：解包逐文件再跑一次 redact 扫描（§10.4），客户端被绕过也拦得住。
 func (s *Server) handleDraftUpload(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
@@ -680,86 +654,9 @@ func (s *Server) handleDraftUpload(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		writeJSON(w, 200, map[string]any{"ok": true})
-
-	case share.KindMCP:
-		var spec share.MCPSpec
-		if err := json.Unmarshal([]byte(definition), &spec); err != nil {
-			writeErr(w, 400, "bad_definition")
-			return
-		}
-		if !share.ValidName(spec.Name) || spec.Name != name {
-			writeErr(w, 400, "bad_name")
-			return
-		}
-		switch spec.Transport {
-		case share.TransportStdio, share.TransportHTTP, share.TransportSSE:
-		default:
-			writeErr(w, 400, "bad_transport")
-			return
-		}
-		if spec.ContentSHA() != contentSha {
-			writeErr(w, 400, "content_sha_mismatch")
-			return
-		}
-		// 槽一致性：definition 里出现的每个 {{lumen-secret:X}} 都在 secrets 清单
-		// 里，反之亦然（leftover 的"阻止"发生在客户端，服务端拿不到原始值）
-		var slots []string
-		if err := json.Unmarshal([]byte(secretsRaw), &slots); err != nil {
-			writeErr(w, 400, "bad_secrets")
-			return
-		}
-		if !sameStrings(collectSlots(spec), slots) {
-			writeErr(w, 400, "secrets_mismatch")
-			return
-		}
-		if err := s.DB.SetDraftReady(draftID, contentSha, "", definition, secretsRaw, 0, 0); err != nil {
-			writeErr(w, 500, "internal")
-			return
-		}
-		writeJSON(w, 200, map[string]any{"ok": true})
 	default:
 		writeErr(w, 400, "bad_request")
 	}
-}
-
-// collectSlots 收集中立定义里出现的全部密钥槽名。
-func collectSlots(spec share.MCPSpec) []string {
-	seen := map[string]bool{}
-	var out []string
-	add := func(v string) {
-		if slot, ok := share.SecretSlot(v); ok && !seen[slot] {
-			seen[slot] = true
-			out = append(out, slot)
-		}
-	}
-	for _, a := range spec.Args {
-		add(a)
-	}
-	for _, v := range spec.Env {
-		add(v)
-	}
-	for _, v := range spec.Headers {
-		add(v)
-	}
-	add(spec.URL)
-	return out
-}
-
-// sameStrings 判断两个槽名集合是否相同（个数相等 + 互为子集，顺序无关）。
-func sameStrings(a, b []string) bool {
-	if len(a) != len(b) {
-		return false
-	}
-	set := make(map[string]bool, len(a))
-	for _, s := range a {
-		set[s] = true
-	}
-	for _, s := range b {
-		if !set[s] {
-			return false
-		}
-	}
-	return true
 }
 
 // deref 解引用 *string，nil 记空串（draft 的可空列在 pending 时的比对）。
@@ -882,7 +779,7 @@ func (s *Server) handleShareDetail(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
 	kind := chi.URLParam(r, "kind")
 	id := chi.URLParam(r, "id")
-	if kind != share.KindSkill && kind != share.KindMCP {
+	if kind != share.KindSkill {
 		writeErr(w, 404, "not_found")
 		return
 	}

@@ -153,7 +153,6 @@ func setupPrivateShare(t *testing.T, tsrv *httptest.Server, env *shareAPIEnv) st
 		Skills: []share.CatalogItem{
 			{Key: "C:\\u\\skills\\priv", Name: "priv", ContentSHA: pm.ContentSHA(), Agents: []string{share.AgentClaude}},
 		},
-		MCPs: []share.CatalogItem{},
 	}
 	if err := putCatalogBody(t, tsrv.URL, env.userToken, rep); err != nil {
 		t.Fatal(err)
@@ -166,58 +165,6 @@ func setupPrivateShare(t *testing.T, tsrv *httptest.Server, env *shareAPIEnv) st
 		t.Fatalf("publish priv = %d", st)
 	}
 	return findShareID(t, tsrv, env.userToken, share.KindSkill, "priv")
-}
-
-// mcpGitHubSpec 是测试 MCP 的中立定义：env 值是 GITHUB_TOKEN 的密钥槽引用。
-func mcpGitHubSpec() share.MCPSpec {
-	return share.MCPSpec{
-		Name: "github", Transport: share.TransportStdio, Command: "npx",
-		Args: []string{"-y", "server-github"},
-		Env:  map[string]string{"GITHUB_TOKEN": "{{lumen-secret:GITHUB_TOKEN}}"},
-	}
-}
-
-// setupMCPShare 发布 alice 的 team MCP（github，带一个密钥槽），返回 share id。
-func setupMCPShare(t *testing.T, tsrv *httptest.Server, env *shareAPIEnv) string {
-	t.Helper()
-	spec := mcpGitHubSpec()
-	def, err := json.Marshal(spec)
-	if err != nil {
-		t.Fatal(err)
-	}
-	rep := share.CatalogReport{
-		Skills: []share.CatalogItem{},
-		MCPs: []share.CatalogItem{{
-			Key: "claude/github", Name: "github", ContentSHA: spec.ContentSHA(),
-			Agents: []string{share.AgentClaude}, Transport: share.TransportStdio,
-			Command: "npx", Secrets: []string{"GITHUB_TOKEN"},
-		}},
-	}
-	if err := putCatalogBody(t, tsrv.URL, env.userToken, rep); err != nil {
-		t.Fatal(err)
-	}
-	draftID := prepareKind(t, tsrv, env.userToken, share.KindMCP, env.deviceID, "claude/github")
-	var buf bytes.Buffer
-	mw := multipart.NewWriter(&buf)
-	for k, v := range map[string]string{
-		"kind":       share.KindMCP,
-		"name":       "github",
-		"contentSha": spec.ContentSHA(),
-		"definition": string(def),
-		"secrets":    `["GITHUB_TOKEN"]`,
-	} {
-		if err := mw.WriteField(k, v); err != nil {
-			t.Fatal(err)
-		}
-	}
-	mw.Close()
-	if st, resp := uploadDraftRaw(t, tsrv, env.userToken, draftID, &buf, mw.FormDataContentType()); st != 200 {
-		t.Fatalf("upload mcp = %d %s", st, resp)
-	}
-	if st := publishDraft(t, tsrv, env.userToken, draftID, "team"); st != 200 {
-		t.Fatalf("publish mcp = %d", st)
-	}
-	return findShareID(t, tsrv, env.userToken, share.KindMCP, "github")
 }
 
 // loginCookie 登录并返回 lumen_session cookie（网页会话）。
@@ -263,6 +210,21 @@ func TestInstallJobVisibilityMatrix(t *testing.T) {
 	if code, _ := jsonRequest(t, tsrv, http.MethodPost, "Bearer "+env.otherToken,
 		"/api/shares/skill/"+teamID+"/install", map[string]string{}); code != 400 {
 		t.Errorf("install without deviceId = %d, want 400", code)
+	}
+
+	// 1b) 已移除的 mcp kind：install / uninstall 一律 404（kind 白名单，与
+	// 可见性无关——此刻这份 team 分享对 bob 是可见的）。prepare 的 kind=mcp → 400。
+	if code, _ := jsonRequest(t, tsrv, http.MethodPost, "Bearer "+env.otherToken,
+		"/api/shares/mcp/"+teamID+"/install", map[string]string{"deviceId": bobDev}); code != 404 {
+		t.Errorf("mcp install = %d, want 404", code)
+	}
+	if code, _ := jsonRequest(t, tsrv, http.MethodPost, "Bearer "+env.otherToken,
+		"/api/shares/mcp/"+teamID+"/uninstall", map[string]string{"deviceId": bobDev}); code != 404 {
+		t.Errorf("mcp uninstall = %d, want 404", code)
+	}
+	if code, _ := jsonRequest(t, tsrv, http.MethodPost, "Bearer "+env.userToken,
+		"/api/shares/prepare", map[string]string{"kind": "mcp", "deviceId": env.deviceID, "itemKey": "claude/github"}); code != 400 {
+		t.Errorf("mcp prepare = %d, want 400", code)
 	}
 
 	// 2) alice 把 shared 关掉 → bob 再建 install → 404（不泄露存在性）
@@ -440,33 +402,21 @@ func TestDeviceInstallsReport(t *testing.T) {
 	}
 }
 
-// TestShareVersionAndPreview 版本定义与 SKILL.md 预览：定义能解回 MCPSpec 且
-// 槽引用完好；预览返回发布的 SKILL.md 正文；坏版本号、不可见分享、坏 kind 拒。
+// TestShareVersionAndPreview 版本定义与 SKILL.md 预览：预览返回发布的 SKILL.md
+// 正文；坏版本号、不可见分享、坏 kind 拒（mcp 分享已移除，kind 一律 404）。
 func TestShareVersionAndPreview(t *testing.T) {
 	_, tsrv, env := newShareEnv(t)
 	teamID, _ := setupInstalledShare(t, tsrv, env)
-	mcpID := setupMCPShare(t, tsrv, env)
 	privID := setupPrivateShare(t, tsrv, env)
 
-	// MCP 版本定义：Definition 能解码回 MCPSpec 且含槽引用；Secrets 列出槽名
-	code, body, _ := authedDo(t, tsrv, "GET", env.otherToken, "/api/shares/mcp/"+mcpID+"/versions/1")
+	// skill 版本定义：Secrets 是空数组（skill 打包不提取密钥槽）
+	code, body, _ := authedDo(t, tsrv, "GET", env.otherToken, "/api/shares/skill/"+teamID+"/versions/1")
 	if code != 200 {
-		t.Fatalf("mcp version = %d %s", code, body)
+		t.Fatalf("skill version = %d %s", code, body)
 	}
 	ver := decode[share.ShareVersion](t, body)
-	if ver.Kind != share.KindMCP || ver.Name != "github" || ver.Version != 1 ||
-		ver.ContentSHA != mcpGitHubSpec().ContentSHA() || ver.ArchiveSHA != "" {
-		t.Fatalf("mcp version = %+v", ver)
-	}
-	var spec share.MCPSpec
-	if err := json.Unmarshal([]byte(ver.Definition), &spec); err != nil {
-		t.Fatalf("definition not decodable: %v (%s)", err, ver.Definition)
-	}
-	if spec.Env["GITHUB_TOKEN"] != "{{lumen-secret:GITHUB_TOKEN}}" {
-		t.Fatalf("spec env = %+v, want slot reference", spec.Env)
-	}
-	if len(ver.Secrets) != 1 || ver.Secrets[0] != "GITHUB_TOKEN" {
-		t.Fatalf("secrets = %+v", ver.Secrets)
+	if ver.Kind != share.KindSkill || ver.Name != "demo" || ver.Version != 1 || len(ver.Secrets) != 0 {
+		t.Fatalf("skill version = %+v", ver)
 	}
 
 	// skill 版本 preview：返回 SKILL.md 正文（与发布包内容一致）
@@ -481,15 +431,16 @@ func TestShareVersionAndPreview(t *testing.T) {
 		t.Fatalf("skillMd = %q, want %q", prev.SkillMd, "hello")
 	}
 
-	// 坏版本号 / 坏 kind / 不可见分享 → 404
+	// 坏版本号 / 坏 kind（含已移除的 mcp）/ 不可见分享 → 404
 	for _, path := range []string{
 		"/api/shares/skill/" + teamID + "/versions/0",
 		"/api/shares/skill/" + teamID + "/versions/0/preview",
 		"/api/shares/skill/" + teamID + "/versions/abc",
 		"/api/shares/skill/" + privID + "/versions/1", // bob 不可见
 		"/api/shares/skill/" + privID + "/versions/1/preview",
-		"/api/shares/mcp/" + mcpID + "/versions/1/preview", // preview 仅 skill
-		"/api/shares/worm/" + teamID + "/versions/1",       // 坏 kind
+		"/api/shares/mcp/" + teamID + "/versions/1",         // kind 已不支持
+		"/api/shares/mcp/" + teamID + "/versions/1/preview", // preview 仅 skill
+		"/api/shares/worm/" + teamID + "/versions/1",        // 坏 kind
 	} {
 		if code, _, _ = authedDo(t, tsrv, "GET", env.otherToken, path); code != 404 {
 			t.Errorf("GET %s = %d, want 404", path, code)

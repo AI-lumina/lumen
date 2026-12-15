@@ -19,7 +19,7 @@
 
 ## 1. 本地构建发行包（必做，别用旧包）
 
-⚠️ **`dist/` 里已有的 zip 是旧版本**（不含脱敏 JSON 修复、前端退出按钮、skill/MCP 分享 S1）。
+⚠️ **`dist/` 里已有的 zip 是旧版本**（不含脱敏 JSON 修复、前端退出按钮、skill 分享 S1）。
 部署前先在本地仓库重新构建：
 
 ```bash
@@ -177,7 +177,7 @@ curl -s -X POST https://lumen.example.com/api/auth/password/login \
    登录（或命令行 `lumen login https://lumen.example.com`，浏览器设备码授权）→ token 存入系统凭据管理器。
 3. `lumen install`：复制到稳定路径（`defaults.json` 一并拷过去）+ 注册开机自启 + 立即拉起后台采集。
 
-> **分享 S1 提醒**：当前版本客户端默认把本机 skill / MCP 的**元数据**（名称/描述/指纹，
+> **分享 S1 提醒**：当前版本客户端默认把本机 skill 的**元数据**（名称/描述/指纹，
 > 无内容、无密钥）上报到服务端。如不想要，`lumen share off` 一条命令关掉。
 
 ## 10. 升级

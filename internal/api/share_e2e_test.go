@@ -2,7 +2,6 @@ package api
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -43,6 +42,8 @@ func TestShareLoopAgainstServer(t *testing.T) {
 		t.Fatal(err)
 	}
 	const key = "ghp_" + "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA" // 符合真实令牌的形态
+	// claude.json 里带着一个 MCP 与登录账号：清单不再上报 MCP，这些值不能出现在
+	// 上报与服务端存下的行里。
 	claudeJSON := `{"oauthAccount":{"accountUuid":"private-account-uuid"},"mcpServers":{"github":{"type":"stdio",` +
 		`"command":"npx","args":["-y","server-github"],"env":{"GITHUB_TOKEN":"` + key + `"}}}}`
 	if err := os.WriteFile(filepath.Join(home, ".claude.json"), []byte(claudeJSON), 0o644); err != nil {
@@ -70,9 +71,10 @@ func TestShareLoopAgainstServer(t *testing.T) {
 	}
 	devID := devices[0].ID
 
-	// 清单里的 skill 与 MCP 都来自真实文件。devices 与设备列表一样是 db.Device
-	// 序列化的：同样不许带出用户的内部 ID（db.Device.UserID 的 json:"-"）。
-	// 大小写不敏感地匹配，删 tag 后的默认形态 "UserID" 也算泄漏。
+	// 清单里的 skill 来自真实文件；claude.json 里的 MCP 不再上报。devices 与
+	// 设备列表一样是 db.Device 序列化的：同样不许带出用户的内部 ID
+	// （db.Device.UserID 的 json:"-"）。大小写不敏感地匹配，删 tag 后的默认
+	// 形态 "UserID" 也算泄漏。
 	raw := mustGet(t, ts, "Bearer "+token, "/api/shares/catalog")
 	for _, leak := range []string{"userid", "user_id"} {
 		if strings.Contains(strings.ToLower(string(raw)), leak) {
@@ -86,31 +88,18 @@ func TestShareLoopAgainstServer(t *testing.T) {
 		!strings.HasSuffix(filepath.ToSlash(demo.Devices[0].ItemKey), "/demo") {
 		t.Errorf("demo = %+v", demo)
 	}
-	if len(view.MCPs) != 1 {
-		t.Fatalf("mcp = %+v", view.MCPs)
-	}
-	if github := view.MCPs[0]; github.Name != "github" || github.Command != "npx" || github.Transport != "stdio" ||
-		!reflect.DeepEqual(github.Secrets, []string{"GITHUB_TOKEN"}) || github.Devices[0].ItemKey != "claude/github" {
-		t.Errorf("github = %+v", github)
+	if len(view.Skills) != 1 {
+		t.Errorf("清单应只有 skill，实际 %+v", view.Skills)
 	}
 
-	// 不变量（设计文档 §10.3）：服务端收到并存下的清单里没有密钥值、登录账号、args。
-	var meta string
-	if err := s.DB.QueryRow(`SELECT meta FROM device_catalog WHERE name='github'`).Scan(&meta); err != nil {
-		t.Fatal(err)
-	}
-	var item map[string]any
-	if err := json.Unmarshal([]byte(meta), &item); err != nil {
-		t.Fatal(err)
-	}
-	for _, absent := range []string{"args", "url", "env", "headers"} {
-		if _, ok := item[absent]; ok {
-			t.Errorf("清单条目里不该有 %q：%s", absent, meta)
-		}
+	// 不变量：MCP（连同密钥值、登录账号）不进清单——服务端没有它的行。
+	var mcpRows int
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM device_catalog WHERE name='github'`).Scan(&mcpRows); err != nil || mcpRows != 0 {
+		t.Errorf("device_catalog 里出现了 MCP 行：%d（%v）", mcpRows, err)
 	}
 	for _, leak := range []string{key, "private-account-uuid", "server-github"} {
-		if strings.Contains(meta, leak) {
-			t.Errorf("服务端存下的清单里带出了 %q", leak)
+		if strings.Contains(string(raw), leak) {
+			t.Errorf("清单响应带出了 %q", leak)
 		}
 	}
 
@@ -133,7 +122,7 @@ func TestShareLoopAgainstServer(t *testing.T) {
 
 	// 重启之后指纹不在了，会重新登记并重新上报一次；两者都幂等，库里不会多出来。
 	library.New(cfg).Tick(context.Background())
-	for table, want := range map[string]int{"devices": 1, "device_catalog": 2} {
+	for table, want := range map[string]int{"devices": 1, "device_catalog": 1} {
 		var n int
 		if err := s.DB.QueryRow(`SELECT COUNT(*) FROM ` + table).Scan(&n); err != nil || n != want {
 			t.Errorf("%s 有 %d 行（%v），want %d", table, n, err, want)
@@ -155,8 +144,8 @@ func TestShareLoopAgainstServer(t *testing.T) {
 		t.Fatalf("移除后 = %+v，want 重新登记出的一台新设备（旧的是 %s）", devs, devID)
 	}
 	var n int
-	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM device_catalog`).Scan(&n); err != nil || n != 2 {
-		t.Errorf("device_catalog 有 %d 行（%v），want 2（新设备重新上报）", n, err)
+	if err := s.DB.QueryRow(`SELECT COUNT(*) FROM device_catalog`).Scan(&n); err != nil || n != 1 {
+		t.Errorf("device_catalog 有 %d 行（%v），want 1（新设备重新上报）", n, err)
 	}
 }
 

@@ -7,7 +7,6 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
-	"strings"
 	"testing"
 
 	"lumen/internal/share"
@@ -36,59 +35,10 @@ func TestHandleRevokedMarksLedgerOnly(t *testing.T) {
 	}
 }
 
-func TestRetryNeedsSecretAfterSlotFilled(t *testing.T) {
-	mux := http.NewServeMux()
-	serveMCPVersion(mux, "rt1", 1, share.TransportStdio)
-	f := newInstallFixture(t, mux)
-
-	// 先装出 needs_secret
-	status, _, err := f.s.runInstall(context.Background(), installJob("rt1", 1, "mcp"))
-	if err != nil || status != "needs_secret" {
-		t.Fatalf("status=%s err=%v", status, err)
-	}
-	// 没录值：retry 保持 needs_secret
-	f.s.retryNeedsSecret(context.Background())
-	got, _ := f.s.cfg.Ledger.Get("rt1")
-	if got == nil || got.State != "needs_secret" {
-		t.Fatalf("after empty retry = %+v", got)
-	}
-	// 录值（环境变量兜底）：retry 装上 → 记账 ok、配置有明文
-	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
-	f.s.retryNeedsSecret(context.Background())
-	got, _ = f.s.cfg.Ledger.Get("rt1")
-	if got == nil || got.State != "ok" {
-		t.Fatalf("after filled retry = %+v", got)
-	}
-	cb, err := os.ReadFile(f.agents.ClaudeJSON)
-	if err != nil || !strings.Contains(string(cb), `"v1"`) {
-		t.Fatalf("claude.json = %s err=%v", cb, err)
-	}
-}
-
-func TestRetryNeedsSecretGoneMarksRevoked(t *testing.T) {
-	// 版本端点 404：不可见 → 记账标 source_revoked，不再重试
-	mux := http.NewServeMux()
-	mux.HandleFunc("/api/shares/mcp/rt2/versions/1", func(w http.ResponseWriter, r *http.Request) {
-		http.Error(w, "not_found", http.StatusNotFound)
-	})
-	f := newInstallFixture(t, mux)
-	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "mcp", ShareID: "rt2",
-		Name: "s3mcp", Version: 1, ContentSHA: "x", State: "needs_secret",
-		Detail: "K"}); err != nil {
-		t.Fatal(err)
-	}
-	f.s.retryNeedsSecret(context.Background())
-	got, _ := f.s.cfg.Ledger.Get("rt2")
-	if got == nil || got.State != "source_revoked" {
-		t.Fatalf("got = %+v", got)
-	}
-}
-
 func TestReportInstallsStates(t *testing.T) {
-	mux := http.NewServeMux()
-	serveMCPVersion(mux, "rp1", 1, share.TransportStdio)
 	var reported []share.InstallReport
 	installedCalled := false
+	mux := http.NewServeMux()
 	mux.HandleFunc("/api/device/installs", func(w http.ResponseWriter, r *http.Request) {
 		b, _ := io.ReadAll(r.Body)
 		json.Unmarshal(b, &reported)
@@ -96,17 +46,13 @@ func TestReportInstallsStates(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	f := newInstallFixture(t, mux)
-	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
-	if status, _, err := f.s.runInstall(context.Background(), installJob("rp1", 1, "mcp")); err != nil || status != "ok" {
-		t.Fatalf("install status=%s", status)
-	}
-	// 再装一个 skill（同夹具同记账）并手动塞一条 conflict 记账（指令链路
-	// 写入的状态保持原值）
+	// 装一个 skill（记账 ok）
 	files := map[string][]byte{"SKILL.md": []byte("---\nname: s3demo\ndescription: d\n---\n")}
 	serveSkillVersion(mux, "rp2", 1, files)
-	if status, _, ierr := f.s.runInstall(context.Background(), installJob("rp2", 1, "skill")); ierr != nil || status != "ok" {
-		t.Fatalf("skill install status=%s err=%v", status, ierr)
+	if status, _, err := f.s.runInstall(context.Background(), installJob("rp2", 1, "skill")); err != nil || status != "ok" {
+		t.Fatalf("skill install status=%s err=%v", status, err)
 	}
+	// 手动塞一条 conflict 记账（指令链路写入的状态保持原值）
 	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "skill", ShareID: "rp3",
 		Name: "x", Version: 1, ContentSHA: "y", State: "conflict", Detail: "z"}); err != nil {
 		t.Fatal(err)
@@ -117,6 +63,11 @@ func TestReportInstallsStates(t *testing.T) {
 		LinkPaths: []string{filepath.Join(f.libDir, "nope-link")}, State: "ok"}); err != nil {
 		t.Fatal(err)
 	}
+	// 分享来源的 mcp 记账行是历史遗留（分享流已移除）：不上报
+	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "mcp", ShareID: "rp5",
+		Name: "m", Version: 1, ContentSHA: "x", State: "ok"}); err != nil {
+		t.Fatal(err)
+	}
 	f.s.reportInstalls(context.Background())
 	if !installedCalled {
 		t.Fatal("PUT /api/device/installs not called")
@@ -124,9 +75,6 @@ func TestReportInstallsStates(t *testing.T) {
 	byID := map[string]share.InstallReport{}
 	for _, r := range reported {
 		byID[r.ShareID] = r
-	}
-	if byID["rp1"].State != "ok" || byID["rp1"].Version != 1 {
-		t.Fatalf("rp1 = %+v", byID["rp1"])
 	}
 	if byID["rp2"].State != "ok" {
 		t.Fatalf("rp2 = %+v", byID["rp2"])
@@ -137,19 +85,18 @@ func TestReportInstallsStates(t *testing.T) {
 	if byID["rp4"].State != "missing" {
 		t.Fatalf("rp4 = %+v", byID["rp4"])
 	}
-	// modified：改掉 codex 条目后核对为 modified
-	cfgPath := filepath.Join(f.agents.CodexDir, "config.toml")
-	tb, rerr := os.ReadFile(cfgPath)
-	if rerr != nil {
-		t.Fatal(rerr)
+	if _, ok := byID["rp5"]; ok {
+		t.Fatalf("历史 mcp 行不应上报：%+v", byID["rp5"])
 	}
-	if err := os.WriteFile(cfgPath, []byte(strings.Replace(string(tb), `"srv"`, `"srv-x"`, 1)), 0o644); err != nil {
+	// modified：改掉已装 skill 的内容后核对为 modified
+	skillMD := filepath.Join(f.libDir, "skills", "rp2", "1", "SKILL.md")
+	if err := os.WriteFile(skillMD, []byte("---\nname: s3demo\ndescription: d\n---\nchanged"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	f.s.reportInstalls(context.Background())
 	for _, r := range reported {
-		if r.ShareID == "rp1" && r.State != "modified" {
-			t.Fatalf("rp1 after modify = %+v", r)
+		if r.ShareID == "rp2" && r.State != "modified" {
+			t.Fatalf("rp2 after modify = %+v", r)
 		}
 	}
 }
@@ -167,8 +114,14 @@ func TestReportInstallsFiltersGitEntries(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	f := newInstallFixture(t, mux)
-	// 一条普通分享记账 + 两条 git 来源记账（不同形态：ok 与 needs_secret）
-	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "mcp", ShareID: "srv-share",
+	// 一条普通分享记账（skill）+ 一条分享来源的 mcp 历史遗留 + 两条 git 来源
+	// 记账（不同形态：ok 与 needs_secret）——后三类都不上报
+	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "skill", ShareID: "srv-share",
+		Name: "s", Version: 1, ContentSHA: "x", State: "ok", EntityDir: ".",
+		LinkPaths: []string{"."}}); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.s.cfg.Ledger.Upsert(InstallRecord{Kind: "mcp", ShareID: "srv-share-old",
 		Name: "m", Version: 1, ContentSHA: "x", State: "ok"}); err != nil {
 		t.Fatal(err)
 	}
@@ -185,7 +138,7 @@ func TestReportInstallsFiltersGitEntries(t *testing.T) {
 		t.Fatal("PUT /api/device/installs not called")
 	}
 	if len(reported) != 1 || reported[0].ShareID != "srv-share" {
-		t.Fatalf("应只上报非 git 行：%+v", reported)
+		t.Fatalf("应只上报非 git 的 skill 行：%+v", reported)
 	}
 }
 
@@ -195,7 +148,8 @@ func TestReportInstallsSkipsUnchangedPut(t *testing.T) {
 	puts := 0
 	fail := false
 	mux := http.NewServeMux()
-	serveMCPVersion(mux, "rp9", 1, share.TransportStdio)
+	files := map[string][]byte{"SKILL.md": []byte("---\nname: s3demo\ndescription: d\n---\n")}
+	serveSkillVersion(mux, "rp9", 1, files)
 	mux.HandleFunc("/api/device/installs", func(w http.ResponseWriter, r *http.Request) {
 		puts++
 		if fail {
@@ -205,8 +159,7 @@ func TestReportInstallsSkipsUnchangedPut(t *testing.T) {
 		w.WriteHeader(http.StatusOK)
 	})
 	f := newInstallFixture(t, mux)
-	t.Setenv("LUMEN_SECRET_DEMO_K", "v1")
-	if status, _, err := f.s.runInstall(context.Background(), installJob("rp9", 1, "mcp")); err != nil || status != "ok" {
+	if status, _, err := f.s.runInstall(context.Background(), installJob("rp9", 1, "skill")); err != nil || status != "ok" {
 		t.Fatalf("install status=%s err=%v", status, err)
 	}
 	ctx := context.Background()
@@ -229,13 +182,9 @@ func TestReportInstallsSkipsUnchangedPut(t *testing.T) {
 		t.Fatalf("载荷没变不应再 PUT，实际 %d", puts)
 	}
 
-	// 本机核对结果变了（codex 条目被改 → modified）：载荷变 → 再 PUT
-	cfgPath := filepath.Join(f.agents.CodexDir, "config.toml")
-	tb, rerr := os.ReadFile(cfgPath)
-	if rerr != nil {
-		t.Fatal(rerr)
-	}
-	if err := os.WriteFile(cfgPath, []byte(strings.Replace(string(tb), `"srv"`, `"srv-x"`, 1)), 0o644); err != nil {
+	// 本机核对结果变了（已装 skill 的内容被改 → modified）：载荷变 → 再 PUT
+	skillMD := filepath.Join(f.libDir, "skills", "rp9", "1", "SKILL.md")
+	if err := os.WriteFile(skillMD, []byte("---\nname: s3demo\ndescription: d\n---\nchanged"), 0o644); err != nil {
 		t.Fatal(err)
 	}
 	f.s.reportInstalls(ctx)
@@ -259,5 +208,15 @@ func TestCurrentInstallStateForeignLinkIsMissing(t *testing.T) {
 	linkDir(t, filepath.Join(f.libDir, "skills", "share-b", "1"), p)
 	if got := f.s.currentInstallState(*rec); got != "missing" {
 		t.Fatalf("state = %s; want missing", got)
+	}
+}
+
+// currentInstallState 对非 skill 记账行（历史遗留的 mcp）不核对本机，
+// 原样返回记账状态。
+func TestCurrentInstallStateNonSkillKeepsState(t *testing.T) {
+	rec := InstallRecord{Kind: "mcp", ShareID: "old-mcp", Name: "m",
+		Version: 1, ContentSHA: "x", State: "ok"}
+	if got := (&Syncer{}).currentInstallState(rec); got != "ok" {
+		t.Fatalf("state = %s; want ok（原样保留）", got)
 	}
 }

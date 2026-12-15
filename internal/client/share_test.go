@@ -114,6 +114,52 @@ func TestShareAPICalls(t *testing.T) {
 	}
 }
 
+// 登录接管面：similar 把名字与平台编进查询串、解析 device（null → nil）；
+// takeover 发 deviceId + 登记信息。
+func TestSimilarAndTakeoverCalls(t *testing.T) {
+	var got []string
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("Authorization") != "Bearer t1" {
+			t.Errorf("auth = %q", r.Header.Get("Authorization"))
+		}
+		got = append(got, r.Method+" "+r.URL.Path+"?"+r.URL.RawQuery)
+		switch r.Method + " " + r.URL.Path {
+		case "GET /api/device/similar":
+			if r.URL.Query().Get("name") != "pc" || r.URL.Query().Get("platform") != "windows" {
+				t.Errorf("similar query = %s", r.URL.RawQuery)
+			}
+			_, _ = w.Write([]byte(`{"device":{"id":"d-old","name":"pc","platform":"windows","lastSeenAt":1,"createdAt":2}}`))
+		case "POST /api/device/takeover":
+			var in struct {
+				DeviceID string `json:"deviceId"`
+				share.DeviceInfo
+			}
+			if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.DeviceID != "d-old" ||
+				in.Name != "pc" || in.Version != "v2" {
+				t.Errorf("takeover body = %+v, %v", in, err)
+			}
+			_, _ = w.Write([]byte(`{"device":{"id":"d-old","name":"pc","version":"v2"}}`))
+		default:
+			t.Errorf("unexpected %s %s", r.Method, r.URL.Path)
+		}
+	}))
+	defer srv.Close()
+	ctx := context.Background()
+
+	old, err := SimilarDevice(ctx, srv.URL, "t1", "pc", "windows")
+	if err != nil || old == nil || old.ID != "d-old" {
+		t.Fatalf("SimilarDevice = %+v, %v", old, err)
+	}
+	dev, err := TakeoverDevice(ctx, srv.URL, "t1", old.ID, share.DeviceInfo{Name: "pc", Platform: "windows", Version: "v2"})
+	if err != nil || dev.ID != "d-old" || dev.Version != "v2" {
+		t.Errorf("TakeoverDevice = %+v, %v", dev, err)
+	}
+	want := []string{"GET /api/device/similar?name=pc&platform=windows", "POST /api/device/takeover?"}
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("请求 = %v, want %v", got, want)
+	}
+}
+
 func TestShareAPIServerError(t *testing.T) {
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusUnauthorized)

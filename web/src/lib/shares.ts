@@ -32,12 +32,6 @@ export const AGENT_LABEL: Record<string, string> = {
   workbuddy: "WorkBuddy",
   zcode: "ZCode",
 };
-export const TRANSPORT_LABEL: Record<string, string> = {
-  stdio: "本地进程",
-  http: "HTTP",
-  sse: "SSE",
-};
-
 // 一行清单能做什么：开启分享 / 给已有的分享发新版本 / 已是最新 / 不能分享。
 export type CatalogAction =
   | { type: "share" }
@@ -52,7 +46,7 @@ export type CatalogAction =
 // 一行就是在选哪一份，发布时服务端还会就同名替换要一次确认。
 export function catalogAction(
   entry: CatalogEntry,
-  kind: "skill" | "mcp",
+  kind: "skill",
   myShares: ShareRow[],
 ): CatalogAction {
   if (entry.problem) return { type: "blocked", reason: "problem" };
@@ -63,16 +57,11 @@ export function catalogAction(
   return { type: "publish", shareId: published.id };
 }
 
-// clashWhere 是「同名但内容不同」时这一份在哪：skill 是设备上的真实路径，MCP
-// 是 <agent>/<名字>。提示里说清楚分享的是哪一份，用户不用猜。
-export function clashWhere(kind: "skill" | "mcp", entry: CatalogEntry): string {
-  const key = entry.devices[0]?.itemKey ?? "";
-  if (!key) return "";
-  if (kind === "skill") return key;
-  const agent = key.split("/")[0] ?? "";
-  return [AGENT_LABEL[agent] ?? agent, TRANSPORT_LABEL[entry.transport ?? ""]]
-    .filter(Boolean)
-    .join(" · ");
+// clashWhere 是「同名但内容不同」时这一份在哪：skill 是设备上的真实路径。
+// 提示里说清楚分享的是哪一份，用户不用猜。
+export function clashWhere(kind: "skill", entry: CatalogEntry): string {
+  if (kind !== "skill") return "";
+  return entry.devices[0]?.itemKey ?? "";
 }
 
 // describeShareError 把分享操作的错误码翻成可读文案（未知码原样透出，便于

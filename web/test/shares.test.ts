@@ -50,12 +50,6 @@ test("已发布、本机内容变了：发布新版本，带上分享 id", () =>
   expect(got).toEqual({ type: "publish", shareId: "s1" });
 });
 
-test("同名的分享是另一种类型时不算已发布", () => {
-  expect(catalogAction(entry(), "skill", [share({ kind: "mcp" })])).toEqual({
-    type: "share",
-  });
-});
-
 test("名字不能用于分享：不给动作", () => {
   expect(catalogAction(entry({ validName: false }), "skill", [])).toEqual({
     type: "blocked",
@@ -82,16 +76,13 @@ test("同名不同内容不是拦截理由：照常开启分享或发新版本",
   ).toEqual({ type: "publish", shareId: "s1" });
 });
 
-test("同名提示要说明这一份是哪个：skill 给路径，MCP 给 agent 与接法", () => {
+test("同名提示要说明这一份是哪个：skill 给设备上的路径", () => {
   expect(
     clashWhere(
       "skill",
       entry({ devices: [{ deviceId: "d1", itemKey: "C:\\u\\.agents\\skills\\demo" }] }),
     ),
   ).toBe("C:\\u\\.agents\\skills\\demo");
-  expect(
-    clashWhere("mcp", entry({ transport: "http", devices: [{ deviceId: "d1", itemKey: "codex/demo" }] })),
-  ).toBe("Codex · HTTP");
   expect(clashWhere("skill", entry())).toBe("");
 });
 

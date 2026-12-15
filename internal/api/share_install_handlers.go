@@ -37,7 +37,7 @@ func (s *Server) handleInstallJob(w http.ResponseWriter, r *http.Request, kind s
 	user := UserFrom(r)
 	shareKind := chi.URLParam(r, "kind")
 	id := chi.URLParam(r, "id")
-	if shareKind != share.KindSkill && shareKind != share.KindMCP {
+	if shareKind != share.KindSkill {
 		writeErr(w, 404, "not_found")
 		return
 	}
@@ -90,11 +90,11 @@ func (s *Server) handleJobStatus(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleShareVersion 版本定义（GET /api/shares/{kind}/{id}/versions/{v}）。
-// 设备装 MCP 与网页确认框都从这里取。可见性经 GetShareRow（唯一谓词）。
+// 设备装 skill 与网页确认框都从这里取。可见性经 GetShareRow（唯一谓词）。
 func (s *Server) handleShareVersion(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
 	id := chi.URLParam(r, "id")
-	if chi.URLParam(r, "kind") != share.KindSkill && chi.URLParam(r, "kind") != share.KindMCP {
+	if chi.URLParam(r, "kind") != share.KindSkill {
 		writeErr(w, 404, "not_found")
 		return
 	}
@@ -112,26 +112,17 @@ func (s *Server) handleShareVersion(w http.ResponseWriter, r *http.Request) {
 		writeDBErr(w, err)
 		return
 	}
-	// 仅本机可用按定义现算（与设备扫描同一个判定函数），不另存一列。
-	localOnly := false
-	if det.Kind == share.KindMCP {
-		var spec share.MCPSpec
-		if json.Unmarshal([]byte(det.Definition), &spec) == nil {
-			localOnly = share.MCPLocalOnly(spec)
-		}
-	}
 	writeJSON(w, 200, share.ShareVersion{
 		Kind: det.Kind, Name: det.Name, Version: det.Version,
 		ContentSHA: det.ContentSHA, ArchiveSHA: det.ArchiveSHA,
 		Definition: det.Definition, Size: det.Size,
-		Secrets:   decodeStringArray(det.Secrets),
-		LocalOnly: localOnly,
+		Secrets: decodeStringArray(det.Secrets),
 	})
 }
 
 // handleShareVersionPreview 是 skill 版本的 SKILL.md 正文（网页确认框用，
 // 主设计 §9）。服务端从 BlobDir 的归档里抽 SKILL.md——归档在发布时已经
-// 过服务端深扫，这里没有新风险面。MCP 没有归档，404。
+// 过服务端深扫，这里没有新风险面。非 skill 没有归档，404。
 func (s *Server) handleShareVersionPreview(w http.ResponseWriter, r *http.Request) {
 	user := UserFrom(r)
 	id := chi.URLParam(r, "id")

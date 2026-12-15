@@ -89,8 +89,7 @@ func DeleteMCP(c Config, agent, name string, backupDir string) (bool, error) {
 // 不存在返回空切片：这台机器没装或没配过，不是错误。解析失败返回错误，调用方
 // 把它记成"这个 agent 的 MCP 读不了"，不影响别的。
 //
-// 读出来的定义里，值都还是原样（含密钥）；换成密钥槽是调用方的事
-// （share.ExtractSecrets）。
+// 读出来的定义里，值都还是原样（含密钥）；要不要换写成密钥槽由调用方决定。
 func (c Config) ReadMCP(agent string) ([]share.MCPSpec, error) {
 	as, ok := Spec(agent)
 	if !ok {

@@ -46,13 +46,11 @@ func (s *Syncer) runPrepare(ctx context.Context, job share.Job, agents agentcfg.
 		return "failed", "草稿已被放弃，无法打包", nil
 	case strings.ContainsRune(job.ItemKey, 0):
 		return "", "", fmt.Errorf("bad item_key")
-	case job.TargetKind == share.KindMCP:
-		return s.prepareMCP(ctx, job, agents)
 	case job.TargetKind == share.KindSkill:
 		return s.prepareSkill(ctx, job, agents)
 	default:
-		// 服务端总会带 TargetKind（草稿行必有 kind）；空值只可能是旧服务端
-		// 或坏指令——重试不会变好，终态失败而不是无限重试。
+		// 服务端总会带 TargetKind（草稿行必有 kind）；mcp 分享已移除，旧服务端
+		// 下发的非 skill 打包指令重试不会变好——终态失败而不是无限重试。
 		return "failed", fmt.Sprintf("指令缺少打包目标（targetKind=%q）", job.TargetKind), nil
 	}
 }
@@ -180,63 +178,6 @@ func (s *Syncer) prepareSkill(ctx context.Context, job share.Job, agents agentcf
 type blockedErr struct{ detail string }
 
 func (e blockedErr) Error() string { return "blocked: " + e.detail }
-
-// prepareMCP 打包一个 MCP 条目：读原始定义 → 提取密钥槽 → leftover 阻断 → 上传。
-// item_key = <agent>/<name>（与扫描端一致）；从该 agent 的配置读出的是原始值版本。
-func (s *Syncer) prepareMCP(ctx context.Context, job share.Job, agents agentcfg.Config) (string, string, error) {
-	agent, name, found := strings.Cut(job.ItemKey, "/")
-	if !found || name == "" {
-		return "failed", fmt.Sprintf("坏掉的 MCP item_key：%q", job.ItemKey), nil
-	}
-	if !slices.Contains(share.SupportedAgents, agent) {
-		return "failed", "不支持的 agent：" + agent, nil
-	}
-	if redact.ContainsSecret(name) {
-		// 名字会原样进 definition 与表单字段回显，服务端不扫它——这里拦住，
-		// 明细里也不回显名字本身。
-		return "failed", "MCP 名字命中密钥规则，不能分享", nil
-	}
-	specs, err := agents.ReadMCP(agent)
-	if err != nil {
-		return "", "", err
-	}
-	var raw *share.MCPSpec
-	for i := range specs {
-		if specs[i].Name == name {
-			raw = &specs[i]
-			break
-		}
-	}
-	if raw == nil {
-		return "", "", fmt.Errorf("mcp %s not found in %s config", name, agent)
-	}
-	masked, slots, leftover := share.ExtractSecrets(*raw, redact.ContainsSecret)
-	if len(leftover) > 0 {
-		return "failed", "有像密钥的值没有规则能变成槽：" + strings.Join(leftover, "; "), nil
-	}
-	definition, err := masked.Canonical()
-	if err != nil {
-		return "", "", err
-	}
-	slotsJSON, err := json.Marshal(slots)
-	if err != nil {
-		return "", "", err
-	}
-	fields := map[string]string{
-		"kind":       share.KindMCP,
-		"name":       name,
-		"contentSha": masked.ContentSHA(),
-		"definition": string(definition),
-		"secrets":    string(slotsJSON),
-	}
-	if err := client.UploadDraft(ctx, s.cfg.ServerURL, s.cfg.Token, job.DraftID, fields, nil); err != nil {
-		if st, rejected := client.IsRejected(err); rejected {
-			return "failed", fmt.Sprintf("服务端拒绝（%d）：%v", st, err), nil
-		}
-		return "", "", err
-	}
-	return "ok", "", nil
-}
 
 func shaHexOf(b []byte) string {
 	sum := sha256.Sum256(b)

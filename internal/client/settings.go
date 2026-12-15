@@ -152,7 +152,7 @@ func (s *Settings) IsAllowed(repoID string) bool {
 	return !strings.EqualFold(s.Mode, ModeAllowlist)
 }
 
-// CatalogEnabled 报告是否上报 skill 与 MCP 的清单。默认开启，与仓库采集的默认
+// CatalogEnabled 报告是否上报 skill 的清单。默认开启，与仓库采集的默认
 // denylist 一致（设计文档 §2「清单上报」）。
 func (s *Settings) CatalogEnabled() bool {
 	return s.Share == nil || s.Share.Catalog == nil || *s.Share.Catalog
