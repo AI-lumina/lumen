@@ -12,6 +12,8 @@ import (
 	"time"
 
 	"lumen/internal/client"
+	"lumen/internal/share"
+	"lumen/internal/version"
 )
 
 // cmdLogin 实现 lumen login [host]：设备码流程 → 浏览器授权 → token 入 keyring。
@@ -31,8 +33,9 @@ func cmdLogin(args []string) error {
 }
 
 // runLoginFlow 完整设备码登录（guided setup 与 login 子命令共用）：
-// 申请设备码 → 打开浏览器 → 5s 轮询（slow_down 退避）→ SaveToken + SaveServerConfig。
-func runLoginFlow(host string, _ *bufio.Reader) error {
+// 申请设备码 → 打开浏览器 → 5s 轮询（slow_down 退避）→ SaveToken + SaveServerConfig
+// → 同名同平台旧设备的接管提示。
+func runLoginFlow(host string, in *bufio.Reader) error {
 	ctx := context.Background()
 
 	dc, err := client.DeviceCode(ctx, host)
@@ -58,7 +61,9 @@ func runLoginFlow(host string, _ *bufio.Reader) error {
 			if err := client.SaveToken(host, token); err != nil {
 				return fmt.Errorf("保存 token 失败：%v", err)
 			}
-			fmt.Printf("\n\n登录成功：%s\n下一步：运行 lumen install 启动后台采集\n", host)
+			fmt.Printf("\n\n登录成功：%s\n", host)
+			offerDeviceTakeover(host, token, in)
+			fmt.Println("下一步：运行 lumen install 启动后台采集")
 			return nil
 		case errors.Is(err, client.ErrDenied):
 			return errors.New("授权被拒绝；如需重试请重新运行 lumen login")
@@ -79,6 +84,66 @@ func runLoginFlow(host string, _ *bufio.Reader) error {
 		default:
 			return fmt.Errorf("轮询授权状态失败：%v", err)
 		}
+	}
+}
+
+// offerDeviceTakeover 登录成功后探测同名同平台的旧设备登记（同一台机器反复
+// 重登会在设备列表里留下一串旧 token 的孤儿登记），问一句是否接管：接管把旧
+// 登记并进本次登录（服务端保留登记时间与网页侧设置），设备列表不再多一台重复
+// 的。不接管也没关系，多余的可以在网页「设备」页删除。
+// 探测或接管失败一律不挡登录：旧服务端没有这两个接口，静默跳过；非交互 stdin
+// 不问（脚本重登不该卡在等输入）。
+func offerDeviceTakeover(host, token string, in *bufio.Reader) {
+	if !isTTY(os.Stdin) {
+		return
+	}
+	name := localHostname()
+	old, err := client.SimilarDevice(context.Background(), host, token, name, runtime.GOOS)
+	if err != nil || old == nil {
+		return
+	}
+	fmt.Printf("\n发现同名同平台的旧设备登记：%s（%s）\n  上次在线 %s，登记于 %s\n接管它并沿用其登记历史吗？[Y/n] ",
+		old.Name, old.Platform, relTime(old.LastSeenAt), relTime(old.CreatedAt))
+	line, err := in.ReadString('\n')
+	if err != nil && strings.TrimSpace(line) == "" {
+		fmt.Println("\n  读不到输入，跳过接管；旧登记可在网页「设备」页删除。")
+		return
+	}
+	switch strings.TrimSpace(strings.ToLower(line)) {
+	case "", "y", "yes":
+	default:
+		fmt.Println("  保留旧登记；重复设备可在网页「设备」页删除。")
+		return
+	}
+	info := share.DeviceInfo{Name: name, Platform: runtime.GOOS, Version: version.Version}
+	if _, err := client.TakeoverDevice(context.Background(), host, token, old.ID, info); err != nil {
+		fmt.Printf("  接管失败（%v）；旧登记可在网页「设备」页手动删除。\n", err)
+		return
+	}
+	fmt.Println("  已接管旧设备，本次登录沿用其登记历史。")
+}
+
+// localHostname 与分享循环登记用的名字一致（internal/library 的 hostname）。
+func localHostname() string {
+	h, err := os.Hostname()
+	if err != nil || h == "" {
+		return "unknown"
+	}
+	return h
+}
+
+// relTime 把毫秒时间戳翻成「N 天前 / N 小时前 / N 分钟前 / 刚刚」，接管提示用。
+func relTime(ms int64) string {
+	d := time.Since(time.UnixMilli(ms))
+	switch {
+	case d < time.Minute:
+		return "刚刚"
+	case d < time.Hour:
+		return fmt.Sprintf("%d 分钟前", int(d.Minutes()))
+	case d < 24*time.Hour:
+		return fmt.Sprintf("%d 小时前", int(d.Hours()))
+	default:
+		return fmt.Sprintf("%d 天前", int(d.Hours()/24))
 	}
 }
 

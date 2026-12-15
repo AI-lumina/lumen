@@ -104,6 +104,85 @@ func TestDeviceEndpointsRejectCookie(t *testing.T) {
 	}
 }
 
+// 登录接管面：similar 探测同名同平台的旧设备（登录后、登记前就能探到）；
+// takeover 把旧登记改绑到新 token 并删掉本次登记的重复行。名字或平台不一致
+// 409；别人的设备 404（不泄露存在性）；接管后旧 token 失效、新 token 顶上。
+func TestDeviceSimilarAndTakeover(t *testing.T) {
+	s, ts := newTestServer(t)
+	alice := mustCreateUser(t, s, "alice")
+	bob := mustCreateUser(t, s, "bob")
+
+	oldToken := loginAs(t, ts, alice)
+	oldID := registerDevice(t, ts, oldToken, "pc-1")
+	newToken := loginAs(t, ts, alice)
+
+	// 探测：登记前的新 token 就能探到旧设备；名字或平台对不上回 null；缺参 400。
+	similar := func(token, name, platform string) (int, []byte) {
+		return jsonRequest(t, ts, http.MethodGet, "Bearer "+token,
+			"/api/device/similar?name="+name+"&platform="+platform, nil)
+	}
+	code, body := similar(newToken, "pc-1", "windows")
+	if code != 200 {
+		t.Fatalf("similar = %d %s", code, body)
+	}
+	if got := decode[struct {
+		Device *share.Device `json:"device"`
+	}](t, body).Device; got == nil || got.ID != oldID {
+		t.Errorf("similar.device = %+v，want 旧设备 %s", got, oldID)
+	}
+	if code, body := similar(newToken, "other", "windows"); code != 200 ||
+		decode[struct{ Device *share.Device }](t, body).Device != nil {
+		t.Errorf("名字对不上 = %d %s，want device null", code, body)
+	}
+	if code, _ := similar(newToken, "", "windows"); code != 400 {
+		t.Errorf("缺名字 = %d，want 400", code)
+	}
+
+	// 接管：名字与平台不一致 409；别人的设备 404。
+	takeoverBody := func(info share.DeviceInfo, deviceID string) any {
+		return struct {
+			DeviceID string `json:"deviceId"`
+			share.DeviceInfo
+		}{DeviceID: deviceID, DeviceInfo: info}
+	}
+	if code, body := jsonRequest(t, ts, http.MethodPost, "Bearer "+newToken, "/api/device/takeover",
+		takeoverBody(share.DeviceInfo{Name: "renamed-pc", Platform: "windows", Version: "v2"}, oldID)); code != 409 {
+		t.Errorf("名字不一致接管 = %d %s，want 409", code, body)
+	}
+	bobToken := loginAs(t, ts, bob)
+	if code, _ := jsonRequest(t, ts, http.MethodPost, "Bearer "+bobToken, "/api/device/takeover",
+		takeoverBody(share.DeviceInfo{Name: "pc-1", Platform: "windows", Version: "v2"}, oldID)); code != 404 {
+		t.Errorf("跨用户接管 = %d，want 404", code)
+	}
+
+	// 正确接管：返回并保留旧设备；本次 token 随后的设备端点不再有重复行。
+	code, body = jsonRequest(t, ts, http.MethodPost, "Bearer "+newToken, "/api/device/takeover",
+		takeoverBody(share.DeviceInfo{Name: "pc-1", Platform: "windows", Version: "v2"}, oldID))
+	if code != 200 {
+		t.Fatalf("接管 = %d %s", code, body)
+	}
+	if got := decode[struct{ Device share.Device }](t, body).Device; got.ID != oldID || got.Version != "v2" {
+		t.Errorf("接管后的设备 = %+v", got)
+	}
+	if code, body = jsonRequest(t, ts, http.MethodGet, "Bearer "+newToken, "/api/device/jobs", nil); code != 200 {
+		t.Errorf("接管后新 token 取指令 = %d %s，want 200", code, body)
+	}
+	if code, _ = jsonRequest(t, ts, http.MethodGet, "Bearer "+oldToken, "/api/device/jobs", nil); code != 404 {
+		t.Errorf("旧 token 接管后取指令 = %d，want 404", code)
+	}
+	// 设备列表只剩一台，且再探测没有同类旧设备。
+	code, body = jsonRequest(t, ts, http.MethodGet, "cookie "+newToken, "/api/devices", nil)
+	if devs := decode[struct {
+		Devices []share.Device `json:"devices"`
+	}](t, body).Devices; code != 200 || len(devs) != 1 || devs[0].ID != oldID {
+		t.Errorf("接管后设备列表 = %d %+v，want 只剩 %s", code, devs, oldID)
+	}
+	if code, body = similar(newToken, "pc-1", "windows"); code != 200 ||
+		decode[struct{ Device *share.Device }](t, body).Device != nil {
+		t.Errorf("接管后再探测 = %d %s，want device null", code, body)
+	}
+}
+
 func TestDeviceRegister(t *testing.T) {
 	s, ts := newTestServer(t)
 	alice := mustCreateUser(t, s, "alice")

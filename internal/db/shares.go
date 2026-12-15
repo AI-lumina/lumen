@@ -111,6 +111,45 @@ func (d *DB) DeviceBySession(sessionHash string) (*Device, error) {
 	return scanDevice(d.QueryRow(`SELECT `+deviceColumns+` FROM devices WHERE session_hash=?`, sessionHash).Scan)
 }
 
+// SimilarDevice 找同用户下与给定名字、平台相同、但 token 不同的最近设备，供
+// CLI 登录后提示「接管旧设备」（本机重登会在设备列表里留下一台旧登记）。没有
+// 返回 ErrNotFound。
+func (d *DB) SimilarDevice(userID, sessionHash, name, platform string) (*Device, error) {
+	return scanDevice(d.QueryRow(`SELECT `+deviceColumns+` FROM devices
+		WHERE user_id=? AND session_hash<>? AND name=? AND platform=?
+		ORDER BY last_seen_at DESC LIMIT 1`, userID, sessionHash, name, platform).Scan)
+}
+
+// TakeoverDevice 把旧设备接管到新 token 名下：旧行改绑 session_hash 并刷新平台
+// 与版本（保留登记时间、名字、agent 列表、清单开关与自动同步设置——agent 与
+// 开关由同步循环的下一次登记刷新），然后删掉新 token 自己刚登记的行（如有），
+// 避免设备列表里出现重复。名字与平台一致由调用方先验证。目标不存在或不属于
+// 该用户返回 ErrNotFound。
+func (d *DB) TakeoverDevice(userID, newSessionHash, oldID string, in DeviceUpsert) (*Device, error) {
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	// 先删自己的行再改绑：session_hash 唯一，顺序反了撞唯一约束。
+	if _, err := tx.Exec(`DELETE FROM devices WHERE session_hash=?`, newSessionHash); err != nil {
+		return nil, err
+	}
+	res, err := tx.Exec(`UPDATE devices SET session_hash=?, platform=?, version=?, last_seen_at=?
+		WHERE id=? AND user_id=?`,
+		newSessionHash, in.Platform, in.Version, time.Now().UnixMilli(), oldID, userID)
+	if err != nil {
+		return nil, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n == 0 {
+		return nil, ErrNotFound
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return d.DeviceBySession(newSessionHash)
+}
+
 // GetDevice 按 ID 取设备。
 func (d *DB) GetDevice(id string) (*Device, error) {
 	return scanDevice(d.QueryRow(`SELECT `+deviceColumns+` FROM devices WHERE id=?`, id).Scan)

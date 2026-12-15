@@ -69,6 +69,75 @@ func validDeviceInfo(in share.DeviceInfo) bool {
 	return true
 }
 
+// handleDeviceSimilar 探测同名同平台的旧设备（GET /api/device/similar，只认
+// Bearer）：同用户、名字与平台都相同、token 不同的最近一台。CLI 登录后用它
+// 提示「接管旧设备」——本机重登会在设备列表里留下旧 token 的孤儿登记。没有
+// 给 device=null。
+func (s *Server) handleDeviceSimilar(w http.ResponseWriter, r *http.Request) {
+	name := r.URL.Query().Get("name")
+	platform := r.URL.Query().Get("platform")
+	if strings.TrimSpace(name) == "" || len(name) > maxDeviceName ||
+		platform == "" || len(platform) > 32 {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	dev, err := s.DB.SimilarDevice(UserFrom(r).ID, SessionHashFrom(r), name, platform)
+	if errors.Is(err, db.ErrNotFound) {
+		writeJSON(w, 200, map[string]any{"device": nil})
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"device": dev})
+}
+
+// handleDeviceTakeover 接管旧设备（POST /api/device/takeover，只认 Bearer）：
+// body 是 deviceId + 登记信息。服务端把旧登记改绑到本次登录的 token（保留登记
+// 时间与网页侧设置），删掉本次 token 刚登记的行，设备列表不再多一台重复的。
+// 名字与平台必须与目标一致——接管的意思是「这就是同一台机器」，不一致的 409。
+func (s *Server) handleDeviceTakeover(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
+	var in struct {
+		share.DeviceInfo
+		DeviceID string `json:"deviceId"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.DeviceID == "" || !validDeviceInfo(in.DeviceInfo) {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	target, err := s.DB.GetDevice(in.DeviceID)
+	if errors.Is(err, db.ErrNotFound) { // 不存在与不属于别人一样回 404，不泄露存在性
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	if target.UserID != UserFrom(r).ID {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if target.Name != in.Name || target.Platform != in.Platform {
+		writeErr(w, 409, "not_matching")
+		return
+	}
+	dev, err := s.DB.TakeoverDevice(UserFrom(r).ID, SessionHashFrom(r), target.ID, db.DeviceUpsert{
+		Name:           in.Name,
+		Platform:       in.Platform,
+		Version:        in.Version,
+		Agents:         in.Agents,
+		CatalogEnabled: in.CatalogEnabled,
+	})
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, map[string]any{"device": dev})
+}
+
 // handleDeviceJobs 取指令（GET /api/device/jobs，只认 Bearer）：该设备的全部
 // pending 指令（DB 层先做过期清扫），顺带刷新设备的最近在线时间。撤销与更新
 // 提醒（Revoked/Updates）S2 还是空列表——安装侧在 S3 接。

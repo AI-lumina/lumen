@@ -9,6 +9,7 @@ import (
 	"math"
 	"mime/multipart"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
 	"time"
@@ -48,6 +49,36 @@ func RegisterDevice(ctx context.Context, host, token string, in share.DeviceInfo
 	return &dev, nil
 }
 
+// SimilarDevice 探测同名同平台的旧设备登记（登录接管提示用）。没有匹配时
+// 返回 (nil, nil)——服务端回 device=null；旧服务端没有这个接口时返回错误，
+// 调用方按「没有提示」处理即可。
+func SimilarDevice(ctx context.Context, host, token, name, platform string) (*share.Device, error) {
+	var res struct {
+		Device *share.Device `json:"device"`
+	}
+	q := url.Values{"name": {name}, "platform": {platform}}.Encode()
+	if err := doJSON(ctx, http.MethodGet, host, "/api/device/similar?"+q, nil, token, &res); err != nil {
+		return nil, err
+	}
+	return res.Device, nil
+}
+
+// TakeoverDevice 接管旧设备：服务端把 deviceId 的旧登记改绑到本次登录的
+// token（保留登记时间与网页侧设置）。名字与平台必须与目标一致，不一致 409。
+func TakeoverDevice(ctx context.Context, host, token, deviceID string, in share.DeviceInfo) (*share.Device, error) {
+	body := struct {
+		DeviceID string `json:"deviceId"`
+		share.DeviceInfo
+	}{DeviceID: deviceID, DeviceInfo: in}
+	var res struct {
+		Device *share.Device `json:"device"`
+	}
+	if err := doJSON(ctx, http.MethodPost, host, "/api/device/takeover", body, token, &res); err != nil {
+		return nil, err
+	}
+	return res.Device, nil
+}
+
 // PullJobs 取待执行的指令，顺带刷新设备的最近在线时间。
 func PullJobs(ctx context.Context, host, token string) (*share.JobsResponse, error) {
 	var res share.JobsResponse
@@ -83,7 +114,7 @@ func PutCatalog(ctx context.Context, host, token string, rep share.CatalogReport
 }
 
 // UploadDraft 上传打包好的草稿（multipart；字段名与服务端 handleDraftUpload 对齐）。
-// archive 仅 skill 有；MCP 传 nil。
+// archive 是 skill 包字节。
 func UploadDraft(ctx context.Context, host, token, draftID string, fields map[string]string, archive []byte) error {
 	// 与 client 其他调用一致的单请求硬超时。
 	ctx, cancel := context.WithTimeout(ctx, requestTimeout)
