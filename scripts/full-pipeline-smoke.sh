@@ -483,6 +483,23 @@ assert d["sessions"][0]["username"] == "member", d
 PY
 echo "PASS 任务线索与会话下钻（返工 1 条、停滞 0 条、下钻 6 条）"
 
+# §12 增补：趋势每格四个数（含 agent 累计工作时间）与按人筛选（user 只对 team/project 生效）。
+USER_ID_=$(python -c 'import json,sys; print(json.loads(sys.argv[1])["team"]["rows"][0]["user"]["id"])' "$USAGE")
+python - "$(api "$MEMBER_TOKEN" GET "/api/stats/usage?scope=project&project=$PID_&days=7&user=$USER_ID_")" <<'PY' || { echo "FAIL 按人筛选的统计不对"; exit 1; }
+import json, sys
+o = json.loads(sys.argv[1])
+team = o["team"]
+assert team["total"] == 1 and team["rows"][0]["user"]["username"] == "member", team
+buckets = o["trend"]["buckets"]
+assert len(buckets) == 7, o["trend"]
+last = buckets[-1]
+assert "activeSessions" in last and "workMs" in last, last
+assert last["activeSessions"] >= 1, last  # 最近一天仍有会话活动
+assert o["tasks"]["done"] == 1, o["tasks"]  # 任务汇总只看这个人负责的
+PY
+expect "me 范围忽略 user（仍返回本人数字）" "$(api "$MEMBER_TOKEN" GET "/api/stats/usage?scope=me&user=$USER_ID_&days=7")" '"scope":"me"'
+echo "PASS 趋势四数与按人筛选（roster 不变、activeSessions/workMs 齐全）"
+
 # 汇总全量、下钻受限：member2 不是成员时连项目都看不到（404）；普通成员选不了全站（403）；
 # 加进来并升为项目管理员后，看得到成员行的数字，但看不到 member 的会话内容。
 expect "圈外人看不到项目的统计" "$(api "$MEMBER2_TOKEN" GET "/api/stats/usage?scope=project&project=$PID_")" '"error":"not_found"'

@@ -69,6 +69,10 @@ func main() {
 		if _, err := s.RepairTranscriptDerived(); err != nil {
 			log.Printf("transcript derived repair: %v", err)
 		}
+		// agent 工作时长那一列（趋势图）同理；回填跑完之前，趋势图里的工作时间偏小。
+		if _, err := s.RepairTranscriptAgentTime(); err != nil {
+			log.Printf("transcript agent time repair: %v", err)
+		}
 	}()
 	router := s.Router()
 	api.RegisterStatic(router) // 嵌入的前端（/ 非 /api 路径；webdist 未构建时为占位页）
