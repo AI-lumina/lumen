@@ -16,3 +16,6 @@
 
 # IDE
 /.idea/
+
+# 本机 zcode 工具目录
+/.zcode/
