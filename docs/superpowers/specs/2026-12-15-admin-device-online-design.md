@@ -189,7 +189,8 @@ const DeviceOfflineThreshold = 3 * time.Minute // 180_000 ms，与现有前端�
 ## 5. 前端界面设计
 
 ### 5.1 路由与模块拆分
-- [Admin.tsx](file:///c:/Users/jige/IdeaProjects/orther/Atlas/lumen/web/src/pages/Admin.tsx)：Tab 栏调整为 `用户 | 客户端 | 权限矩阵 | 查看范围`，容器宽度微调至 `max-w-5xl` 以便清晰展示设备列表与明细。
+- [TopNav.tsx](file:///c:/Users/jige/IdeaProjects/orther/Atlas/lumen/web/src/components/TopNav.tsx)：管理员登录后顶部导航栏直接展示 **「客户端」** 一级入口（指向 `/admin?tab=devices`，客户端 exe 与服务端网页统一生效），并按 `?tab=devices` 与 **「管理」**（`/admin`）区分高亮状态。
+- [Admin.tsx](file:///c:/Users/jige/IdeaProjects/orther/Atlas/lumen/web/src/pages/Admin.tsx)：Tab 栏调整为 `用户 | 客户端 | 权限矩阵 | 查看范围`，与 URL 参数 `?tab=` 双向同步，容器宽度微调至 `max-w-5xl` 以便清晰展示设备列表与明细。
 - `web/src/components/AdminDevicesTab.tsx`：客户端监控 Tab 的完整 UI 组件。
 - `web/src/lib/devices.ts`：纯函数模块（时长格式化 `formatDurationMs`、设备筛选与排序、按成员分组构建），与 React 解耦并独立测试。
 - `web/src/types.ts`：补充管理后台客户端监控的响应类型定义。

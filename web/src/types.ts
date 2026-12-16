@@ -815,3 +815,75 @@ export interface PullResult {
   notes: string[];
   syncedAt: string;
 }
+
+
+// GET /api/admin/devices 与 GET /api/admin/devices/{id}/online（管理后台客户端在线监控）
+export interface AdminDeviceSummary {
+  totalDevices: number;
+  onlineDevices: number;
+  offlineDevices: number;
+  totalMembers: number;
+  onlineMembers: number;
+  totalOnlineMs: number;
+}
+
+export interface AdminDeviceMember {
+  user: UserRef;
+  totalDevices: number;
+  onlineDevices: number;
+  online: boolean;
+  onlineMs: number;
+  todayOnlineMs: number;
+  lastSeenAt: number;
+}
+
+export interface AdminDeviceRow {
+  id: string;
+  user: UserRef;
+  name: string;
+  platform: string;
+  version: string;
+  agents: string[];
+  createdAt: number;
+  lastSeenAt: number;
+  online: boolean;
+  currentSessionStartedAt: number | null;
+  currentOnlineMs: number;
+  todayOnlineMs: number;
+  windowOnlineMs: number;
+}
+
+export interface AdminDevicesOverview {
+  now: number;
+  days: number;
+  from: number;
+  to: number;
+  offlineThresholdMs: number;
+  summary: AdminDeviceSummary;
+  members: AdminDeviceMember[];
+  devices: AdminDeviceRow[];
+}
+
+export interface DeviceDailyOnline {
+  date: string;
+  label: string;
+  onlineMs: number;
+}
+
+export interface DeviceOnlineSessionRow {
+  id: number;
+  startedAt: number;
+  endedAt: number;
+  durationMs: number;
+  active: boolean;
+}
+
+export interface AdminDeviceOnlineDetail {
+  now: number;
+  days: number;
+  from: number;
+  to: number;
+  device: AdminDeviceRow;
+  daily: DeviceDailyOnline[];
+  sessions: DeviceOnlineSessionRow[];
+}

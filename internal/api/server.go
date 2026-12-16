@@ -168,6 +168,8 @@ func New(d *db.DB, secret string) *Server {
 				admin.Put("/admin/visibility-window", s.handleSetVisibilityWindow)
 				admin.Post("/admin/users/{id}/reset-password", s.handleAdminResetPassword)
 				admin.Delete("/admin/users/{id}", s.handleAdminDeleteUser)
+				admin.Get("/admin/devices", s.handleAdminListDevices)
+				admin.Get("/admin/devices/{id}/online", s.handleAdminDeviceOnline)
 			})
 		})
 	})

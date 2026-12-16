@@ -1,6 +1,6 @@
 import { useEffect, useState } from "react";
 import type { FormEvent } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useNavigate, useSearchParams } from "react-router-dom";
 import { api, apiPost, ApiError } from "../api";
 import {
@@ -40,6 +40,7 @@ function describeLoginError(err: unknown): string {
 export default function Login() {
   const [params] = useSearchParams();
   const navigate = useNavigate();
+  const queryClient = useQueryClient();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
   const [error, setError] = useState<string | null>(null);
@@ -77,6 +78,8 @@ export default function Login() {
       } else {
         await apiPost("/api/auth/password/login", { username, password });
       }
+      // 登录成功后清掉旧的登录态缓存，确保顶栏（含管理员「客户端」「管理」入口）立即按新角色刷新。
+      queryClient.removeQueries({ queryKey: ["me"] });
       // 仅接受站内相对路径，防开放重定向
       const next = params.get("next");
       const target = next && next.startsWith("/") && !next.startsWith("//") ? next : "/";

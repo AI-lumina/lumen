@@ -91,7 +91,12 @@ func (d *DB) UpsertDevice(userID, sessionHash string, in DeviceUpsert) (*Device,
 	if in.CatalogEnabled {
 		enabled = 1
 	}
-	_, err = d.Exec(`INSERT INTO devices
+	tx, err := d.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+	_, err = tx.Exec(`INSERT INTO devices
 		(id, user_id, session_hash, name, platform, version, agents, catalog_enabled,
 		 auto_sync_own, last_seen_at, created_at)
 		VALUES (?,?,?,?,?,?,?,?,0,?,?)
@@ -101,6 +106,16 @@ func (d *DB) UpsertDevice(userID, sessionHash string, in DeviceUpsert) (*Device,
 			last_seen_at=excluded.last_seen_at`,
 		NewID(), userID, sessionHash, in.Name, in.Platform, in.Version, string(agents), enabled, now, now)
 	if err != nil {
+		return nil, err
+	}
+	var devID string
+	if err := tx.QueryRow(`SELECT id FROM devices WHERE session_hash=?`, sessionHash).Scan(&devID); err != nil {
+		return nil, err
+	}
+	if err := recordDevicePresenceTx(tx, devID, now); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
 	return d.DeviceBySession(sessionHash)
@@ -135,14 +150,18 @@ func (d *DB) TakeoverDevice(userID, newSessionHash, oldID string, in DeviceUpser
 	if _, err := tx.Exec(`DELETE FROM devices WHERE session_hash=?`, newSessionHash); err != nil {
 		return nil, err
 	}
+	now := time.Now().UnixMilli()
 	res, err := tx.Exec(`UPDATE devices SET session_hash=?, platform=?, version=?, last_seen_at=?
 		WHERE id=? AND user_id=?`,
-		newSessionHash, in.Platform, in.Version, time.Now().UnixMilli(), oldID, userID)
+		newSessionHash, in.Platform, in.Version, now, oldID, userID)
 	if err != nil {
 		return nil, err
 	}
 	if n, err := res.RowsAffected(); err != nil || n == 0 {
 		return nil, ErrNotFound
+	}
+	if err := recordDevicePresenceTx(tx, oldID, now); err != nil {
+		return nil, err
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
@@ -222,10 +241,9 @@ func (d *DB) DeleteDevice(id string) error {
 	return nil
 }
 
-// TouchDevice 刷新设备的最近在线时间。
+// TouchDevice 刷新设备的最近在线时间并续期/记录在线时段。
 func (d *DB) TouchDevice(id string) error {
-	_, err := d.Exec(`UPDATE devices SET last_seen_at=? WHERE id=?`, time.Now().UnixMilli(), id)
-	return err
+	return d.TouchDeviceAt(id, time.Now().UnixMilli())
 }
 
 // ReplaceCatalog 整体替换设备的清单：先删后插，同一个事务。

@@ -1,7 +1,8 @@
 // 全局顶部导航：品牌 + 各页入口（会话 / 项目 / 共享 / 设备 / 管理员条件项）+ 退出。
 // 登录态来自 useQuery(["me"])，与各页共用同一份缓存；未登录时只藏退出与管理。
 // children 允许页面把自己的筛选控件放进同一行右侧（例如 List 的搜索与仓库筛选）。
-// 「共享」与「设备」都落在 /shares（设备是它的 tab），高亮按 search 参数区分。
+// 「共享」与「设备」都落在 /shares（设备是它的 tab），高亮按 search 参数区分；
+// 管理员可见的「客户端」与「管理」都落在 /admin（客户端是它的 devices tab），同理按 search 区分。
 // 桌面壳（lumen ui）里多一个「本机」入口（这台设备自己的状态与动作），退出改走壳的
 // 注销端点（= lumen logout，所以要点两下确认）。
 
@@ -49,6 +50,10 @@ export default function TopNav({ children }: { children?: ReactNode }) {
   // /shares 页内按 ?tab= 区分「共享」与「设备」的选中态。
   const onShares = location.pathname === "/shares";
   const devicesActive = onShares && location.search.includes("tab=devices");
+  // /admin 页内按 ?tab=devices 区分顶栏「客户端」与「管理」的选中态。
+  const onAdmin = location.pathname === "/admin";
+  const adminClientsActive =
+    onAdmin && new URLSearchParams(location.search).get("tab") === "devices";
 
   // 退出登录：先停后台采集（壳内），再吊销会话 → 清空缓存（避免下一个用户看到
   // 残留渲染）→ 回登录页。停止采集可能要一两秒（最多 20s 超时），期间按钮禁用并
@@ -106,9 +111,14 @@ export default function TopNav({ children }: { children?: ReactNode }) {
           </NavLink>
         )}
         {isAdmin && (
-          <NavLink to="/admin" className={({ isActive }) => itemCls(isActive)}>
-            管理
-          </NavLink>
+          <>
+            <Link to="/admin?tab=devices" className={itemCls(adminClientsActive)}>
+              客户端
+            </Link>
+            <NavLink to="/admin" className={() => itemCls(onAdmin && !adminClientsActive)}>
+              管理
+            </NavLink>
+          </>
         )}
       </nav>
       <div className="ml-auto flex flex-wrap items-center gap-2">

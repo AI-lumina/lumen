@@ -1,4 +1,4 @@
-// /admin 管理后台：用户管理 + ACL 权限矩阵 + 查看范围（本地 state 切换 tab）。
+// /admin 管理后台：用户管理 + 客户端监控 + ACL 权限矩阵 + 查看范围（本地 state 切换 tab）。
 // 页面级守卫：me.role !== "admin" 时渲染友好 403 页（服务端仍有 requireAdmin 兜底）。
 // 用户 tab 交互（internal/api/admin_handlers.go）：
 //   角色内联下拉（PUT role，乐观更新 + 失败回滚）、创建用户（409/400 展示）、
@@ -7,17 +7,21 @@
 import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useSearchParams } from "react-router-dom";
 import { api, ApiError, fetchMe } from "../api";
 import type { AdminUserRow, VisibilityWindowInfo } from "../types";
+import { parseAdminTab, type AdminTab } from "../lib/devices";
 import { formatDateTime } from "../lib/format";
 import AclMatrix from "../components/AclMatrix";
+import AdminDevicesTab from "../components/AdminDevicesTab";
 import TopNav from "../components/TopNav";
 
-type Tab = "users" | "acl" | "window";
-
 export default function Admin() {
-  const [tab, setTab] = useState<Tab>("users");
+  const [searchParams, setSearchParams] = useSearchParams();
+  const tab = parseAdminTab(searchParams.get("tab"));
+  const setTab = (next: AdminTab) => {
+    setSearchParams(next === "users" ? {} : { tab: next }, { replace: true });
+  };
   const me = useQuery({ queryKey: ["me"], queryFn: fetchMe });
 
   if (me.isLoading) {
@@ -42,7 +46,7 @@ export default function Admin() {
   }
 
   return (
-    <div className="mx-auto max-w-4xl px-4 py-6">
+    <div className="mx-auto max-w-5xl px-4 py-6">
       <TopNav />
       <div className="mb-4 flex items-end justify-between gap-4">
         <h1 className="text-xl font-semibold tracking-tight">管理后台</h1>
@@ -55,6 +59,9 @@ export default function Admin() {
         <TabButton active={tab === "users"} onClick={() => setTab("users")}>
           用户
         </TabButton>
+        <TabButton active={tab === "devices"} onClick={() => setTab("devices")}>
+          客户端
+        </TabButton>
         <TabButton active={tab === "acl"} onClick={() => setTab("acl")}>
           权限矩阵
         </TabButton>
@@ -63,7 +70,15 @@ export default function Admin() {
         </TabButton>
       </div>
 
-      {tab === "users" ? <UsersTab /> : tab === "acl" ? <AclMatrix /> : <VisibilityWindowTab />}
+      {tab === "users" ? (
+        <UsersTab />
+      ) : tab === "devices" ? (
+        <AdminDevicesTab />
+      ) : tab === "acl" ? (
+        <AclMatrix />
+      ) : (
+        <VisibilityWindowTab />
+      )}
     </div>
   );
 }
