@@ -72,15 +72,16 @@ func cmdWatch(args []string) error {
 	}
 
 	cfg := watcher.Config{
-		ServerURL: host,
-		Token:     token,
-		CodexDir:  filepath.Join(home, ".codex"),
-		ClaudeDir: filepath.Join(home, ".claude"),
-		ZcodeDir:  filepath.Join(home, ".zcode"),
-		Interval:  *interval,
-		Once:      *once,
-		Backfill:  *backfill,
-		Quiet:     *quiet,
+		ServerURL:      host,
+		Token:          token,
+		CodexDir:       filepath.Join(home, ".codex"),
+		ClaudeDir:      filepath.Join(home, ".claude"),
+		ZcodeDir:       filepath.Join(home, ".zcode"),
+		AntigravityDir: filepath.Join(home, ".gemini", "antigravity"),
+		Interval:       *interval,
+		Once:           *once,
+		Backfill:       *backfill,
+		Quiet:          *quiet,
 	}
 
 	// 分享循环（skill 的清单上报、取指令与安装）跟着 watcher 一起跑；

@@ -37,6 +37,10 @@ func cmdHook(args []string) error {
 	if err := runHook(event, toolID, kind, payload, spool); err != nil {
 		fmt.Fprintln(os.Stderr, "hook:", err)
 	}
+	// Antigravity 按 protojson 严格解析 hook stdout，空对象 {} 避免宿主记反序列化告警。
+	if toolID == "agy" {
+		_, _ = fmt.Fprintln(os.Stdout, "{}")
+	}
 	return nil
 }
 
@@ -78,10 +82,20 @@ func runHook(event, toolID, kind string, payload map[string]any, spool hookcap.S
 		At:        time.Now().UnixMilli(),
 	}
 	if kind == hookcap.KindPromptSubmit {
-		ev.Prompt = hookcap.Truncate(strField2(payload, "prompt"), hookcap.MaxPrompt)
+		prompt := strField2(payload, "prompt")
+		if prompt == "" {
+			prompt = strField2(payload, "lastUserInput")
+		}
+		ev.Prompt = hookcap.Truncate(prompt, hookcap.MaxPrompt)
 	}
 	if kind == hookcap.KindToolUse {
-		ev.ToolName = hookcap.Truncate(strField2(payload, "tool_name"), hookcap.MaxToolName)
+		toolName := strField2(payload, "tool_name")
+		if toolName == "" {
+			if tc, ok := payload["toolCall"].(map[string]any); ok {
+				toolName = strField2(tc, "name")
+			}
+		}
+		ev.ToolName = hookcap.Truncate(toolName, hookcap.MaxToolName)
 	}
 	return spool.Append(ev)
 }
@@ -119,10 +133,12 @@ func hookCwd(payload map[string]any) string {
 	if c := strField2(payload, "cwd"); c != "" {
 		return c
 	}
-	if roots, ok := payload["workspace_roots"].([]any); ok && len(roots) > 0 {
-		if s, ok := roots[0].(string); ok {
-			s = strings.TrimPrefix(s, "file://")
-			return strings.TrimPrefix(s, "/c:/")
+	for _, key := range []string{"workspace_roots", "workspacePaths"} {
+		if roots, ok := payload[key].([]any); ok && len(roots) > 0 {
+			if s, ok := roots[0].(string); ok {
+				s = strings.TrimPrefix(s, "file://")
+				return strings.TrimPrefix(s, "/c:/")
+			}
 		}
 	}
 	return ""

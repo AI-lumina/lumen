@@ -112,6 +112,7 @@ func DeriveSessionIDLazy(payload map[string]any, lookupEnv func(string) string, 
 		strField(payload, "session_id"),
 		strField(payload, "sessionId"),
 		strField(payload, "conversation_id"),
+		strField(payload, "conversationId"),
 		lookupEnv("LUMEN_SESSION"),
 		lookupEnv("CLAUDE_SESSION_ID"),
 	}

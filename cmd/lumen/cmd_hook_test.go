@@ -87,3 +87,41 @@ func TestHookSpoolDir(t *testing.T) {
 		t.Errorf("hookSpoolDir = %q", dir)
 	}
 }
+
+func TestRunHookAntigravityCamelCasePayload(t *testing.T) {
+	spool := hookcap.Spool{Dir: t.TempDir()}
+	promptPayload := map[string]any{
+		"conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+		"lastUserInput":  "帮我修个 bug",
+		"workspacePaths": []any{`C:\work\lumen`},
+	}
+	kind, ok := hookcap.NormalizeKind("PreInvocation")
+	if !ok {
+		t.Fatal("PreInvocation should normalize")
+	}
+	if err := runHook("PreInvocation", "agy", kind, promptPayload, spool); err != nil {
+		t.Fatal(err)
+	}
+	toolPayload := map[string]any{
+		"conversationId": "ec33ebf9-0cba-4100-8142-c61503f6c587",
+		"toolCall":       map[string]any{"name": "run_command"},
+		"cwd":            `C:\work\lumen`,
+	}
+	tkind, _ := hookcap.NormalizeKind("PostToolUse")
+	if err := runHook("PostToolUse", "agy", tkind, toolPayload, spool); err != nil {
+		t.Fatal(err)
+	}
+	events, err := spool.ReadAll()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) != 2 {
+		t.Fatalf("events = %d, want 2: %+v", len(events), events)
+	}
+	if events[0].SessionID != "ec33ebf9-0cba-4100-8142-c61503f6c587" || events[0].Prompt != "帮我修个 bug" || events[0].Cwd != `C:\work\lumen` {
+		t.Fatalf("prompt event = %+v", events[0])
+	}
+	if events[1].SessionID != "ec33ebf9-0cba-4100-8142-c61503f6c587" || events[1].ToolName != "run_command" {
+		t.Fatalf("tool event = %+v", events[1])
+	}
+}

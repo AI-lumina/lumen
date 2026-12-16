@@ -320,3 +320,54 @@ func TestDiscoverZcodeErrorKeepsOtherSources(t *testing.T) {
 		t.Fatalf("files = %+v; want the claude file only", files)
 	}
 }
+
+func TestDiscoverAntigravitySource(t *testing.T) {
+	agyDir := t.TempDir()
+	// 写摘要库：main-1 是主会话带工作目录，sub-1 是子代理
+	db, err := sql.Open("sqlite", filepath.Join(agyDir, "conversation_summaries.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`CREATE TABLE conversation_summaries (
+		conversation_id TEXT PRIMARY KEY,
+		workspace_uris TEXT NOT NULL,
+		parent_conversation_id TEXT NOT NULL DEFAULT '',
+		nesting_depth INTEGER NOT NULL DEFAULT 0
+	)`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.Exec(`INSERT INTO conversation_summaries VALUES
+		('main-1', '["file:///c%3A/work/lumen"]', '', 0),
+		('sub-1', '["file:///c%3A/work/lumen"]', 'main-1', 1)`); err != nil {
+		t.Fatal(err)
+	}
+	db.Close()
+
+	writeConv := func(id, content string) {
+		t.Helper()
+		p := filepath.Join(agyDir, "brain", id, ".system_generated", "logs", "transcript.jsonl")
+		if err := os.MkdirAll(filepath.Dir(p), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(p, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	writeConv("main-1", `{"step_index":0,"source":"USER_EXPLICIT","type":"USER_INPUT","content":"<USER_REQUEST>hi</USER_REQUEST>"}`+"\n")
+	writeConv("sub-1", `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"subagent"}`+"\n")
+	writeConv("unindexed-sub", `{"step_index":0,"source":"SYSTEM","type":"SYSTEM_MESSAGE","content":"no user"}`+"\n")
+
+	files, err := Discover(DiscoverConfig{AntigravityDir: agyDir})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(files) != 1 {
+		t.Fatalf("got %d files, want 1: %+v", len(files), files)
+	}
+	if files[0].Source != transcript.SourceAntigravity || files[0].SessionID != "main-1" {
+		t.Fatalf("unexpected file: %+v", files[0])
+	}
+	if files[0].Cwd == "" {
+		t.Fatalf("expected Cwd populated from conversation_summaries.db")
+	}
+}

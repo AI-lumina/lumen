@@ -17,6 +17,7 @@ import (
 	"lumen/internal/client"
 	"lumen/internal/redact"
 	"lumen/internal/transcript"
+	"lumen/internal/transcript/antigravity"
 	"lumen/internal/transcript/claudecode"
 	"lumen/internal/transcript/codex"
 	"lumen/internal/transcript/zcode"
@@ -61,15 +62,16 @@ const (
 
 // Config 是 watcher 主循环的运行配置。Token 为空时拒绝启动（登录由 CLI 层保证）。
 type Config struct {
-	ServerURL string
-	Token     string
-	CodexDir  string // ~/.codex；空则按家目录推导
-	ClaudeDir string // ~/.claude；空则按家目录推导
-	ZcodeDir  string // ~/.zcode；空则按家目录推导
-	Interval  time.Duration
-	Once      bool // 三轮快速扫描后退出
-	Backfill  bool // 全量发现（忽略每来源 limit）
-	Quiet     bool // 静默进度输出（后台自启模式；错误仍输出到 stderr）
+	ServerURL      string
+	Token          string
+	CodexDir       string // ~/.codex；空则按家目录推导
+	ClaudeDir      string // ~/.claude；空则按家目录推导
+	ZcodeDir       string // ~/.zcode；空则按家目录推导
+	AntigravityDir string // ~/.gemini/antigravity；空则按家目录推导
+	Interval       time.Duration
+	Once           bool // 三轮快速扫描后退出
+	Backfill       bool // 全量发现（忽略每来源 limit）
+	Quiet          bool // 静默进度输出（后台自启模式；错误仍输出到 stderr）
 
 	// ShareLoop 是 skill 的分享循环，由 CLI 层注入（library.Run）。nil 表示
 	// 不跑。watcher 不认识 library 包，两个包互不依赖。
@@ -163,8 +165,8 @@ func Run(ctx context.Context, cfg Config) error {
 	}
 	defer store.Close()
 
-	cfg.logf("watching codex=%s claude=%s zcode=%s server=%s interval=%s (once=%v backfill=%v)",
-		cfg.CodexDir, cfg.ClaudeDir, cfg.ZcodeDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
+	cfg.logf("watching codex=%s claude=%s zcode=%s antigravity=%s server=%s interval=%s (once=%v backfill=%v)",
+		cfg.CodexDir, cfg.ClaudeDir, cfg.ZcodeDir, cfg.AntigravityDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
 	startShareLoop(ctx, cfg)
 	startDrainLoop(ctx, cfg)
 	startReconcileLoop(ctx, cfg)
@@ -441,11 +443,12 @@ func runPass(ctx context.Context, cfg Config, store *LocalStore, c *capture) (re
 	before := c.processed
 	defer func() { res.processed = c.processed - before }()
 	files, srcErr := Discover(DiscoverConfig{
-		CodexDir:  cfg.CodexDir,
-		ClaudeDir: cfg.ClaudeDir,
-		ZcodeDir:  cfg.ZcodeDir,
-		Limit:     discoverLimit,
-		All:       cfg.Backfill,
+		CodexDir:       cfg.CodexDir,
+		ClaudeDir:      cfg.ClaudeDir,
+		ZcodeDir:       cfg.ZcodeDir,
+		AntigravityDir: cfg.AntigravityDir,
+		Limit:          discoverLimit,
+		All:            cfg.Backfill,
 	})
 	if srcErr != nil {
 		if msg := srcErr.Error(); msg != c.srcErrSeen {
@@ -541,7 +544,7 @@ func processReady(ctx context.Context, cfg Config, store *LocalStore, f Discover
 	converted, commits, err := convert(cfg, f)
 	if err != nil {
 		// 尚无可转换内容（新会话文件只有 meta 等）不算失败：下轮内容增长后自然重评。
-		if errors.Is(err, claudecode.ErrNoRecords) || errors.Is(err, codex.ErrNoRecords) || errors.Is(err, zcode.ErrNoRecords) {
+		if errors.Is(err, claudecode.ErrNoRecords) || errors.Is(err, codex.ErrNoRecords) || errors.Is(err, zcode.ErrNoRecords) || errors.Is(err, antigravity.ErrNoRecords) {
 			cfg.logf("no records yet in %s, skipping", f.Label())
 			return nil
 		}
@@ -681,6 +684,16 @@ func convert(cfg Config, f DiscoveredFile) (*transcript.ConversionResult, []Comm
 			cfg.logErrf("commit scan %s: %v (upload kept)", f.Label(), err)
 		}
 		return res, commits, nil
+	case transcript.SourceAntigravity:
+		r, err := os.Open(f.Path)
+		if err != nil {
+			return nil, nil, fmt.Errorf("read: %w", err)
+		}
+		defer r.Close()
+		return convertStream(r, antigravity.NewStreamConverter(antigravity.Options{
+			SessionID: f.SessionID,
+			Cwd:       f.Cwd,
+		}), &antigravityCommitScanner{})
 	default:
 		return nil, nil, fmt.Errorf("unknown source %q", f.Source)
 	}
@@ -750,7 +763,7 @@ func stateDir() (string, error) {
 // fillHomeDirs 为空的会话目录逐个补默认值。zcode 目录必须独立判断：
 // codex 与 claude 都已显式配置时，原实现会提前返回而漏掉 zcode。
 func fillHomeDirs(cfg *Config) error {
-	if cfg.CodexDir != "" && cfg.ClaudeDir != "" && cfg.ZcodeDir != "" {
+	if cfg.CodexDir != "" && cfg.ClaudeDir != "" && cfg.ZcodeDir != "" && cfg.AntigravityDir != "" {
 		return nil
 	}
 	home, err := os.UserHomeDir()
@@ -758,7 +771,7 @@ func fillHomeDirs(cfg *Config) error {
 		if cfg.CodexDir == "" || cfg.ClaudeDir == "" {
 			return fmt.Errorf("resolve home dir: %w", err)
 		}
-		return nil // codex/claude 已显式配置；zcode 来源不可用但不致命
+		return nil // codex/claude 已显式配置；其余来源不可用但不致命
 	}
 	if cfg.CodexDir == "" {
 		cfg.CodexDir = filepath.Join(home, ".codex")
@@ -768,6 +781,9 @@ func fillHomeDirs(cfg *Config) error {
 	}
 	if cfg.ZcodeDir == "" {
 		cfg.ZcodeDir = filepath.Join(home, ".zcode")
+	}
+	if cfg.AntigravityDir == "" {
+		cfg.AntigravityDir = filepath.Join(home, ".gemini", "antigravity")
 	}
 	return nil
 }

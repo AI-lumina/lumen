@@ -324,6 +324,63 @@ func scanZcodeCommits(zcodeDir, sessionID string) ([]Commit, error) {
 	return commits, nil
 }
 
+// antigravityCommitScanner 逐行扫描 Antigravity transcript.jsonl 中 run_command
+// 产生的成功 git commit，逻辑与 claudeCommitScanner / codexCommitScanner 一致。
+type antigravityCommitScanner struct {
+	pending []bool
+	commits []Commit
+}
+
+func (s *antigravityCommitScanner) feed(line []byte) {
+	if !bytes.Contains(line, []byte(`"PLANNER_RESPONSE"`)) && !bytes.Contains(line, []byte(`"GENERIC"`)) {
+		return
+	}
+	var step struct {
+		Source    string `json:"source"`
+		Type      string `json:"type"`
+		CreatedAt string `json:"created_at"`
+		Content   string `json:"content"`
+		ExitCode  *int   `json:"exit_code"`
+		ToolCalls []struct {
+			Name string         `json:"name"`
+			Args map[string]any `json:"args"`
+		} `json:"tool_calls"`
+	}
+	if json.Unmarshal(line, &step) != nil || step.Source != "MODEL" {
+		return
+	}
+	switch step.Type {
+	case "PLANNER_RESPONSE":
+		for _, tc := range step.ToolCalls {
+			isCommit := false
+			if tc.Name == "run_command" {
+				if raw, ok := tc.Args["CommandLine"].(string); ok {
+					var cmd string
+					if json.Unmarshal([]byte(raw), &cmd) != nil {
+						cmd = raw
+					}
+					isCommit = reGitCommitCmd.MatchString(cmd)
+				}
+			}
+			s.pending = append(s.pending, isCommit)
+		}
+	case "GENERIC":
+		if len(s.pending) == 0 {
+			return
+		}
+		isCommit := s.pending[0]
+		s.pending = s.pending[1:]
+		if !isCommit || (step.ExitCode != nil && *step.ExitCode != 0) {
+			return
+		}
+		if c, ok := parseCommitFromOutput(step.Content, step.CreatedAt); ok {
+			s.commits = append(s.commits, c)
+		}
+	}
+}
+
+func (s *antigravityCommitScanner) finish() []Commit { return s.commits }
+
 // ReportCommits 逐条上报 commit 到 /api/commit-track（Bearer；transcript_id 用
 // agent 会话 id，服务端按它回链 transcript 行）。已上报的 sha（KnownCommit）跳过；
 // 服务端成功后才 AddCommit —— 失败的 sha 留待下轮重试。

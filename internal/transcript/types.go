@@ -12,9 +12,10 @@ import (
 type Source string
 
 const (
-	SourceClaudeCode Source = "claude-code"
-	SourceCodex      Source = "codex"
-	SourceZcode      Source = "zcode"
+	SourceClaudeCode  Source = "claude-code"
+	SourceCodex       Source = "codex"
+	SourceZcode       Source = "zcode"
+	SourceAntigravity Source = "antigravity"
 )
 
 // hookSourceRe 是 hook 会话采集（设计 2026-12-04 §5.3）的来源模式：`hook-<工具id>`。
@@ -24,7 +25,7 @@ const (
 var hookSourceRe = regexp.MustCompile(`^hook-[a-z0-9][a-z0-9-]{0,30}$`)
 
 func (s Source) Valid() bool {
-	if s == SourceClaudeCode || s == SourceCodex || s == SourceZcode {
+	if s == SourceClaudeCode || s == SourceCodex || s == SourceZcode || s == SourceAntigravity {
 		return true
 	}
 	return hookSourceRe.MatchString(string(s))

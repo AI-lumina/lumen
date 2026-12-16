@@ -73,8 +73,8 @@ var Tools = []ToolSpec{
 	{ID: "copilot", Name: "GitHub Copilot CLI", HomeRel: ".copilot", Format: FormatCopilot, Synth: true},
 	{ID: "zcode", Name: "ZCode", HomeRel: ".zcode/cli", Format: FormatZcode, Synth: false,
 		Note: "watcher 直接读 ~/.zcode/cli/db/db.sqlite"},
-	{ID: "agy", Name: "Antigravity", HomeRel: ".gemini", Format: FormatAgy, Synth: true,
-		Note: "hooks.json 在 <home>/config/ 下；事件名 PreInvocation/afterAgent 按全局映射归一"},
+	{ID: "agy", Name: "Antigravity", HomeRel: ".gemini", Format: FormatAgy, Synth: false,
+		Note: "watcher 直接扫 ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl；hooks.json 在 <home>/config/ 下"},
 
 	// ---- 生成文件族 ----
 	{ID: "kiro", Name: "Kiro", HomeRel: ".kiro", Format: FormatKiro, Synth: true,

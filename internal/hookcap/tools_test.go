@@ -34,20 +34,20 @@ func TestToolsTable(t *testing.T) {
 			t.Errorf("%s must exist with Format none (parity with teamai: no hook surface)", id)
 		}
 	}
-	// watcher 直接采集（Synth=false）= watcher 现在扫描的三家
+	// watcher 直接采集（Synth=false）= watcher 现在扫描的四家
 	noSynth := map[string]bool{}
 	for _, ts := range Tools {
 		if !ts.Synth {
 			noSynth[ts.ID] = true
 		}
 	}
-	for _, id := range []string{"claude", "codex", "zcode"} {
+	for _, id := range []string{"claude", "codex", "zcode", "agy"} {
 		if !noSynth[id] {
 			t.Errorf("%s must be Synth=false (watcher owns its sessions)", id)
 		}
 	}
-	if len(noSynth) != 3 {
-		t.Errorf("Synth=false must be exactly the watcher-scanned three, got %v", noSynth)
+	if len(noSynth) != 4 {
+		t.Errorf("Synth=false must be exactly the watcher-scanned four, got %v", noSynth)
 	}
 	// 每个非 none 工具都有格式；每个格式族至少出现一次
 	families := map[Format]bool{}

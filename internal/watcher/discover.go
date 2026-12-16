@@ -12,6 +12,7 @@ import (
 	"sync"
 
 	"lumen/internal/transcript"
+	"lumen/internal/transcript/antigravity"
 	"lumen/internal/transcript/zcode"
 )
 
@@ -66,6 +67,8 @@ func (f DiscoveredFile) Label() string {
 	switch {
 	case f.Source == transcript.SourceZcode:
 		return "zcode:" + f.SessionID
+	case f.Source == transcript.SourceAntigravity:
+		return "antigravity:" + f.SessionID
 	case f.Source == transcript.SourceCodex && len(f.Segments) > 1:
 		return fmt.Sprintf("%s (+%d segments)", filepath.Base(f.Path), len(f.Segments)-1)
 	}
@@ -88,9 +91,10 @@ func (f DiscoveredFile) currentState() (FileState, error) {
 // CodexDir/ClaudeDir 分别是 ~/.codex / ~/.claude 的根，实际扫描其下
 // sessions/ 与 projects/ 子树；ZcodeDir 是 ~/.zcode 的根，读其下的会话库。
 type DiscoverConfig struct {
-	CodexDir  string
-	ClaudeDir string
-	ZcodeDir  string
+	CodexDir       string
+	ClaudeDir      string
+	ZcodeDir       string
+	AntigravityDir string
 	// Limit 是每个来源返回的最大数量（mtime 倒序截断）；<=0 用默认 100。
 	Limit int
 	// All 为 backfill 模式：忽略 Limit 全量返回。
@@ -113,6 +117,7 @@ func Discover(cfg DiscoverConfig) ([]DiscoveredFile, error) {
 	var found []fileWithMtime
 	discoverCodex(cfg.CodexDir, limit, cfg.All, &found)
 	discoverClaude(cfg.ClaudeDir, limit, cfg.All, &found)
+	discoverAntigravity(cfg.AntigravityDir, limit, cfg.All, &found)
 	zcodeErr := discoverZcode(cfg.ZcodeDir, limit, cfg.All, &found)
 
 	sort.SliceStable(found, func(i, j int) bool { return found[i].mtimeMs > found[j].mtimeMs })
@@ -152,6 +157,79 @@ func discoverZcode(zcodeDir string, limit int, all bool, out *[]fileWithMtime) e
 		})
 	}
 	return nil
+}
+
+// discoverAntigravity 扫描 ~/.gemini/antigravity/brain/*/.system_generated/logs/transcript.jsonl。
+// 优先结合 conversation_summaries.db 过滤子代理并获取工作目录；库不可用时降级凭首行过滤。
+func discoverAntigravity(agyDir string, limit int, all bool, out *[]fileWithMtime) int {
+	if agyDir == "" {
+		return 0
+	}
+	brainDir := filepath.Join(agyDir, "brain")
+	entries, err := os.ReadDir(brainDir)
+	if err != nil {
+		return 0
+	}
+	metas := antigravity.LoadSummaryMetas(agyDir)
+	type agyCand struct {
+		path    string
+		convID  string
+		cwd     string
+		mtimeMs int64
+	}
+	var cands []agyCand
+	for _, e := range entries {
+		if !e.IsDir() {
+			continue
+		}
+		convID := e.Name()
+		meta, hasMeta := metas[convID]
+		if hasMeta && meta.IsSubagent {
+			continue
+		}
+		p := filepath.Join(brainDir, convID, ".system_generated", "logs", "transcript.jsonl")
+		info, err := os.Stat(p)
+		if err != nil || info.IsDir() || info.Size() == 0 {
+			continue
+		}
+		if !hasMeta && !agyFileHasUserInput(p) {
+			continue
+		}
+		cands = append(cands, agyCand{
+			path:    p,
+			convID:  convID,
+			cwd:     meta.WorkspacePath,
+			mtimeMs: info.ModTime().UnixMilli(),
+		})
+	}
+	sort.SliceStable(cands, func(i, j int) bool { return cands[i].mtimeMs > cands[j].mtimeMs })
+	if !all && limit > 0 && len(cands) > limit {
+		cands = cands[:limit]
+	}
+	for _, c := range cands {
+		*out = append(*out, fileWithMtime{
+			DiscoveredFile: DiscoveredFile{
+				Path:      c.path,
+				Source:    transcript.SourceAntigravity,
+				SessionID: c.convID,
+				Cwd:       c.cwd,
+			},
+			mtimeMs: c.mtimeMs,
+		})
+	}
+	return len(cands)
+}
+
+// agyFileHasUserInput 在摘要库缺失时快速检查文件头部是否含用户主动输入（排除纯子代理会话）。
+func agyFileHasUserInput(path string) bool {
+	f, err := os.Open(path)
+	if err != nil {
+		return false
+	}
+	defer f.Close()
+	buf := make([]byte, headReadBuf)
+	n, _ := f.Read(buf)
+	return bytes.Contains(buf[:n], []byte(`"USER_EXPLICIT"`))
 }
 
 // fileWithMtime 携带 mtime 供跨来源合并排序。
