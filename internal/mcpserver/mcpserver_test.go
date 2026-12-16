@@ -266,7 +266,7 @@ func TestToolsListSnapshot(t *testing.T) {
 	}
 }
 
-func TestToolsListHasFiveTools(t *testing.T) {
+func TestToolsListHasEightTools(t *testing.T) {
 	h := newHarness(t, http.NewServeMux())
 	res, err := h.cs.ListTools(context.Background(), nil)
 	if err != nil {
@@ -276,7 +276,7 @@ func TestToolsListHasFiveTools(t *testing.T) {
 	for _, tl := range res.Tools {
 		names = append(names, tl.Name)
 	}
-	want := []string{"task_attach", "task_comment", "task_get", "task_list", "task_update"}
+	want := []string{"expert_get", "expert_list", "expert_read_file", "task_attach", "task_comment", "task_get", "task_list", "task_update"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("工具名 = %v, want %v", names, want)
 	}
@@ -618,3 +618,145 @@ func ptrString(s string) *string { return &s }
 func ptrStatus(s task.Status) *task.Status { return &s }
 
 func ptrPriority(p task.Priority) *task.Priority { return &p }
+
+// ---- expert_list / expert_get / prompts ----
+
+func TestExpertListAndGet(t *testing.T) {
+	var listQuery string
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/experts", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r) {
+			return
+		}
+		listQuery = r.URL.RawQuery
+		writeJSON(w, 200, map[string]any{
+			"experts": []task.CatalogExpert{
+				{
+					Slug:        "user-experience-researcher",
+					Name:        "用户体验研究员",
+					Category:    "product",
+					Description: "专注用户行为分析与可用性测试",
+					Emoji:       "🔬",
+					Source:      task.ExpertBuiltin,
+					Skills:      []string{"minimax-docx"},
+				},
+			},
+		})
+	})
+	mux.HandleFunc("GET /api/experts/user-experience-researcher", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r) {
+			return
+		}
+		if r.URL.Query().Get("project") != "P1" {
+			t.Errorf("project query = %q, want P1", r.URL.Query().Get("project"))
+		}
+		writeJSON(w, 200, task.CatalogExpert{
+			Slug:        "user-experience-researcher",
+			Name:        "用户体验研究员",
+			Category:    "product",
+			Description: "专注用户行为分析与可用性测试",
+			Emoji:       "🔬",
+			Source:      task.ExpertBuiltin,
+			Skills:      []string{"minimax-docx"},
+			Prompt:      "# UX Researcher\n先明确研究问题。",
+		})
+	})
+
+	h := newHarness(t, mux)
+	listOut := okText(t, h.call(t, "expert_list", map[string]any{
+		"category": "product", "query": "体验",
+	}))
+	if !strings.Contains(listQuery, "category=product") || !strings.Contains(listOut, "user-experience-researcher") || !strings.Contains(listOut, "minimax-docx") {
+		t.Fatalf("expert_list query=%q out=%s", listQuery, listOut)
+	}
+
+	detailOut := okText(t, h.call(t, "expert_get", map[string]any{
+		"expert": "user-experience-researcher", "project": "P1",
+	}))
+	if !strings.Contains(detailOut, "用户体验研究员") || !strings.Contains(detailOut, "先明确研究问题") {
+		t.Fatalf("expert_get out = %s", detailOut)
+	}
+
+	mux.HandleFunc("GET /api/experts/rapid-prototyping-engineer", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r) {
+			return
+		}
+		writeJSON(w, 200, task.CatalogExpert{
+			Slug:        "rapid-prototyping-engineer",
+			Name:        "快速原型工程师",
+			Category:    "product",
+			Description: "快速构建 MVP 验证想法",
+			Emoji:       "⚡",
+			Source:      task.ExpertBuiltin,
+			Prompt:      "# Rapid Prototyper\n三天内做出可测原型。",
+		})
+	})
+	multiOut := okText(t, h.call(t, "expert_get", map[string]any{
+		"expert": "user-experience-researcher, rapid-prototyping-engineer", "project": "P1",
+	}))
+	if !strings.Contains(multiOut, "多专家协同模式（共 2 位）") ||
+		!strings.Contains(multiOut, "先明确研究问题") ||
+		!strings.Contains(multiOut, "三天内做出可测原型") {
+		t.Fatalf("multi expert_get out = %s", multiOut)
+	}
+
+	mux.HandleFunc("GET /api/experts/user-experience-researcher/files", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r) {
+			return
+		}
+		writeJSON(w, 200, map[string]any{
+			"path":    r.URL.Query().Get("path"),
+			"content": "# Minimax DOCX Skill\n专属排版规范。",
+		})
+	})
+	fileOut := okText(t, h.call(t, "expert_read_file", map[string]any{
+		"expert": "user-experience-researcher",
+		"path":   "skills/minimax-docx/SKILL.md",
+	}))
+	if !strings.Contains(fileOut, "专属排版规范") {
+		t.Fatalf("expert_read_file out = %s", fileOut)
+	}
+}
+
+func TestExpertPromptsListAndFallback(t *testing.T) {
+	// 服务端未登录时，内置专家 Prompt 依然可列出并优雅降级返回本地内置设定。
+	sv := &server{loadAuth: func() (string, string, error) {
+		return "", "", client.ErrNoToken
+	}}
+	ms := mcp.NewServer(&mcp.Implementation{Name: "lumen", Version: "test"}, nil)
+	sv.register(ms)
+	ss, ctrans := mcp.NewInMemoryTransports()
+	go func() { _ = ms.Run(context.Background(), ss) }()
+	cli := mcp.NewClient(&mcp.Implementation{Name: "test-client", Version: "0"}, nil)
+	cs, err := cli.Connect(context.Background(), ctrans, nil)
+	if err != nil {
+		t.Fatalf("client connect: %v", err)
+	}
+	t.Cleanup(func() { _ = cs.Close() })
+
+	pr, err := cs.ListPrompts(context.Background(), nil)
+	if err != nil {
+		t.Fatalf("ListPrompts: %v", err)
+	}
+	if len(pr.Prompts) != 3 {
+		t.Fatalf("prompts count = %d, want 3", len(pr.Prompts))
+	}
+
+	got, err := cs.GetPrompt(context.Background(), &mcp.GetPromptParams{
+		Name:      "feedback-synthesis-analyst",
+		Arguments: map[string]string{"task": "帮我梳理这 20 条客户工单的痛点优先级"},
+	})
+	if err != nil {
+		t.Fatalf("GetPrompt: %v", err)
+	}
+	if len(got.Messages) != 1 {
+		t.Fatalf("messages = %d, want 1", len(got.Messages))
+	}
+	tc, ok := got.Messages[0].Content.(*mcp.TextContent)
+	if !ok {
+		t.Fatalf("content type = %T", got.Messages[0].Content)
+	}
+	if !strings.Contains(tc.Text, "反馈洞察分析师") || !strings.Contains(tc.Text, "帮我梳理这 20 条客户工单") {
+		t.Fatalf("prompt text = %s", tc.Text)
+	}
+}

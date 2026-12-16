@@ -246,7 +246,7 @@ Codex 族（config.toml）：
 command = %s
 args = ["mcp"]
 
-粘好之后，agent 重启即可看到 task_list / task_get / task_update / task_comment / task_attach 五个工具。
+粘好之后，agent 重启即可看到 task_list / task_get / task_update / task_comment / task_attach 与 expert_list / expert_get / expert_read_file 八个工具，以及内置专家斜杠命令。
 `, b, table, configedit.TOMLQuoteString(spec.Command))
 	return nil
 }

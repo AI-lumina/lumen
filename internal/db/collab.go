@@ -539,22 +539,10 @@ func (d *DB) ListEvents(q EventQuery) ([]task.Event, string, error) {
 		args = append(args, q.TaskID)
 	}
 	if q.Scope == "me" {
-		// “与我有关”覆盖两类：
-		// 1. 我负责/创建的任务上的事件；
-		// 2. 我负责/创建的计划项事件（task_id 为空，todo_id 在 data JSON 里）；
+		// “与我有关”只覆盖我负责或创建的任务上的事件；
 		// 项目级配置事件不因 actor 是本人就进入“与我有关”，避免变成“我的操作日志”。
-		where += ` AND (
-			e.task_id IN (SELECT k.id FROM tasks k WHERE k.assignee_id = ? OR k.created_by = ?)
-			OR EXISTS (
-				SELECT 1 FROM project_todos td
-				WHERE td.id = json_extract(e.data, '$.todo_id')
-				  AND (td.created_by = ? OR EXISTS (
-					SELECT 1 FROM project_todo_assignees tda
-					WHERE tda.todo_id = td.id AND tda.user_id = ?
-				  ))
-			)
-		)`
-		args = append(args, q.UserID, q.UserID, q.UserID, q.UserID)
+		where += ` AND e.task_id IN (SELECT k.id FROM tasks k WHERE k.assignee_id = ? OR k.created_by = ?)`
+		args = append(args, q.UserID, q.UserID)
 	}
 	if q.Cursor != "" {
 		ms, ridStr, err := decodeTranscriptCursor(q.Cursor)

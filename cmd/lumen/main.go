@@ -44,6 +44,7 @@ var commands = map[string]func([]string) error{
 	"hook":        cmdHook,
 	"hooks":       cmdHooks,
 	"mcp":         cmdMcp,
+	"expert":      cmdExpert,
 	"sync":        cmdSync,
 	"ui":          cmdUi,
 	"prune-codex": cmdPruneCodex,
@@ -92,6 +93,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  mcp            运行 MCP server（由 agent 作为子进程启动）")
 		fmt.Fprintln(os.Stderr, "  mcp install|uninstall|status [--print]")
 		fmt.Fprintln(os.Stderr, "                 写入/移除/查看两家的 lumen MCP 条目；--print 只打印条目供手工粘贴")
+		fmt.Fprintln(os.Stderr, "  expert list | import <file.tar.gz> [--publish] | install <slug> | uninstall <slug>")
+		fmt.Fprintln(os.Stderr, "                 管理本机隔离专家包及其专属技能（不混入全局 skills 目录）")
 		fmt.Fprintln(os.Stderr, "  library list | uninstall <name>")
 		fmt.Fprintln(os.Stderr, "                 查看本机已装的分享 / 本地卸载")
 		fmt.Fprintln(os.Stderr, "  sync <仓库地址> [--ref main] | off | status")

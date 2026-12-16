@@ -18,6 +18,7 @@ import (
 	"lumen/internal/api"
 	"lumen/internal/auth"
 	"lumen/internal/db"
+	"lumen/internal/experts"
 	"lumen/internal/version"
 )
 
@@ -25,10 +26,19 @@ func main() {
 	addr := flag.String("addr", envOr("LUMEN_ADDR", "0.0.0.0:3000"), "listen address")
 	dataDir := flag.String("data", envOr("LUMEN_DATA", "./data"), "data directory (lumen.db + blobs/)")
 	seedAdmin := flag.String("seed-admin", "", "create a user as username:password, print its role, and exit")
+	importExperts := flag.String("import-experts", "", "import .tar.gz expert bundles from a directory as published team experts and exit")
+	importOnly := flag.String("import-only", "", "comma-separated slugs or filenames to filter -import-experts")
+	importCat := flag.String("import-category", "", "comma-separated categories (e.g. product,engineering) to filter -import-experts")
 	flag.Parse()
 
 	if *seedAdmin != "" {
 		if err := seedAdminUser(*dataDir, *seedAdmin); err != nil {
+			log.Fatal(err)
+		}
+		return
+	}
+	if *importExperts != "" {
+		if err := importExpertBundles(*dataDir, *importExperts, *importOnly, *importCat); err != nil {
 			log.Fatal(err)
 		}
 		return
@@ -132,6 +142,102 @@ func seedAdminUser(dataDir, spec string) error {
 		return err
 	}
 	log.Printf("seeded user %q role=%s", u.Username, u.Role)
+	return nil
+}
+
+// importExpertBundles 批量把目录里的 .tar.gz 专家包导入服务端数据库并发布（归档与头像落盘到 data/expert-blobs/）。
+func importExpertBundles(dataDir, srcDir, onlySpec, catSpec string) error {
+	if err := os.MkdirAll(dataDir, 0o755); err != nil {
+		return err
+	}
+	d, err := db.Open(filepath.Join(dataDir, "lumen.db"))
+	if err != nil {
+		return err
+	}
+	defer d.Close()
+
+	var adminID string
+	if err := d.QueryRow(`SELECT id FROM users WHERE role = 'admin' ORDER BY created_at LIMIT 1`).Scan(&adminID); err != nil {
+		return fmt.Errorf("未找到管理员账号，请先执行 -seed-admin 初始化管理员：%w", err)
+	}
+
+	onlySet := map[string]bool{}
+	for _, s := range strings.Split(onlySpec, ",") {
+		s = strings.ToLower(strings.TrimSpace(strings.TrimSuffix(s, ".tar.gz")))
+		if s != "" {
+			onlySet[s] = true
+		}
+	}
+	catSet := map[string]bool{}
+	for _, s := range strings.Split(catSpec, ",") {
+		s = strings.ToLower(strings.TrimSpace(s))
+		if s != "" {
+			catSet[s] = true
+		}
+	}
+
+	entries, err := os.ReadDir(srcDir)
+	if err != nil {
+		return err
+	}
+	imported, skipped, failed := 0, 0, 0
+	for _, e := range entries {
+		if e.IsDir() || !strings.HasSuffix(strings.ToLower(e.Name()), ".tar.gz") {
+			continue
+		}
+		stem := strings.ToLower(strings.TrimSuffix(e.Name(), ".tar.gz"))
+		if len(onlySet) > 0 && !onlySet[stem] {
+			continue
+		}
+		data, err := os.ReadFile(filepath.Join(srcDir, e.Name()))
+		if err != nil {
+			log.Printf("skip %s: %v", e.Name(), err)
+			failed++
+			continue
+		}
+		parsed, err := experts.ParseBundle(data, e.Name())
+		if err != nil {
+			log.Printf("skip %s: %v", e.Name(), err)
+			failed++
+			continue
+		}
+		if len(onlySet) > 0 && !onlySet[stem] && !onlySet[strings.ToLower(parsed.Expert.Slug)] {
+			continue
+		}
+		if len(catSet) > 0 && !catSet[strings.ToLower(parsed.Expert.Category)] {
+			skipped++
+			continue
+		}
+		if _, err := api.WriteExpertBlob(dataDir, data); err != nil {
+			log.Printf("blob %s: %v", e.Name(), err)
+			failed++
+			continue
+		}
+		avatarSHA := ""
+		if len(parsed.AvatarBytes) > 0 {
+			avatarSHA, err = api.WriteExpertBlob(dataDir, parsed.AvatarBytes)
+			if err != nil {
+				log.Printf("avatar %s: %v", e.Name(), err)
+				failed++
+				continue
+			}
+		}
+		if _, err := d.CreateHubExpertFromBundle(db.CreateHubExpertBundleParams{
+			AuthorID:        adminID,
+			IsSiteAdmin:     true,
+			Submit:          true,
+			OverwriteBySlug: true,
+			Expert:          parsed.Expert,
+			AvatarSHA256:    avatarSHA,
+			AvatarMediaType: parsed.AvatarMediaType,
+		}); err != nil {
+			log.Printf("db %s: %v", e.Name(), err)
+			failed++
+			continue
+		}
+		imported++
+	}
+	log.Printf("import-experts done: imported=%d skipped=%d failed=%d", imported, skipped, failed)
 	return nil
 }
 

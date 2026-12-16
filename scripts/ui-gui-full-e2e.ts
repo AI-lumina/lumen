@@ -363,8 +363,7 @@ try {
     await waitFor(cdp, `document.body.innerText.includes("GUI 冒烟项目")`, "项目卡片");
     assert(await cdp.eval<boolean>(`window.__e2e.clickContaining("div", "GUI 冒烟项目")`), "点不到项目卡片");
     await waitFor(cdp, `location.pathname.startsWith("/projects/")`, "项目详情");
-    // 项目页默认是「计划」（计划项看板，列头「待安排」）；任务看板在「任务」tab。
-    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "任务")`), "点不到任务 tab");
+    // 项目页默认直接打开「任务」看板。
     await waitFor(cdp, `document.body.innerText.includes("待开始")`, "看板");
     await cdp.shot("06-project-board");
   }, cdp);

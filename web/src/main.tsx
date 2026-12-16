@@ -11,6 +11,7 @@ import "./index.css";
 const Detail = lazy(() => import("./pages/Detail"));
 const Device = lazy(() => import("./pages/Device"));
 const Admin = lazy(() => import("./pages/Admin"));
+const Experts = lazy(() => import("./pages/Experts"));
 const Local = lazy(() => import("./pages/Local"));
 const Login = lazy(() => import("./pages/Login"));
 const Project = lazy(() => import("./pages/Project"));
@@ -49,6 +50,7 @@ createRoot(document.getElementById("root")!).render(
             <Route path="/" element={<List />} />
             <Route path="/projects" element={<Projects />} />
             <Route path="/projects/:id" element={<Project />} />
+            <Route path="/experts" element={<Experts />} />
             <Route path="/tasks/:id" element={<Task />} />
             {/* 统计：AI 使用观察（我的 / 全站 / 某个项目） */}
             <Route path="/stats" element={<Stats />} />

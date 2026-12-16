@@ -1,5 +1,70 @@
 [
   {
+    "description": "读取指定 lumen 专家的完整角色设定、工作方法论、团队成员、交付物模板与专属技能清单。支持逗号分隔一次加载多位专家协同工作。",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expert": {
+          "description": "专家标识（slug）或名称，如 user-experience-researcher、用户体验研究员；支持逗号分隔一次加载多位专家",
+          "type": "string"
+        },
+        "project": {
+          "description": "可选，指定项目 id 以优先应用该项目的定制专家设定",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expert"
+      ],
+      "type": "object"
+    },
+    "name": "expert_get"
+  },
+  {
+    "description": "列出可用的 lumen 专家目录（摘要，含 slug、名称、分类、简介与专属技能，不含完整正文）。可按分类、项目或关键词过滤。",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "category": {
+          "description": "按领域分类过滤：product（产品）、engineering（研发）、design（设计）、general（通用）",
+          "type": "string"
+        },
+        "project": {
+          "description": "可选，按项目 id 合并该项目启用的定制专家",
+          "type": "string"
+        },
+        "query": {
+          "description": "可选，按名称、slug 或简介关键词搜索",
+          "type": "string"
+        }
+      },
+      "type": "object"
+    },
+    "name": "expert_list"
+  },
+  {
+    "description": "按需读取指定专家包内的专属技能文档（skills/\u003cname\u003e/SKILL.md）、规则（rules/）、参考资料（references/）或团队子成员角色文件（agents/）。专家专属技能仅在扮演对应专家时使用。",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expert": {
+          "description": "专家标识（slug）或名称，如 user-experience-researcher",
+          "type": "string"
+        },
+        "path": {
+          "description": "专家包内的相对文件路径，如 skills/minimax-docx/SKILL.md、rules/ethics.md、references/guide.md 或 agents/security-architect.md",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expert",
+        "path"
+      ],
+      "type": "object"
+    },
+    "name": "expert_read_file"
+  },
+  {
     "description": "把本机文件作为交付物上传到 lumen 任务。文件必须在工作目录内，敏感文件与疑似密钥会被拒绝；逐文件返回结果。",
     "inputSchema": {
       "additionalProperties": false,

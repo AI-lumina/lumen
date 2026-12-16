@@ -22,6 +22,14 @@ func TestMigrateCreatesAllTables(t *testing.T) {
 			t.Fatalf("table %s missing: %v", table, err)
 		}
 	}
+	for _, dropped := range []string{"project_todos", "project_todo_assignees"} {
+		var name string
+		err := d.DB.QueryRow(
+			`SELECT name FROM sqlite_master WHERE type='table' AND name=?`, dropped).Scan(&name)
+		if err == nil {
+			t.Fatalf("table %s should be dropped by migration 0016", dropped)
+		}
+	}
 }
 
 func TestMigrateIdempotent(t *testing.T) {

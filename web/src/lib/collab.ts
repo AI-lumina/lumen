@@ -1,7 +1,7 @@
 // 协作页共享的展示映射与小工具（对应 internal/task/types.go 的枚举与 §6.3 的事件表）。
 // 类型单源在 types.ts；这里只有前端展示用的常量与纯函数。
 
-import type { CollabEvent, TaskPriority, TaskStatus, TodoStatus } from "../types";
+import type { CollabEvent, TaskPriority, TaskStatus } from "../types";
 
 // task.Statuses：流转状态的固定顺序（看板的四列）。
 export const TASK_STATUSES: TaskStatus[] = ["todo", "doing", "paused", "done"];
@@ -26,24 +26,6 @@ export const STATUS_BADGE: Record<TaskStatus, string> = {
   doing: "border-sky-800 bg-sky-950/60 text-sky-300",
   paused: "border-amber-800 bg-amber-950/60 text-amber-300",
   done: "border-emerald-800 bg-emerald-950/60 text-emerald-300",
-};
-
-export const TODO_STATUSES: TodoStatus[] = ["pending", "doing", "blocked", "done", "cancelled"];
-
-export const TODO_STATUS_LABEL: Record<TodoStatus, string> = {
-  pending: "待安排",
-  doing: "进行中",
-  blocked: "受阻",
-  done: "已完成",
-  cancelled: "已取消",
-};
-
-export const TODO_STATUS_BADGE: Record<TodoStatus, string> = {
-  pending: "border-zinc-700 bg-zinc-800/60 text-zinc-300",
-  doing: "border-sky-800 bg-sky-950/60 text-sky-300",
-  blocked: "border-amber-800 bg-amber-950/60 text-amber-300",
-  done: "border-emerald-800 bg-emerald-950/60 text-emerald-300",
-  cancelled: "border-zinc-800 bg-zinc-950 text-zinc-500",
 };
 
 // task.Priority 的展示顺序（高在前）与排序权重。
@@ -191,28 +173,6 @@ export function describeEvent(
       const fields = evStrList(d, "fields");
       return fields.length > 0 ? `更新了项目 ${fields.join("、")}` : "更新了项目";
     }
-    case "todo_created":
-      return `创建了计划「${evStr(d, "title") || evStr(d, "todo_title") || ""}」`;
-    case "todo_updated": {
-      const fields = evStrList(d, "fields");
-      return fields.length > 0
-        ? `更新了计划「${evStr(d, "todo_title")}」的 ${fields.join("、")}`
-        : `更新了计划「${evStr(d, "todo_title")}」`;
-    }
-    case "todo_status_changed": {
-      const from = evStr(d, "from") as TodoStatus;
-      const to = evStr(d, "to") as TodoStatus;
-      return `计划「${evStr(d, "todo_title")}」状态 ${TODO_STATUS_LABEL[from] ?? from} → ${TODO_STATUS_LABEL[to] ?? to}`;
-    }
-    case "todo_assignees_changed": {
-      const names = evStrList(d, "assignees")
-        .map((id) => resolveUser(id) || id)
-        .map((name) => `@${name}`)
-        .join("、");
-      return `调整了计划「${evStr(d, "todo_title")}」的负责人${names ? `：${names}` : ""}`;
-    }
-    case "todo_deleted":
-      return `删除了计划「${evStr(d, "todo_title")}」`;
     case "asset_added":
       return `新增了资产 ${evStr(d, "name") || ""}`.trim();
     case "asset_updated":

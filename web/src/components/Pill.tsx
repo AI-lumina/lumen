@@ -1,4 +1,4 @@
-// 计划视图共用的小型视觉组件：彩色 pill 与首字母头像。
+// 任务视图共用的小型视觉组件：彩色 pill 与首字母头像。
 // 看板卡（Project.tsx）、表格行（Project.tsx）、任务抽屉（TaskDrawer.tsx）三处共用；
 // 配色映射在 lib/ui.ts（哈希取色），文案在 lib/collab.ts。
 

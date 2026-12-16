@@ -123,7 +123,7 @@ func TestStdoutPure(t *testing.T) {
 		for _, tl := range msg.Result.Tools {
 			names = append(names, tl.Name)
 		}
-		want := "task_attach,task_comment,task_get,task_list,task_update"
+		want := "expert_get,expert_list,expert_read_file,task_attach,task_comment,task_get,task_list,task_update"
 		if strings.Join(names, ",") != want {
 			t.Fatalf("tools = %v, want %s", names, want)
 		}

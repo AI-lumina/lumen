@@ -9,68 +9,6 @@ import (
 	"lumen/internal/task"
 )
 
-func benchTodoStatus(v task.TodoStatus) *task.TodoStatus { return &v }
-
-func TestWorkbenchTodoEndpoints(t *testing.T) {
-	f := newCollabFixture(t)
-	projectID := f.project.ID
-
-	var td task.Todo
-	f.ok(t, "owner", "POST", "/api/projects/"+projectID+"/todos", map[string]any{
-		"title": "拆解发布计划", "description": "确认负责人和截止时间",
-		"assigneeIds": []string{f.peer.ID}, "priority": "high",
-	}, &td)
-	if td.ID == "" || td.Status != task.TodoPending || len(td.Assignees) != 1 || td.Assignees[0].ID != f.peer.ID {
-		t.Fatalf("created todo = %+v", td)
-	}
-
-	var list struct {
-		Todos []task.Todo `json:"todos"`
-	}
-	f.ok(t, "peer", "GET", "/api/projects/"+projectID+"/todos", nil, &list)
-	if len(list.Todos) != 1 || list.Todos[0].Title != "拆解发布计划" {
-		t.Fatalf("todos = %+v", list.Todos)
-	}
-	mineEvents, _, err := f.s.DB.ListEvents(db.EventQuery{UserID: f.peer.ID, Scope: "me"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(mineEvents) == 0 || mineEvents[0].Kind != "todo_created" {
-		t.Fatalf("assignee scope=me must include todo events: %+v", mineEvents)
-	}
-	f.want(t, "outsider", "GET", "/api/projects/"+projectID+"/todos", nil, 404, "not_found")
-
-	f.ok(t, "peer", "PATCH", "/api/projects/"+projectID+"/todos/"+td.ID, map[string]any{
-		"status": "doing", "assigneeIds": []string{f.owner.ID, f.peer.ID},
-	}, &td)
-	if td.Status != task.TodoDoing || len(td.Assignees) != 2 {
-		t.Fatalf("updated todo = %+v", td)
-	}
-
-	raw := f.want(t, "owner", "POST", "/api/projects/"+projectID+"/todos", map[string]any{
-		"title": "坏指派", "assigneeIds": []string{f.outsider.ID},
-	}, 400, "validation_failed")
-	if !strings.Contains(string(raw), "assigneeIds") {
-		t.Fatalf("validation body = %s", raw)
-	}
-	f.ok(t, "owner", "DELETE", "/api/projects/"+projectID+"/todos/"+td.ID, nil, nil)
-	f.want(t, "owner", "DELETE", "/api/projects/"+projectID+"/todos/"+td.ID, nil, 404, "not_found")
-
-	events, _, err := f.s.DB.ListEvents(db.EventQuery{UserID: f.owner.ID, ProjectID: projectID})
-	if err != nil {
-		t.Fatal(err)
-	}
-	kinds := map[string]bool{}
-	for _, e := range events {
-		kinds[e.Kind] = true
-	}
-	for _, kind := range []string{"todo_created", "todo_status_changed", "todo_assignees_changed", "todo_deleted"} {
-		if !kinds[kind] {
-			t.Errorf("missing event %s: %+v", kind, events)
-		}
-	}
-}
-
 func TestWorkbenchAssetAndAttachmentMirror(t *testing.T) {
 	f := newCollabFixture(t)
 	projectID := f.project.ID
@@ -204,30 +142,11 @@ func TestTaskCollaboratorEndpoints(t *testing.T) {
 func TestWorkbenchArchivedProjectReadOnly(t *testing.T) {
 	f := newCollabFixture(t)
 	f.ok(t, "owner", "POST", "/api/projects/"+f.project.ID+"/archive", nil, nil)
-	f.want(t, "owner", "POST", "/api/projects/"+f.project.ID+"/todos", map[string]any{
-		"title": "不能写",
+	f.want(t, "owner", "POST", "/api/projects/"+f.project.ID+"/assets", map[string]any{
+		"kind": "link", "name": "不能写", "url": "https://example.com/spec",
 	}, 403, "read_only")
 	var list struct {
-		Todos []task.Todo `json:"todos"`
+		Assets []task.Asset `json:"assets"`
 	}
-	f.ok(t, "owner", "GET", "/api/projects/"+f.project.ID+"/todos", nil, &list)
-}
-
-func TestTodoUpdateDoneClearedOnReopen(t *testing.T) {
-	f := newCollabFixture(t)
-	var td task.Todo
-	f.ok(t, "owner", "POST", "/api/projects/"+f.project.ID+"/todos", map[string]any{
-		"title": "完成再打开", "status": "done",
-	}, &td)
-	if td.DoneAt == nil {
-		t.Fatal("done todo must have doneAt")
-	}
-	done := benchTodoStatus(task.TodoDoing)
-	updated, err := f.s.DB.UpdateTodoForUser(f.owner.ID, f.project.ID, td.ID, task.TodoUpdate{Status: done})
-	if err != nil {
-		t.Fatal(err)
-	}
-	if updated.DoneAt != nil {
-		t.Fatalf("reopened todo doneAt = %v", *updated.DoneAt)
-	}
+	f.ok(t, "owner", "GET", "/api/projects/"+f.project.ID+"/assets", nil, &list)
 }

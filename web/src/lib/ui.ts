@@ -1,4 +1,4 @@
-// 计划视图（看板 / 表格 / 抽屉）共用的视觉基建：稳定哈希取色与 pill 配色映射。
+// 任务视图（看板 / 表格 / 抽屉）共用的视觉基建：稳定哈希取色与 pill 配色映射。
 // 全部是字面量 Tailwind 类（深色 zinc 风格），不含逻辑；组件在 components/Pill.tsx。
 
 import type { TaskPriority, TaskStatus } from "../types";

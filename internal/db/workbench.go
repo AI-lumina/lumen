@@ -29,363 +29,6 @@ func projectForWrite(q rowQuerier, userID, projectID string) error {
 	return nil
 }
 
-// ---- 计划 / Todo ----
-
-type CreateTodoParams struct {
-	ProjectID, CreatedBy string
-	Fields               task.TodoUpdate
-}
-
-const todoCols = `t.id, t.project_id, t.title, t.description, t.status, t.priority, t.due_at,
-	t.source_task_id, sk.title, t.created_by, cu.username, cu.display_name,
-	t.created_at, t.updated_at, t.done_at`
-
-const todoJoins = ` FROM project_todos t
-	LEFT JOIN tasks sk ON sk.id = t.source_task_id
-	LEFT JOIN users cu ON cu.id = t.created_by`
-
-func scanTodo(sc func(...any) error) (*task.Todo, error) {
-	var td task.Todo
-	var sourceTaskID, sourceTaskTitle, creatorID, username, displayName sql.NullString
-	if err := sc(&td.ID, &td.ProjectID, &td.Title, &td.Description, &td.Status, &td.Priority, &td.DueAt,
-		&sourceTaskID, &sourceTaskTitle, &creatorID, &username, &displayName,
-		&td.CreatedAt, &td.UpdatedAt, &td.DoneAt); err != nil {
-		if errors.Is(err, sql.ErrNoRows) {
-			return nil, ErrNotFound
-		}
-		return nil, err
-	}
-	if sourceTaskID.Valid {
-		td.SourceTaskID = &sourceTaskID.String
-	}
-	if sourceTaskTitle.Valid {
-		td.SourceTaskTitle = &sourceTaskTitle.String
-	}
-	if creatorID.Valid {
-		td.CreatedBy = &task.UserRef{ID: creatorID.String, Username: username.String, DisplayName: displayName.String}
-	}
-	return &td, nil
-}
-
-func (d *DB) listTodoAssignees(todoID string) ([]task.UserRef, error) {
-	rows, err := d.Query(`SELECT u.id, u.username, u.display_name
-		FROM project_todo_assignees a JOIN users u ON u.id = a.user_id
-		WHERE a.todo_id = ? ORDER BY a.created_at, u.username`, todoID)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []task.UserRef{}
-	for rows.Next() {
-		var u task.UserRef
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName); err != nil {
-			return nil, err
-		}
-		out = append(out, u)
-	}
-	return out, rows.Err()
-}
-
-func (d *DB) GetTodoForUser(userID, projectID, todoID string) (*task.Todo, error) {
-	if err := projectForWrite(d, userID, projectID); err != nil && !errors.Is(err, ErrReadOnly) {
-		return nil, err
-	}
-	td, err := scanTodo(d.QueryRow(`SELECT `+todoCols+todoJoins+`
-		WHERE t.project_id = ? AND t.id = ?`, projectID, todoID).Scan)
-	if err != nil {
-		return nil, err
-	}
-	if td.Assignees, err = d.listTodoAssignees(td.ID); err != nil {
-		return nil, err
-	}
-	return td, nil
-}
-
-// ListTodosForUser 列出项目计划。项目已归档仍可读；不可见项目返回 ErrNotFound。
-func (d *DB) ListTodosForUser(userID, projectID string) ([]task.Todo, error) {
-	args := append([]any{projectID}, ProjectCanSeeArgs(userID)...)
-	var one int
-	err := d.QueryRow(`SELECT 1 FROM projects p WHERE p.id = ? AND `+ProjectCanSeeSQL, args...).Scan(&one)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	rows, err := d.Query(`SELECT `+todoCols+todoJoins+`
-		WHERE t.project_id = ?
-		ORDER BY CASE t.status WHEN 'doing' THEN 0 WHEN 'blocked' THEN 1 WHEN 'pending' THEN 2
-			WHEN 'done' THEN 3 ELSE 4 END,
-			CASE t.priority WHEN 'urgent' THEN 0 WHEN 'high' THEN 1 WHEN 'normal' THEN 2 ELSE 3 END,
-			COALESCE(t.due_at, 9223372036854775807), t.created_at, t.id`, projectID)
-	if err != nil {
-		return nil, err
-	}
-	out := []task.Todo{}
-	for rows.Next() {
-		td, err := scanTodo(rows.Scan)
-		if err != nil {
-			rows.Close()
-			return nil, err
-		}
-		td.Assignees = []task.UserRef{}
-		out = append(out, *td)
-	}
-	if err := rows.Err(); err != nil {
-		rows.Close()
-		return nil, err
-	}
-	if err := rows.Close(); err != nil {
-		return nil, err
-	}
-	if len(out) == 0 {
-		return out, nil
-	}
-	// 单条批量查询加载本项目全部 todo 的处理人，彻底消除 N+1 查询与嵌套 rows 占用连接。
-	arows, err := d.Query(`SELECT a.todo_id, u.id, u.username, u.display_name
-		FROM project_todo_assignees a
-		JOIN project_todos t ON t.id = a.todo_id
-		JOIN users u ON u.id = a.user_id
-		WHERE t.project_id = ?
-		ORDER BY a.created_at, u.username`, projectID)
-	if err != nil {
-		return nil, err
-	}
-	defer arows.Close()
-	byTodo := make(map[string][]task.UserRef, len(out))
-	for arows.Next() {
-		var todoID string
-		var u task.UserRef
-		if err := arows.Scan(&todoID, &u.ID, &u.Username, &u.DisplayName); err != nil {
-			return nil, err
-		}
-		byTodo[todoID] = append(byTodo[todoID], u)
-	}
-	if err := arows.Err(); err != nil {
-		return nil, err
-	}
-	for i := range out {
-		if list := byTodo[out[i].ID]; len(list) > 0 {
-			out[i].Assignees = list
-		}
-	}
-	return out, nil
-}
-
-func (d *DB) CreateTodo(p CreateTodoParams) (*task.Todo, error) {
-	tx, err := d.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	if err := projectForWrite(tx, p.CreatedBy, p.ProjectID); err != nil {
-		return nil, err
-	}
-	f := p.Fields
-	status := task.TodoPending
-	if f.Status != nil {
-		status = *f.Status
-	}
-	priority := task.PriorityNormal
-	if f.Priority != nil {
-		priority = *f.Priority
-	}
-	now := time.Now().UnixMilli()
-	id := NewID()
-	var sourceTask any
-	if f.SourceTaskID != nil && strings.TrimSpace(*f.SourceTaskID) != "" {
-		sourceTask = strings.TrimSpace(*f.SourceTaskID)
-	}
-	var due any
-	if f.DueAt != nil && *f.DueAt > 0 {
-		due = *f.DueAt
-	}
-	var doneAt any
-	if status == task.TodoDone {
-		doneAt = now
-	}
-	if _, err := tx.Exec(`INSERT INTO project_todos
-		(id, project_id, title, description, status, priority, due_at, source_task_id,
-		 created_by, created_at, updated_at, done_at)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?)`,
-		id, p.ProjectID, strOr(f.Title), strOr(f.Description), status, priority, due, sourceTask,
-		p.CreatedBy, now, now, doneAt); err != nil {
-		return nil, err
-	}
-	assigneeIDs := []string{}
-	if f.AssigneeIDs != nil {
-		assigneeIDs = normalizeIDs(*f.AssigneeIDs)
-	}
-	for _, uid := range assigneeIDs {
-		if _, err := tx.Exec(`INSERT INTO project_todo_assignees (todo_id, user_id, created_at)
-			VALUES (?,?,?)`, id, uid, now); err != nil {
-			return nil, err
-		}
-	}
-	if err := insertEvent(tx, p.ProjectID, nil, p.CreatedBy, "todo_created", map[string]any{
-		"todo_id": id, "title": strOr(f.Title), "assignees": assigneeIDs,
-	}); err != nil {
-		return nil, err
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return d.GetTodoForUser(p.CreatedBy, p.ProjectID, id)
-}
-
-func (d *DB) UpdateTodoForUser(userID, projectID, todoID string, in task.TodoUpdate) (*task.Todo, error) {
-	tx, err := d.Begin()
-	if err != nil {
-		return nil, err
-	}
-	defer tx.Rollback()
-	if err := projectForWrite(tx, userID, projectID); err != nil {
-		return nil, err
-	}
-	var oldStatus task.TodoStatus
-	var oldTitle string
-	var oldDone sql.NullInt64
-	err = tx.QueryRow(`SELECT status, title, done_at FROM project_todos
-		WHERE project_id = ? AND id = ?`, projectID, todoID).Scan(&oldStatus, &oldTitle, &oldDone)
-	if errors.Is(err, sql.ErrNoRows) {
-		return nil, ErrNotFound
-	}
-	if err != nil {
-		return nil, err
-	}
-	now := time.Now().UnixMilli()
-	set := []string{"updated_at = ?"}
-	args := []any{now}
-	fields := []string{}
-	if in.Title != nil {
-		set = append(set, "title = ?")
-		args = append(args, *in.Title)
-		fields = append(fields, "title")
-	}
-	if in.Description != nil {
-		set = append(set, "description = ?")
-		args = append(args, *in.Description)
-		fields = append(fields, "description")
-	}
-	if in.Priority != nil {
-		set = append(set, "priority = ?")
-		args = append(args, *in.Priority)
-		fields = append(fields, "priority")
-	}
-	if in.DueAt != nil {
-		set = append(set, "due_at = ?")
-		if *in.DueAt > 0 {
-			args = append(args, *in.DueAt)
-		} else {
-			args = append(args, nil)
-		}
-		fields = append(fields, "dueAt")
-	}
-	if in.SourceTaskID != nil {
-		set = append(set, "source_task_id = ?")
-		if strings.TrimSpace(*in.SourceTaskID) != "" {
-			args = append(args, strings.TrimSpace(*in.SourceTaskID))
-		} else {
-			args = append(args, nil)
-		}
-		fields = append(fields, "sourceTaskId")
-	}
-	if in.Status != nil {
-		set = append(set, "status = ?")
-		args = append(args, *in.Status)
-		switch {
-		case *in.Status == task.TodoDone && !oldDone.Valid:
-			set = append(set, "done_at = ?")
-			args = append(args, now)
-		case *in.Status != task.TodoDone:
-			set = append(set, "done_at = NULL")
-		}
-	}
-	args = append(args, projectID, todoID)
-	if _, err := tx.Exec(`UPDATE project_todos SET `+strings.Join(set, ", ")+`
-		WHERE project_id = ? AND id = ?`, args...); err != nil {
-		return nil, err
-	}
-	if in.AssigneeIDs != nil {
-		if _, err := tx.Exec(`DELETE FROM project_todo_assignees WHERE todo_id = ?`, todoID); err != nil {
-			return nil, err
-		}
-		ids := normalizeIDs(*in.AssigneeIDs)
-		for _, uid := range ids {
-			if _, err := tx.Exec(`INSERT INTO project_todo_assignees (todo_id, user_id, created_at)
-				VALUES (?,?,?)`, todoID, uid, now); err != nil {
-				return nil, err
-			}
-		}
-		if err := insertEvent(tx, projectID, nil, userID, "todo_assignees_changed", map[string]any{
-			"todo_id": todoID, "todo_title": oldTitle, "assignees": ids,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	if in.Status != nil && *in.Status != oldStatus {
-		if err := insertEvent(tx, projectID, nil, userID, "todo_status_changed", map[string]any{
-			"todo_id": todoID, "todo_title": oldTitle, "from": oldStatus, "to": *in.Status,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	if len(fields) > 0 {
-		if err := insertEvent(tx, projectID, nil, userID, "todo_updated", map[string]any{
-			"todo_id": todoID, "todo_title": oldTitle, "fields": fields,
-		}); err != nil {
-			return nil, err
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return d.GetTodoForUser(userID, projectID, todoID)
-}
-
-func (d *DB) DeleteTodoForUser(userID, projectID, todoID string) error {
-	tx, err := d.Begin()
-	if err != nil {
-		return err
-	}
-	defer tx.Rollback()
-	if err := projectForWrite(tx, userID, projectID); err != nil {
-		return err
-	}
-	var title string
-	err = tx.QueryRow(`SELECT title FROM project_todos WHERE project_id = ? AND id = ?`,
-		projectID, todoID).Scan(&title)
-	if errors.Is(err, sql.ErrNoRows) {
-		return ErrNotFound
-	}
-	if err != nil {
-		return err
-	}
-	if _, err := tx.Exec(`DELETE FROM project_todos WHERE project_id = ? AND id = ?`, projectID, todoID); err != nil {
-		return err
-	}
-	if err := insertEvent(tx, projectID, nil, userID, "todo_deleted", map[string]any{
-		"todo_id": todoID, "todo_title": title,
-	}); err != nil {
-		return err
-	}
-	return tx.Commit()
-}
-
-func normalizeIDs(ids []string) []string {
-	out := []string{}
-	seen := map[string]bool{}
-	for _, id := range ids {
-		id = strings.TrimSpace(id)
-		if id == "" || seen[id] {
-			continue
-		}
-		seen[id] = true
-		out = append(out, id)
-	}
-	return out
-}
-
 // ---- 资产 ----
 
 const assetCols = `a.id, a.project_id, a.task_id, k.title, a.attachment_id, a.kind, a.name,
@@ -629,6 +272,69 @@ func (d *DB) ListExpertsForUser(userID, projectID string) ([]task.Expert, error)
 			return nil, err
 		}
 		out = append(out, *e)
+	}
+	return out, rows.Err()
+}
+
+// EnabledProjectExpert 带上项目名称的已启用项目专家，供全局专家目录与 MCP 合并使用。
+type EnabledProjectExpert struct {
+	task.Expert
+	ProjectName string
+}
+
+// ListEnabledExpertsForUser 列出用户可见项目中已启用的专家。
+// projectID 非空时限定该项目（不可见返回 ErrNotFound，已归档项目仍可读）；
+// projectID 为空时列出全部可见的未归档项目里已启用的专家。
+func (d *DB) ListEnabledExpertsForUser(userID, projectID string) ([]EnabledProjectExpert, error) {
+	if projectID != "" {
+		args := append([]any{projectID}, ProjectCanSeeArgs(userID)...)
+		var one int
+		err := d.QueryRow(`SELECT 1 FROM projects p WHERE p.id = ? AND `+ProjectCanSeeSQL, args...).Scan(&one)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		if err != nil {
+			return nil, err
+		}
+		rows, err := d.Query(`SELECT `+expertCols+`, p.name FROM project_experts e
+			JOIN projects p ON p.id = e.project_id
+			LEFT JOIN users u ON u.id = e.created_by
+			WHERE e.project_id = ? AND e.enabled = 1
+			ORDER BY e.name, e.id`, projectID)
+		if err != nil {
+			return nil, err
+		}
+		defer rows.Close()
+		return scanEnabledProjectExperts(rows)
+	}
+	args := ProjectCanSeeArgs(userID)
+	rows, err := d.Query(`SELECT `+expertCols+`, p.name FROM project_experts e
+		JOIN projects p ON p.id = e.project_id
+		LEFT JOIN users u ON u.id = e.created_by
+		WHERE p.archived_at IS NULL AND e.enabled = 1 AND `+ProjectCanSeeSQL+`
+		ORDER BY p.updated_at DESC, e.name, e.id`, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	return scanEnabledProjectExperts(rows)
+}
+
+func scanEnabledProjectExperts(rows *sql.Rows) ([]EnabledProjectExpert, error) {
+	out := []EnabledProjectExpert{}
+	for rows.Next() {
+		var e task.Expert
+		var creatorID, username, displayName sql.NullString
+		var projectName string
+		if err := rows.Scan(&e.ID, &e.ProjectID, &e.Name, &e.Description, &e.Prompt, &e.Provider, &e.Source,
+			&e.Version, &e.RuntimeAlias, &e.Icon, &e.Enabled, &creatorID, &username, &displayName,
+			&e.CreatedAt, &e.UpdatedAt, &projectName); err != nil {
+			return nil, err
+		}
+		if creatorID.Valid {
+			e.CreatedBy = &task.UserRef{ID: creatorID.String, Username: username.String, DisplayName: displayName.String}
+		}
+		out = append(out, EnabledProjectExpert{Expert: e, ProjectName: projectName})
 	}
 	return out, rows.Err()
 }

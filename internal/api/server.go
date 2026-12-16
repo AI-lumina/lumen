@@ -74,11 +74,19 @@ func New(d *db.DB, secret string) *Server {
 			// 项目的目录关联：成员把自己的工作目录关联到项目，目录下的会话归属项目。
 			prot.Post("/projects/{id}/folders", s.handleProjectFolderAdd)
 			prot.Delete("/projects/{id}/folders/{folderId}", s.handleProjectFolderRemove)
-			// 团队工作台：计划、资产、专家、技能。
-			prot.Get("/projects/{id}/todos", s.handleTodosList)
-			prot.Post("/projects/{id}/todos", s.handleTodoCreate)
-			prot.Patch("/projects/{id}/todos/{todoId}", s.handleTodoUpdate)
-			prot.Delete("/projects/{id}/todos/{todoId}", s.handleTodoDelete)
+			// 团队工作台：资产、专家、技能。
+			// 全局专家库：内置专家 + 审核通过的团队专家全员可用；成员可创建或上传 .tar.gz 专家包并提交发布，管理员审核。
+			prot.Get("/experts", s.handleCatalogExpertsList)
+			prot.Post("/experts", s.handleHubExpertCreate)
+			prot.Post("/experts/upload-bundle", s.handleHubExpertUploadBundle)
+			prot.Get("/experts/{slug}", s.handleCatalogExpertGet)
+			prot.Get("/experts/{id}/avatar", s.handleHubExpertAvatar)
+			prot.Get("/experts/{id}/bundle", s.handleHubExpertBundleDownload)
+			prot.Get("/experts/{id}/files", s.handleHubExpertBundleFile)
+			prot.Patch("/experts/{id}", s.handleHubExpertUpdate)
+			prot.Delete("/experts/{id}", s.handleHubExpertDelete)
+			prot.Post("/experts/{id}/submit", s.handleHubExpertSubmit)
+			prot.Post("/experts/{id}/withdraw", s.handleHubExpertWithdraw)
 			prot.Get("/projects/{id}/assets", s.handleAssetsList)
 			prot.Post("/projects/{id}/assets", s.handleAssetCreate)
 			prot.Patch("/projects/{id}/assets/{assetId}", s.handleAssetUpdate)
@@ -170,6 +178,8 @@ func New(d *db.DB, secret string) *Server {
 				admin.Delete("/admin/users/{id}", s.handleAdminDeleteUser)
 				admin.Get("/admin/devices", s.handleAdminListDevices)
 				admin.Get("/admin/devices/{id}/online", s.handleAdminDeviceOnline)
+				admin.Post("/admin/experts/{id}/approve", s.handleAdminExpertApprove)
+				admin.Post("/admin/experts/{id}/reject", s.handleAdminExpertReject)
 			})
 		})
 	})

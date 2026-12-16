@@ -174,6 +174,11 @@ func New(opts Opts) *Console {
 		// 2026-12-10-session-pull-design.md §6）。
 		"/api/pull/preview": {http.MethodGet, c.handlePullPreview},
 		"/api/pull":         {http.MethodPost, c.handlePull},
+		// 本机隔离专家库（专家与专属技能均安装在 <StateDir>/experts/<slug>/，不混入全局 skills）
+		"/api/local/experts":           {http.MethodGet, c.handleLocalExpertsList},
+		"/api/local/experts/import":    {http.MethodPost, c.handleLocalExpertImport},
+		"/api/local/experts/install":   {http.MethodPost, c.handleLocalExpertInstall},
+		"/api/local/experts/uninstall": {http.MethodPost, c.handleLocalExpertUninstall},
 	}
 	c.proxy = newServerProxy(opts.LoadAuth)
 	c.static = staticAssets{fsys: webdist.FS(), built: webdist.Built()}
@@ -209,6 +214,8 @@ func LocalAPIPaths() []string {
 		"/api/open-team-web", shellInfoPath, shellLoginPath, shellLogoutPath,
 		"/api/ui-theme",
 		"/api/pull/preview", "/api/pull",
+		"/api/local/experts", "/api/local/experts/import",
+		"/api/local/experts/install", "/api/local/experts/uninstall",
 	}, ShadowedServerPaths()...)
 }
 

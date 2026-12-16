@@ -1,14 +1,12 @@
 package api
 
 import (
-	"errors"
 	"net/http"
 	"net/url"
 	"strings"
 
 	"github.com/go-chi/chi/v5"
 
-	"lumen/internal/db"
 	"lumen/internal/task"
 )
 
@@ -23,117 +21,6 @@ func (s *Server) projectForWrite(w http.ResponseWriter, userID, projectID string
 		return nil
 	}
 	return &task.Project{ID: projectID, Role: role}
-}
-
-func (s *Server) validateTodoRefs(userID, projectID string, in task.TodoUpdate) (task.ValidationErrors, *task.Task, error) {
-	var errs task.ValidationErrors
-	if in.AssigneeIDs != nil {
-		for _, uid := range *in.AssigneeIDs {
-			member, err := s.DB.ProjectHasMember(projectID, uid)
-			if err != nil {
-				return nil, nil, err
-			}
-			if !member {
-				errs = append(errs, task.ValidationError{Field: "assigneeIds", Reason: "not a project member"})
-			}
-		}
-	}
-	if in.SourceTaskID != nil && strings.TrimSpace(*in.SourceTaskID) != "" {
-		tk, err := s.DB.GetTaskForUser(userID, strings.TrimSpace(*in.SourceTaskID))
-		if errors.Is(err, db.ErrNotFound) {
-			errs = append(errs, task.ValidationError{Field: "sourceTaskId", Reason: "not a visible task"})
-			return errs, nil, nil
-		}
-		if err != nil {
-			return nil, nil, err
-		}
-		if tk.ProjectID != projectID {
-			errs = append(errs, task.ValidationError{Field: "sourceTaskId", Reason: "task belongs to another project"})
-			return errs, nil, nil
-		}
-		return errs, tk, nil
-	}
-	return errs, nil, nil
-}
-
-func (s *Server) handleTodosList(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.ListTodosForUser(UserFrom(r).ID, chi.URLParam(r, "id"))
-	if err != nil {
-		writeCollabErr(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"todos": rows})
-}
-
-func (s *Server) handleTodoCreate(w http.ResponseWriter, r *http.Request) {
-	user := UserFrom(r)
-	projectID := chi.URLParam(r, "id")
-	if s.projectForWrite(w, user.ID, projectID) == nil {
-		return
-	}
-	var in task.TodoUpdate
-	if !decodeJSON(w, r, &in) {
-		return
-	}
-	if errs := in.Validate(true); len(errs) > 0 {
-		writeValidation(w, errs)
-		return
-	}
-	if errs, _, err := s.validateTodoRefs(user.ID, projectID, in); err != nil {
-		writeCollabErr(w, err)
-		return
-	} else if len(errs) > 0 {
-		writeValidation(w, errs)
-		return
-	}
-	td, err := s.DB.CreateTodo(db.CreateTodoParams{ProjectID: projectID, CreatedBy: user.ID, Fields: in})
-	if err != nil {
-		writeCollabErr(w, err)
-		return
-	}
-	writeJSON(w, 201, td)
-}
-
-func (s *Server) handleTodoUpdate(w http.ResponseWriter, r *http.Request) {
-	user := UserFrom(r)
-	projectID := chi.URLParam(r, "id")
-	if s.projectForWrite(w, user.ID, projectID) == nil {
-		return
-	}
-	var in task.TodoUpdate
-	if !decodeJSON(w, r, &in) {
-		return
-	}
-	if errs := in.Validate(false); len(errs) > 0 {
-		writeValidation(w, errs)
-		return
-	}
-	if errs, _, err := s.validateTodoRefs(user.ID, projectID, in); err != nil {
-		writeCollabErr(w, err)
-		return
-	} else if len(errs) > 0 {
-		writeValidation(w, errs)
-		return
-	}
-	td, err := s.DB.UpdateTodoForUser(user.ID, projectID, chi.URLParam(r, "todoId"), in)
-	if err != nil {
-		writeCollabErr(w, err)
-		return
-	}
-	writeJSON(w, 200, td)
-}
-
-func (s *Server) handleTodoDelete(w http.ResponseWriter, r *http.Request) {
-	user := UserFrom(r)
-	projectID := chi.URLParam(r, "id")
-	if s.projectForWrite(w, user.ID, projectID) == nil {
-		return
-	}
-	if err := s.DB.DeleteTodoForUser(user.ID, projectID, chi.URLParam(r, "todoId")); err != nil {
-		writeCollabErr(w, err)
-		return
-	}
-	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
 func validateAssetInput(in task.AssetUpdate) task.ValidationErrors {

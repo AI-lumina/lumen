@@ -497,37 +497,7 @@ export interface CollabEvent {
   createdAt: number;
 }
 
-// ---- 团队工作台：计划、资产、专家、技能、任务参与人 ----
-
-// task.TodoStatus：与 TaskStatus 分离。Todo 管计划，Task 管 AI 执行会话。
-export type TodoStatus = "pending" | "doing" | "blocked" | "done" | "cancelled";
-
-export interface Todo {
-  id: string;
-  projectId: string;
-  title: string;
-  description: string;
-  status: TodoStatus;
-  priority: TaskPriority;
-  dueAt: number | null;
-  assignees: UserRef[];
-  sourceTaskId: string | null;
-  sourceTaskTitle: string | null;
-  createdBy: UserRef | null;
-  createdAt: number;
-  updatedAt: number;
-  doneAt: number | null;
-}
-
-export interface TodoUpdateInput {
-  title?: string;
-  description?: string;
-  status?: TodoStatus;
-  priority?: TaskPriority;
-  dueAt?: number;
-  assigneeIds?: string[];
-  sourceTaskId?: string;
-}
+// ---- 团队工作台：资产、专家、技能、任务参与人 ----
 
 export type AssetKind = "file" | "link" | "artifact";
 
@@ -560,6 +530,94 @@ export interface AssetUpdateInput {
 }
 
 export type ExpertSource = "builtin" | "marketplace" | "custom";
+
+export type ExpertPublishStatus = "draft" | "pending" | "published" | "rejected";
+
+export interface ExpertSkillInfo {
+  name: string;
+  description?: string;
+  skillMdPath?: string;
+  hasScripts?: boolean;
+  fileCount?: number;
+}
+
+export interface ExpertTeamMember {
+  id: string;
+  name: string;
+  profession?: string;
+  role?: string;
+  agentPath?: string;
+}
+
+export interface ExpertBundleManifest {
+  skills: ExpertSkillInfo[];
+  rules: string[];
+  references: string[];
+  agents: string[];
+  hasScripts?: boolean;
+  hasMcpConfig?: boolean;
+  fileCount: number;
+}
+
+// task.CatalogExpert：GET /api/experts 与 GET /api/experts/{slug} 的统一专家目录投影。
+export interface CatalogExpert {
+  id?: string;
+  slug: string;
+  name: string;
+  subtitle?: string;
+  expertType?: "agent" | "team";
+  category: string; // product | engineering | design | data | content | marketing | operations | general
+  tags: string[];
+  description: string;
+  vibe?: string;
+  emoji?: string;
+  color?: string;
+  icon?: string;
+  avatarSha256?: string;
+  quickPrompts?: string[];
+  teamMembers?: ExpertTeamMember[];
+  bundleSha256?: string;
+  bundleSize?: number;
+  bundle?: ExpertBundleManifest;
+  source: ExpertSource;
+  status?: ExpertPublishStatus;
+  reviewNote?: string;
+  reviewedBy?: UserRef | null;
+  reviewedAt?: number | null;
+  usageCount: number;
+  author?: UserRef | null;
+  provider: string;
+  version?: string;
+  skills: string[];
+  prompt?: string;
+  projectId?: string;
+  projectName?: string;
+  createdAt?: number;
+  updatedAt?: number;
+}
+
+export interface LocalInstalledExpert {
+  slug: string;
+  dir: string;
+  installedAt: number;
+  expert: CatalogExpert;
+}
+
+export interface HubExpertInput {
+  slug?: string;
+  name?: string;
+  subtitle?: string;
+  category?: string;
+  tags?: string[];
+  description?: string;
+  vibe?: string;
+  emoji?: string;
+  color?: string;
+  icon?: string;
+  skills?: string[];
+  prompt?: string;
+  submit?: boolean;
+}
 
 export interface ProjectExpert {
   id: string;

@@ -12,13 +12,16 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 
 	"github.com/modelcontextprotocol/go-sdk/mcp"
 
 	"lumen/internal/client"
+	"lumen/internal/experts"
 	"lumen/internal/version"
+	"lumen/internal/watcher"
 )
 
 // authTTL 是认证缓存的寿命；401 立即失效重读。
@@ -30,7 +33,8 @@ const loginHint = "尚未登录，请先运行 lumen login <服务地址>"
 // server 承载工具共用的认证缓存。loadAuth 可注入（测试）；生产是 client.LoadAuth
 // （keyring，LUMEN_TOKEN 兜底）。
 type server struct {
-	loadAuth func() (host, token string, err error)
+	loadAuth     func() (host, token string, err error)
+	localExperts *experts.LocalStore
 
 	mu          sync.Mutex
 	cachedHost  string
@@ -40,7 +44,11 @@ type server struct {
 }
 
 func newServer() *server {
-	return &server{loadAuth: client.LoadAuth}
+	sv := &server{loadAuth: client.LoadAuth}
+	if dir, err := watcher.StateDir(); err == nil && dir != "" {
+		sv.localExperts = experts.NewLocalStore(filepath.Join(dir, "experts"))
+	}
+	return sv
 }
 
 // auth 取登录态，缓存 authTTL。任一失败原样返回错误（调用方转成登录指引）。
@@ -156,4 +164,5 @@ func (sv *server) register(s *mcp.Server) {
 		Name:        "task_attach",
 		Description: "把本机文件作为交付物上传到 lumen 任务。文件必须在工作目录内，敏感文件与疑似密钥会被拒绝；逐文件返回结果。",
 	}, sv.handleTaskAttach)
+	sv.registerExperts(s)
 }
