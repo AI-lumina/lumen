@@ -45,6 +45,8 @@ import (
 	"lumen/internal/library"
 	"lumen/internal/pull"
 	"lumen/internal/reconcile"
+	"lumen/internal/update"
+	"lumen/internal/version"
 	"lumen/internal/watcher"
 	"lumen/internal/webdist"
 )
@@ -128,6 +130,17 @@ type Opts struct {
 	// URL、拉起浏览器，或让桌面窗口导航过去；nil 表示什么都不做（测试）。
 	OnReady func(url string)
 
+	// ── 客户端自更新（桌面壳后台状态机与 /api/update* 端点）──
+	Version        string
+	Commit         string
+	DisableAutoBg  bool
+	UpdateLatest   func(context.Context) (*update.Release, error)
+	UpdateStage    func(context.Context, *update.Release) (string, error)
+	UpdateInstall  func(staged, exe string) (string, error)
+	UpdateRelaunch func(exe, old string) error
+	QuitForUpdate  func()
+	OnUpdateReady  func(version string)
+
 	// Now 当前时间；nil 用 time.Now（预留：结果展示的时间戳经 Result.At 落盘，
 	// 这里留给将来页面要的服务端时间）。
 	Now func() time.Time
@@ -144,6 +157,8 @@ type Console struct {
 	static   staticAssets
 	syncMu   sync.Mutex
 	pullMu   sync.Mutex // 串行化同步请求（账本整读整写）
+	updater  *shellUpdater
+	bgCtx    context.Context
 
 	srv  *http.Server
 	done chan error
@@ -157,7 +172,28 @@ func New(opts Opts) *Console {
 	if opts.Now == nil {
 		opts.Now = time.Now
 	}
+	if opts.Version == "" {
+		opts.Version = version.Version
+	}
+	if opts.Commit == "" {
+		opts.Commit = version.Commit
+	}
+	if opts.UpdateLatest == nil {
+		opts.UpdateLatest = update.Latest
+	}
+	if opts.UpdateStage == nil {
+		opts.UpdateStage = update.StageBinary
+	}
+	if opts.UpdateInstall == nil {
+		opts.UpdateInstall = update.InstallBinaryAside
+	}
+	if opts.UpdateRelaunch == nil {
+		opts.UpdateRelaunch = func(exe, old string) error {
+			return update.RelaunchBinary(exe, old, []string{"ui", "--detach-child"})
+		}
+	}
 	c := &Console{opts: opts, done: make(chan error, 1)}
+	c.updater = newShellUpdater(c)
 	c.local = map[string]localEndpoint{
 		"/api/status":        {http.MethodGet, c.handleStatus},
 		"/api/hooks":         {http.MethodGet, c.handleHooks},
@@ -179,6 +215,12 @@ func New(opts Opts) *Console {
 		"/api/local/experts/import":    {http.MethodPost, c.handleLocalExpertImport},
 		"/api/local/experts/install":   {http.MethodPost, c.handleLocalExpertInstall},
 		"/api/local/experts/uninstall": {http.MethodPost, c.handleLocalExpertUninstall},
+		// 客户端自更新（未登录也可访问，见 2026-12-17-lumen-self-update-design.md §5.2）
+		"/api/update":          {http.MethodGet, c.handleUpdateStatus},
+		"/api/update/check":    {http.MethodPost, c.handleUpdateCheck},
+		"/api/update/restart":  {http.MethodPost, c.handleUpdateRestart},
+		"/api/update/dismiss":  {http.MethodPost, c.handleUpdateDismiss},
+		"/api/update/settings": {http.MethodPost, c.handleUpdateSettings},
 	}
 	c.proxy = newServerProxy(opts.LoadAuth)
 	c.static = staticAssets{fsys: webdist.FS(), built: webdist.Built()}
@@ -216,6 +258,8 @@ func LocalAPIPaths() []string {
 		"/api/pull/preview", "/api/pull",
 		"/api/local/experts", "/api/local/experts/import",
 		"/api/local/experts/install", "/api/local/experts/uninstall",
+		"/api/update", "/api/update/check", "/api/update/restart",
+		"/api/update/dismiss", "/api/update/settings",
 	}, ShadowedServerPaths()...)
 }
 
@@ -248,8 +292,10 @@ func (c *Console) Start(ctx context.Context) (string, error) {
 		return "", err
 	}
 	c.hostPort = net.JoinHostPort("lumen-"+hex.EncodeToString(secret[16:])+".localhost", port)
+	c.bgCtx = ctx
 
 	c.srv = &http.Server{Handler: c.mux(), BaseContext: func(net.Listener) context.Context { return ctx }}
+	c.updater.start(ctx)
 	go func() { <-ctx.Done(); c.Stop() }()
 	go func() {
 		err := c.srv.Serve(ln)
@@ -277,6 +323,14 @@ func (c *Console) Stop() {
 
 // Done 在服务关停后送出错误（nil = 正常关停），只送一次。
 func (c *Console) Done() <-chan error { return c.done }
+
+// InstallUpdateOnQuit 在托盘退出或关闭壳时静默顺手替换已下载就绪的新版本（幂等，失败仅记日志不阻塞退出）。
+func (c *Console) InstallUpdateOnQuit() {
+	if c == nil || c.updater == nil {
+		return
+	}
+	c.updater.installOnQuit()
+}
 
 // Run 是 Start + 阻塞到 ctx 取消（Ctrl+C），优雅关停后返回入口 URL。
 func (c *Console) Run(ctx context.Context) (string, error) {
