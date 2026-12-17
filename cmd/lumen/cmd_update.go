@@ -234,6 +234,7 @@ func runUpdate(flags updateFlags) error {
 		lastLineWidth int
 		lastPrint     time.Time
 		lastStep      string
+		rateMarks     []downloadRateMark
 	)
 	finishInline := func() {
 		if hadInline {
@@ -254,6 +255,7 @@ func runUpdate(flags updateFlags) error {
 		progMu.Lock()
 		defer progMu.Unlock()
 		now := time.Now()
+		rateMarks = recordDownloadRate(rateMarks, done, now)
 		if total > 0 && done < total && now.Sub(lastPrint) < 100*time.Millisecond {
 			return
 		}
@@ -261,18 +263,8 @@ func runUpdate(flags updateFlags) error {
 			return
 		}
 		lastPrint = now
-		doneMB := float64(done) / (1024 * 1024)
-		var line string
-		if total > 0 {
-			pct := float64(done) * 100 / float64(total)
-			if pct > 100 {
-				pct = 100
-			}
-			totalMB := float64(total) / (1024 * 1024)
-			line = fmt.Sprintf("正在下载 v%s：%.1f%%（%.2f / %.2f MB）", latestVer, pct, doneMB, totalMB)
-		} else {
-			line = fmt.Sprintf("正在下载 v%s：%.2f MB", latestVer, doneMB)
-		}
+		speed := calcDownloadSpeed(rateMarks, done, now)
+		line := formatProgressLine(latestVer, done, total, speed)
 		w := termDisplayWidth(line)
 		pad := ""
 		if w < lastLineWidth {
@@ -292,6 +284,7 @@ func runUpdate(flags updateFlags) error {
 		var msg string
 		switch step {
 		case update.StepRetry:
+			rateMarks = nil
 			msg = "下载中断，正在重试…"
 		case update.StepVerify:
 			msg = "正在校验 SHA-256…"
@@ -537,4 +530,75 @@ func termDisplayWidth(s string) int {
 		}
 	}
 	return w
+}
+
+const cliRateWindow = 4 * time.Second
+
+type downloadRateMark struct {
+	at   time.Time
+	done int64
+}
+
+func recordDownloadRate(marks []downloadRateMark, done int64, now time.Time) []downloadRateMark {
+	if n := len(marks); n > 0 && done < marks[n-1].done {
+		marks = nil
+	}
+	if n := len(marks); n > 0 && now.Sub(marks[n-1].at) < 200*time.Millisecond {
+		return marks
+	}
+	i := 0
+	for i+1 < len(marks) && now.Sub(marks[i+1].at) >= cliRateWindow {
+		i++
+	}
+	if i > 0 {
+		marks = append([]downloadRateMark(nil), marks[i:]...)
+	}
+	return append(marks, downloadRateMark{at: now, done: done})
+}
+
+func calcDownloadSpeed(marks []downloadRateMark, done int64, now time.Time) int64 {
+	for _, m := range marks {
+		d := now.Sub(m.at)
+		if d <= cliRateWindow+time.Second {
+			if d < 200*time.Millisecond || done <= m.done {
+				return 0
+			}
+			return int64(float64(done-m.done) / d.Seconds())
+		}
+	}
+	return 0
+}
+
+func formatDownloadSpeed(bps int64) string {
+	const (
+		kb = 1024
+		mb = 1024 * 1024
+	)
+	switch {
+	case bps >= mb:
+		return fmt.Sprintf("%.1f MB/s", float64(bps)/float64(mb))
+	case bps >= kb:
+		return fmt.Sprintf("%.1f KB/s", float64(bps)/float64(kb))
+	default:
+		return fmt.Sprintf("%d B/s", bps)
+	}
+}
+
+func formatProgressLine(ver string, done, total, speed int64) string {
+	doneMB := float64(done) / (1024 * 1024)
+	var line string
+	if total > 0 {
+		pct := float64(done) * 100 / float64(total)
+		if pct > 100 {
+			pct = 100
+		}
+		totalMB := float64(total) / (1024 * 1024)
+		line = fmt.Sprintf("正在下载 v%s：%.1f%%（%.2f / %.2f MB）", ver, pct, doneMB, totalMB)
+	} else {
+		line = fmt.Sprintf("正在下载 v%s：%.2f MB", ver, doneMB)
+	}
+	if speed > 0 {
+		line += " " + formatDownloadSpeed(speed)
+	}
+	return line
 }

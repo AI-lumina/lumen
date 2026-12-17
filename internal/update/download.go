@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"os"
 	"path"
 	"path/filepath"
@@ -162,66 +161,6 @@ func isLocalError(err error) bool {
 	var le *localIOError
 	var se *saidError
 	return errors.As(err, &le) || errors.As(err, &se)
-}
-
-// redactedError 包装脱敏后的错误展示文本，同时保留底层错误链供 errors.Is/As 穿透。
-type redactedError struct {
-	msg string
-	err error
-}
-
-func (e *redactedError) Error() string {
-	if e == nil {
-		return ""
-	}
-	return e.msg
-}
-
-func (e *redactedError) Unwrap() error {
-	if e == nil {
-		return nil
-	}
-	return e.err
-}
-
-func sanitizeString(s string, secrets ...string) string {
-	for _, raw := range secrets {
-		raw = strings.TrimSpace(raw)
-		if raw == "" {
-			continue
-		}
-		redacted := RedactProxy(raw)
-		if redacted == raw {
-			continue
-		}
-		s = strings.ReplaceAll(s, raw, redacted)
-		rawTrim := strings.TrimRight(raw, "/")
-		redactedTrim := strings.TrimRight(redacted, "/")
-		if rawTrim != "" && rawTrim != redactedTrim {
-			s = strings.ReplaceAll(s, rawTrim, redactedTrim)
-		}
-		if u, err := url.Parse(raw); err == nil && u.User != nil {
-			if userInfo := u.User.String(); userInfo != "" {
-				s = strings.ReplaceAll(s, userInfo+"@", "***@")
-			}
-			if pass, ok := u.User.Password(); ok && pass != "" {
-				s = strings.ReplaceAll(s, u.User.Username()+":"+pass+"@", "***@")
-			}
-		}
-	}
-	return s
-}
-
-func sanitizeErr(ctx context.Context, mirror string, err error) error {
-	if err == nil {
-		return nil
-	}
-	orig := err.Error()
-	clean := sanitizeString(orig, ProxyOfContext(ctx), mirror)
-	if clean == orig {
-		return err
-	}
-	return &redactedError{msg: clean, err: err}
 }
 
 type stallWatch struct {

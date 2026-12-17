@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"runtime"
 	"strings"
 	"sync"
@@ -868,4 +869,80 @@ func TestReleaseVerify(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestLatestRedactsProxyCredentials(t *testing.T) {
+	t.Run("context WithProxy invalid percent password", func(t *testing.T) {
+		t.Setenv("LUMEN_UPDATE_FEED", "")
+		t.Setenv("LUMEN_UPDATE_REPO", "")
+
+		oldAPI, oldWeb := githubAPIBase, githubWebBase
+		githubAPIBase, githubWebBase = "https://update.example.invalid", "https://update.example.invalid"
+		defer func() { githubAPIBase, githubWebBase = oldAPI, oldWeb }()
+
+		ctx := WithProxy(context.Background(), "http://alice:sec%ret@127.0.0.1:7890")
+		_, err := Latest(ctx)
+		if err == nil {
+			t.Fatal("expected error for invalid proxy credentials")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "sec%ret") || strings.Contains(msg, "alice") {
+			t.Fatalf("Latest leaked context proxy credentials: %q", msg)
+		}
+		if !strings.Contains(msg, "***@127.0.0.1:7890") {
+			t.Fatalf("expected redacted proxy marker in %q", msg)
+		}
+	})
+
+	t.Run("env HTTPS_PROXY credentials redacted and error chain preserved", func(t *testing.T) {
+		t.Setenv("LUMEN_UPDATE_FEED", "https://update.example.invalid/feed.json")
+		t.Setenv("LUMEN_UPDATE_REPO", "")
+		t.Setenv("HTTPS_PROXY", "http://bob:envsecret@127.0.0.1:7890")
+
+		sentinel := errors.New("proxyconnect tcp: http://bob:envsecret@127.0.0.1:7890: connection refused")
+		origProxy := sharedTransport.h2.Proxy
+		sharedTransport.h2.Proxy = func(req *http.Request) (*url.URL, error) {
+			return nil, sentinel
+		}
+		defer func() { sharedTransport.h2.Proxy = origProxy }()
+
+		_, err := Latest(context.Background())
+		if err == nil {
+			t.Fatal("expected error when HTTPS_PROXY fails")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "envsecret") || strings.Contains(msg, "bob") {
+			t.Fatalf("Latest leaked HTTPS_PROXY credentials: %q", msg)
+		}
+		if !strings.Contains(msg, "***@127.0.0.1:7890") {
+			t.Fatalf("expected redacted proxy marker in %q", msg)
+		}
+		if !errors.Is(err, sentinel) {
+			t.Fatalf("expected errors.Is to unwrap sentinel through redacted error, got %v", err)
+		}
+	})
+
+	t.Run("env HTTPS_PROXY invalid percent password", func(t *testing.T) {
+		t.Setenv("LUMEN_UPDATE_FEED", "https://update.example.invalid/feed.json")
+		t.Setenv("LUMEN_UPDATE_REPO", "")
+		t.Setenv("HTTPS_PROXY", "http://bob:env%secret@127.0.0.1:7890")
+
+		origProxy := sharedTransport.h2.Proxy
+		sharedTransport.h2.Proxy = func(req *http.Request) (*url.URL, error) {
+			return url.Parse("http://bob:env%secret@127.0.0.1:7890")
+		}
+		defer func() { sharedTransport.h2.Proxy = origProxy }()
+
+		_, err := Latest(context.Background())
+		if err == nil {
+			t.Fatal("expected error for malformed HTTPS_PROXY")
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "env%secret") || strings.Contains(msg, "bob") {
+			t.Fatalf("Latest leaked malformed HTTPS_PROXY credentials: %q", msg)
+		}
+		if !strings.Contains(msg, "***@127.0.0.1:7890") {
+			t.Fatalf("expected redacted proxy marker in %q", msg)
+		}
+	})
 }

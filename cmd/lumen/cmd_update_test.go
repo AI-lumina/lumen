@@ -8,6 +8,7 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
 
 	"lumen/internal/client"
 	"lumen/internal/uiconsole"
@@ -577,5 +578,67 @@ func TestCmdUpdateWatcherRestartFailureDoesNotRollback(t *testing.T) {
 				t.Fatalf("新版本不应被回滚：got=%q err=%v", got, err)
 			}
 		})
+	}
+}
+
+func TestDownloadSpeedAndProgressLine(t *testing.T) {
+	t0 := time.Date(2026, 12, 17, 12, 0, 0, 0, time.UTC)
+	var marks []downloadRateMark
+
+	// 首次采样不足 200ms，不计算速率
+	marks = recordDownloadRate(marks, 512*1024, t0)
+	if got := calcDownloadSpeed(marks, 512*1024, t0.Add(100*time.Millisecond)); got != 0 {
+		t.Fatalf("不足 200ms 时速率应为 0，得到 %d", got)
+	}
+
+	// 2 秒内增加 6.4 MiB -> 3.2 MiB/s
+	const mb = int64(1024 * 1024)
+	wantSpeed := mb * 32 / 10
+	done2s := 512*1024 + wantSpeed*2
+	marks = recordDownloadRate(marks, done2s, t0.Add(2*time.Second))
+	speed := calcDownloadSpeed(marks, done2s, t0.Add(2*time.Second))
+	if speed != wantSpeed {
+		t.Fatalf("滑动窗口速率 = %d，期望 %d", speed, wantSpeed)
+	}
+	if got := formatDownloadSpeed(speed); got != "3.2 MB/s" {
+		t.Fatalf("formatDownloadSpeed(%d) = %q，期望 3.2 MB/s", speed, got)
+	}
+	if got := formatDownloadSpeed(512 * 1024); got != "512.0 KB/s" {
+		t.Fatalf("formatDownloadSpeed(512KiB) = %q，期望 512.0 KB/s", got)
+	}
+	if got := formatDownloadSpeed(500); got != "500 B/s" {
+		t.Fatalf("formatDownloadSpeed(500) = %q，期望 500 B/s", got)
+	}
+
+	// 停滞超过窗口 + 1s 后速率归零
+	if stalled := calcDownloadSpeed(marks, done2s, t0.Add(8*time.Second)); stalled != 0 {
+		t.Fatalf("停滞后速率应归零，得到 %d", stalled)
+	}
+
+	// 重试导致 done 回退时清空旧样本
+	marks = recordDownloadRate(marks, 100*1024, t0.Add(3*time.Second))
+	if len(marks) != 1 {
+		t.Fatalf("done 回退后应重置样本，len=%d", len(marks))
+	}
+
+	// 进度行：已知总大小 + 有效速率
+	lineWithSpeed := formatProgressLine("0.3.0", 5*mb, 10*mb, wantSpeed)
+	wantWithSpeed := "正在下载 v0.3.0：50.0%（5.00 / 10.00 MB） 3.2 MB/s"
+	if lineWithSpeed != wantWithSpeed {
+		t.Fatalf("formatProgressLine(with speed) = %q，期望 %q", lineWithSpeed, wantWithSpeed)
+	}
+
+	// 进度行：已知总大小 + 无有效速率
+	lineNoSpeed := formatProgressLine("0.3.0", 5*mb, 10*mb, 0)
+	wantNoSpeed := "正在下载 v0.3.0：50.0%（5.00 / 10.00 MB）"
+	if lineNoSpeed != wantNoSpeed {
+		t.Fatalf("formatProgressLine(no speed) = %q，期望 %q", lineNoSpeed, wantNoSpeed)
+	}
+
+	// 进度行：未知总大小 + 有效速率
+	lineUnknownTotal := formatProgressLine("0.3.0", 5*mb, 0, wantSpeed)
+	wantUnknownTotal := "正在下载 v0.3.0：5.00 MB 3.2 MB/s"
+	if lineUnknownTotal != wantUnknownTotal {
+		t.Fatalf("formatProgressLine(unknown total) = %q，期望 %q", lineUnknownTotal, wantUnknownTotal)
 	}
 }

@@ -490,6 +490,28 @@ func TestUpdateSettingsValidationAndPersistence(t *testing.T) {
 		loaded.UpdateProxy() != "http://127.0.0.1:7890" {
 		t.Fatalf("settings.json 持久化内容不符：%+v", loaded.Update)
 	}
+
+	// 5. proxy 为 "DIRECT"（大小写不敏感）时校验通过并归一为小写 "direct"
+	code, data, _ = f.do(t, http.MethodPost, "/api/update/settings", map[string]any{
+		"proxy": " DIRECT ",
+	}, true)
+	if code != http.StatusOK {
+		t.Fatalf("proxy=DIRECT 应返回 200，得到 %d：%s", code, data)
+	}
+	var directSnap UpdateSnapshot
+	if err := json.Unmarshal(data, &directSnap); err != nil {
+		t.Fatal(err)
+	}
+	if directSnap.Settings.Proxy != "direct" {
+		t.Fatalf("proxy=DIRECT 快照应归一为 direct，得到 %q", directSnap.Settings.Proxy)
+	}
+	loaded, err = client.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if loaded.UpdateProxy() != "direct" {
+		t.Fatalf("proxy=DIRECT 持久化应归一为 direct，得到 %q", loaded.UpdateProxy())
+	}
 }
 
 func TestUpdateRestartSuccessOrder(t *testing.T) {

@@ -69,6 +69,8 @@ func TestCheckMirrorAndMirrored(t *testing.T) {
 func TestCheckProxyAndRedact(t *testing.T) {
 	for _, ok := range []string{
 		"direct",
+		"DIRECT",
+		"Direct",
 		"http://127.0.0.1:7890",
 		"https://proxy.example:8443",
 		"socks5://127.0.0.1:1080",
@@ -187,13 +189,15 @@ func TestDispatchTransportProxyAndClients(t *testing.T) {
 		t.Fatalf("proxy from context = (%v, %v)", proxyURL, err)
 	}
 
-	directReq, err := http.NewRequestWithContext(WithProxy(context.Background(), "direct"), http.MethodGet, "https://github.com", nil)
-	if err != nil {
-		t.Fatal(err)
-	}
-	proxyURL, err = sharedTransport.h2.Proxy(directReq)
-	if err != nil || proxyURL != nil {
-		t.Fatalf("direct proxy should return (nil, nil), got (%v, %v)", proxyURL, err)
+	for _, directVal := range []string{"direct", "DIRECT", "Direct"} {
+		directReq, err := http.NewRequestWithContext(WithProxy(context.Background(), directVal), http.MethodGet, "https://github.com", nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		proxyURL, err = sharedTransport.h2.Proxy(directReq)
+		if err != nil || proxyURL != nil {
+			t.Fatalf("direct proxy %q should return (nil, nil), got (%v, %v)", directVal, proxyURL, err)
+		}
 	}
 
 	if metaClient.Timeout == 0 || metaClient.Transport != sharedTransport {

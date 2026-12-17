@@ -8,6 +8,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"os"
 	"strings"
 	"time"
 )
@@ -114,7 +115,7 @@ func CheckMirrorURL(prefix string) error {
 // CheckProxy 校验代理地址（允许 "direct" 或 http/https/socks5/socks5h URL）。
 func CheckProxy(proxy string) error {
 	proxy = strings.TrimSpace(proxy)
-	if proxy == "direct" {
+	if strings.EqualFold(proxy, "direct") {
 		return nil
 	}
 	if strings.ContainsAny(proxy, " \t\r\n") {
@@ -161,6 +162,95 @@ func RedactProxy(proxy string) string {
 		return trimmed[:start] + "***" + trimmed[start+at:]
 	}
 	return trimmed
+}
+
+func rawUserInfoAt(raw string) string {
+	start := 0
+	if i := strings.Index(raw, "://"); i >= 0 {
+		start = i + 3
+	} else if strings.HasPrefix(raw, "//") {
+		start = 2
+	}
+	end := len(raw)
+	if sep := strings.IndexAny(raw[start:], "/?#"); sep >= 0 {
+		end = start + sep
+	}
+	if at := strings.LastIndexByte(raw[start:end], '@'); at > 0 {
+		return raw[start : start+at+1]
+	}
+	return ""
+}
+
+// redactedError 包装脱敏后的错误展示文本，同时保留底层错误链供 errors.Is/As 穿透。
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
+
+func (e *redactedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func sanitizeString(s string, secrets ...string) string {
+	for _, raw := range secrets {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		redacted := RedactProxy(raw)
+		if redacted == raw {
+			continue
+		}
+		s = strings.ReplaceAll(s, raw, redacted)
+		rawTrim := strings.TrimRight(raw, "/")
+		redactedTrim := strings.TrimRight(redacted, "/")
+		if rawTrim != "" && rawTrim != redactedTrim {
+			s = strings.ReplaceAll(s, rawTrim, redactedTrim)
+		}
+		if u, err := url.Parse(raw); err == nil && u.User != nil {
+			if userInfo := u.User.String(); userInfo != "" {
+				s = strings.ReplaceAll(s, userInfo+"@", "***@")
+			}
+			if pass, ok := u.User.Password(); ok && pass != "" {
+				s = strings.ReplaceAll(s, u.User.Username()+":"+pass+"@", "***@")
+			}
+		} else if userInfoAt := rawUserInfoAt(raw); userInfoAt != "" {
+			s = strings.ReplaceAll(s, userInfoAt, "***@")
+		}
+	}
+	return s
+}
+
+func sanitizeErr(ctx context.Context, mirror string, err error) error {
+	if err == nil {
+		return nil
+	}
+	orig := err.Error()
+	clean := sanitizeString(
+		orig,
+		ProxyOfContext(ctx),
+		mirror,
+		os.Getenv("HTTP_PROXY"),
+		os.Getenv("http_proxy"),
+		os.Getenv("HTTPS_PROXY"),
+		os.Getenv("https_proxy"),
+		os.Getenv("ALL_PROXY"),
+		os.Getenv("all_proxy"),
+	)
+	if clean == orig {
+		return err
+	}
+	return &redactedError{msg: clean, err: err}
 }
 
 func mirrored(prefix, raw string) string {
@@ -228,7 +318,7 @@ func newBaseTransport(forceH1 bool) *http.Transport {
 	t := &http.Transport{
 		Proxy: func(req *http.Request) (*url.URL, error) {
 			if p := ProxyOfContext(req.Context()); p != "" {
-				if p == "direct" {
+				if strings.EqualFold(p, "direct") {
 					return nil, nil
 				}
 				return url.Parse(p)
@@ -249,10 +339,15 @@ func newBaseTransport(forceH1 bool) *http.Transport {
 }
 
 func (d *dispatchTransport) RoundTrip(req *http.Request) (*http.Response, error) {
+	rt := d.h2
 	if useHTTP1(req.Context()) {
-		return d.h1.RoundTrip(req)
+		rt = d.h1
 	}
-	return d.h2.RoundTrip(req)
+	res, err := rt.RoundTrip(req)
+	if err != nil {
+		return nil, sanitizeErr(req.Context(), "", err)
+	}
+	return res, nil
 }
 
 var sharedTransport = &dispatchTransport{

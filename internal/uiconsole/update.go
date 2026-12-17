@@ -776,7 +776,11 @@ func (c *Console) handleUpdateSettings(w http.ResponseWriter, r *http.Request) {
 		settings.Update.Mirror = strings.TrimSpace(*req.Mirror)
 	}
 	if req.Proxy != nil {
-		settings.Update.Proxy = strings.TrimSpace(*req.Proxy)
+		p := strings.TrimSpace(*req.Proxy)
+		if strings.EqualFold(p, "direct") {
+			p = "direct"
+		}
+		settings.Update.Proxy = p
 	}
 	if !c.saveSettings(w, settings) {
 		return
