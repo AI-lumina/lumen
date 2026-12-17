@@ -1,8 +1,9 @@
 #!/usr/bin/env bun
 // 桌面壳的界面端到端（设计 2026-12-05-lumen-desktop-shell-design.md §8）：经 Chromium
-// 的远程调试口（CDP）驱动**真实加载起来的界面**走一遍：登录页（壳里多一栏服务器
-// 地址）→ 密码错了怎么说 → 壳内登录 → 会话列表 → 会话详情（经代理的大响应）→
-//「本机」页 → 两步确认退出 → 回到登录页且接口 401。每一步留一张截图在工作目录的
+// 的远程调试口（CDP）驱动**真实加载起来的界面**走一遍：免登录直入客户端（设备优先，
+// 右上角「登录」）→ 登录弹窗里密码错了怎么说 → 弹窗登录 → 会话列表 → 会话详情（经
+// 代理的大响应）→「本机」页 → 两步确认退出 → 原地切回未登录设备视角且用户接口 401、
+// 采集保留（退出不断采）。每一步留一张截图在工作目录的
 // shots/ 下，供人眼复核。两种形态共用这一份：
 //
 //   window <lumen-wails.exe> <服务器> <用户名> <密码> <工作目录>
@@ -193,56 +194,54 @@ async function main(): Promise<void> {
   await cdp.send("Runtime.enable");
   await cdp.send("Page.enable");
 
-  // 1) 登录页：未登录 → 任何页面都会被带到这里；壳里多一栏服务器地址。
-  await step("登录页", async () => {
-    await waitFor(cdp, `${READY} && location.pathname === "/login" && !!document.querySelector('label[for="server"]')`, "登录页");
+  // 1) 免登录直入：设备优先模式下未登录也直接进客户端（不再先跳登录页），
+  // 页面带壳标记与配置的目标地址，右上角有「登录」。
+  await step("免登录直入", async () => {
+    await waitFor(cdp, `${READY} && location.pathname === "/" && !document.body.innerText.includes("加载中")`, "未登录直入的会话页");
     await cdp.eval(HELPERS);
-    const s = await cdp.eval<{ shell: string; host: string; hasServer: boolean; footer: string; path: string }>(`({
+    const s = await cdp.eval<{ shell: string; host: string; loginBtn: boolean; path: string }>(`({
       shell: document.documentElement.dataset.lumenShell ?? "",
       host: document.documentElement.dataset.lumenHost ?? "",
-      hasServer: !!document.querySelector('label[for="server"]'),
-      footer: document.querySelector("p.text-center")?.textContent ?? "",
+      loginBtn: Array.from(document.querySelectorAll("button")).some((b) => b.textContent.trim() === "登录"),
       path: location.pathname + location.search,
     })`);
     assert(s.shell === "1", `页面应带壳标记，得到 ${JSON.stringify(s)}`);
-    assert(s.host === "", `未登录时 data-lumen-host 应为空，得到 ${JSON.stringify(s)}`);
-    assert(s.hasServer, "壳里的登录页应有「服务器地址」一栏");
-    assert(s.footer === "桌面客户端", `壳里页脚不该显示随机主机名，得到 ${s.footer}`);
-    assert(s.path.startsWith("/login?next="), `应是从业务页被带到登录页，得到 ${s.path}`);
-    await cdp.shot("01-login");
+    assert(s.host === server, `设备优先下未登录也应显示配置的目标地址，得到 ${JSON.stringify(s)}`);
+    assert(s.loginBtn, "未登录的顶栏应有「登录」按钮");
+    assert(s.path === "/", `免登录应直入会话页，得到 ${s.path}`);
+    await cdp.shot("01-device-first");
   }, cdp);
 
-  // 2) 密码错了：说人话，不泄露细节；仍停在登录页。
-  await step("登录失败口径", async () => {
+  // 2) 密码错了（登录弹窗）：说人话，不泄露细节；弹窗不关、原地可重试。
+  await step("登录失败口径（弹窗）", async () => {
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "登录")`), "点不到右上角「登录」");
+    await waitFor(cdp, `!!document.querySelector('[aria-labelledby="login-modal-title"]')`, "登录弹窗出现");
+    await waitFor(cdp, `document.body.innerText.includes(${JSON.stringify(server)})`, "弹窗里应显示已配置的服务器");
     const filled = await cdp.eval<boolean>(`(() => {
-      const s = document.getElementById("server");
-      const u = document.getElementById("username");
-      const p = document.getElementById("password");
-      if (!s || !u || !p) return false;
-      window.__e2e.setInput(s, ${JSON.stringify(server)});
+      const u = document.getElementById("modal-username");
+      const p = document.getElementById("modal-password");
+      if (!u || !p) return false;
       window.__e2e.setInput(u, ${JSON.stringify(username)});
       window.__e2e.setInput(p, "definitely-wrong");
-      // 提交前再读一遍：地址必须是测试服务器——绝不能把密码发往内置默认地址。
-      return s.value === ${JSON.stringify(server)} && u.value === ${JSON.stringify(username)};
+      return u.value === ${JSON.stringify(username)};
     })()`);
-    assert(filled, "登录表单没填上");
-    await cdp.eval(`document.querySelector("form").requestSubmit()`);
+    assert(filled, "弹窗的登录表单没填上");
+    await cdp.eval(`document.querySelector('[aria-labelledby="login-modal-title"] form').requestSubmit()`);
     await waitFor(cdp, `document.body.innerText.includes("用户名或密码错误")`, "「用户名或密码错误」");
-    assert((await cdp.eval<string>(`location.pathname`)) === "/login", "失败后应停在登录页");
+    assert((await cdp.eval<string>(`location.pathname`)) === "/", "失败后应留在会话页");
     await cdp.shot("02-login-wrong-password");
   }, cdp);
 
-  // 3) 壳内登录：= lumen login。登录后进业务页，顶栏有「本机」与「退出」。
-  await step("壳内登录", async () => {
+  // 3) 壳内登录（弹窗）：= lumen login。登录后进业务页，顶栏有「本机」与「退出」。
+  await step("壳内登录（弹窗）", async () => {
     const filled = await cdp.eval<boolean>(`(() => {
-      const s = document.getElementById("server");
-      const p = document.getElementById("password");
-      if (!s || !p) return false;
+      const p = document.getElementById("modal-password");
+      if (!p) return false;
       window.__e2e.setInput(p, ${JSON.stringify(password)});
-      return s.value === ${JSON.stringify(server)};
+      return p.value === ${JSON.stringify(password)};
     })()`);
-    assert(filled, "服务器地址变了或表单没了");
-    await cdp.eval(`document.querySelector("form").requestSubmit()`);
+    assert(filled, "弹窗还在但密码框没了");
+    await cdp.eval(`document.querySelector('[aria-labelledby="login-modal-title"] form').requestSubmit()`);
     // 「退出」按钮要等登录态查询回来才渲染：等到它在，再读顶栏。
     await waitFor(
       cdp,
@@ -283,9 +282,9 @@ async function main(): Promise<void> {
   }, cdp);
 
   // 5)「本机」页：状态总览 / 团队仓库对账 / hook 采集三块都在，读的是这台设备。
-  // 详情页没有顶栏（只有「返回列表」），先回列表页再点顶栏的「本机」。
+  // 详情页没有顶栏（只有「← 会话概览」），先回列表页再点顶栏的「本机」。
   await step("本机页", async () => {
-    assert(await cdp.eval<boolean>(`window.__e2e.clickText("a", "← 返回列表")`), "点不到「返回列表」");
+    assert(await cdp.eval<boolean>(`window.__e2e.clickText("a", "← 会话概览")`), "点不到「← 会话概览」");
     await waitFor(cdp, `${READY} && location.pathname === "/" && !document.body.innerText.includes("加载中")`, "回到会话列表");
     await cdp.eval(HELPERS);
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("a", "本机")`), "点不到「本机」");
@@ -310,7 +309,8 @@ async function main(): Promise<void> {
     await cdp.shot("05-local");
   }, cdp);
 
-  // 6) 两步确认退出：= lumen logout。第一下只是变红，第二下才真的退出。
+  // 6) 两步确认退出：设备优先退出（吊销会话、清用户令牌；设备身份与采集保留）。
+  // 壳内注销不再跳登录页：原地切回未登录设备视角，右上角回到「登录」。
   await step("退出登录", async () => {
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "退出")`), "点不到「退出」");
     await waitFor(cdp, `Array.from(document.querySelectorAll("button")).some((b) => b.textContent.trim() === "确认退出？")`, "退出按钮进入确认态");
@@ -318,14 +318,27 @@ async function main(): Promise<void> {
     assert((await cdp.eval<number>(`window.__e2e.api("/api/me")`)) === 200, "第一下之后应仍是登录态");
     await cdp.shot("06-logout-armed");
     assert(await cdp.eval<boolean>(`window.__e2e.clickText("button", "确认退出？")`), "点不到「确认退出？」");
-    await waitFor(cdp, `${READY} && location.pathname === "/login" && !!document.querySelector('label[for="server"]')`, "退出后的登录页");
+    await waitFor(
+      cdp,
+      `Array.from(document.querySelectorAll("button")).some((b) => b.textContent.trim() === "登录")`,
+      "退出后原地回到未登录视角（右上角「登录」回来）",
+      30_000,
+    );
     await cdp.eval(HELPERS);
-    const s = await cdp.eval<{ me: number; server: string }>(`(async () => ({
-      me: await window.__e2e.api("/api/me"),
-      server: document.getElementById("server")?.value ?? "",
-    }))()`);
+    const s = await cdp.eval<{ me: number; path: string; watchRunning: boolean; deviceReady: boolean }>(`(async () => {
+      const r = await fetch("/api/shell", { credentials: "include" });
+      const sh = await r.json();
+      return {
+        me: await window.__e2e.api("/api/me"),
+        path: location.pathname,
+        watchRunning: sh.watchRunning === true,
+        deviceReady: sh.deviceReady === true,
+      };
+    })()`);
     assert(s.me === 401, `退出后 /api/me 应 401，得到 ${s.me}`);
-    assert(s.server === server, `退出后登录页应预填刚用过的服务器地址，得到 ${JSON.stringify(s.server)}`);
+    assert(s.path === "/local", `壳内注销应原地留在当前页，得到 ${s.path}`);
+    assert(s.watchRunning, "设备优先注销应保留后台采集（退出不断采）");
+    assert(s.deviceReady, "设备优先注销应保留设备身份");
     await cdp.shot("07-after-logout");
   }, cdp);
 

@@ -9,13 +9,14 @@
 #   → `lumen deny` 拦住 / `lumen allow` 放开 → admin 授 ACL → 协作闭环（项目 /
 #   任务 / 评论 / 会话按标记自动关联 / 动态）→ 分享循环登记设备与清单 → 桌面壳
 #   `lumen ui`（同一份凭据直接是登录态；经 Cookie 代理能看到采集上来的会话；注销
-#   = lumen logout：先停后台采集，再清凭据）。
+#   = 设备优先退出：吊销用户会话、清用户令牌，设备身份与后台采集保留——退出不断采）。
 #
 # 用法：bash full-pipeline-smoke.sh <lumen 仓库目录> <工作目录>
 # 全部数据都在工作目录里：USERPROFILE / HOME / LUMEN_CONFIG_DIR / LOCALAPPDATA /
 # APPDATA 显式隔离，不读真实家目录；单例锁探测换端口（默认 49876）。
-# **登录会往真实的系统凭据库写一条**（条目名带测试端口，碰不到成员自己的条目；
-# 注销删除，退出钩子兜底删）。设备码批准那一步会在成员的桌面上开一个浏览器标签页
+# **登录会往真实的系统凭据库写两条**（用户令牌 lumen:<host>、设备令牌
+# lumen-device:<host>；条目名带测试端口，碰不到成员自己的条目；用户条目注销删除、
+# 设备条目设备优先注销后保留，两者都由退出钩子兜底删）。设备码批准那一步会在成员的桌面上开一个浏览器标签页
 #（指向 127.0.0.1 的本地测试服务端，批准经 API 完成，页面不用人点）。
 # 端口：PORT（服务端，默认 3996）。末行输出 ok = 通过。
 set -euo pipefail
@@ -62,6 +63,7 @@ cleanup() {
   [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null || true
   kill_work_procs
   cmdkey_ "/delete:lumen:$BASE" >/dev/null 2>&1 || true
+  cmdkey_ "/delete:lumen-device:$BASE" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -103,6 +105,11 @@ build_bin "$WORK/lumen.exe" ./cmd/lumen
 # LUMEN_SERVER_URL：用外面起好的服务端（发行包验收的 Linux 服务端），管理员须已按
 # admin:AdminPass1 预置——下面的 admin 登录就是对它的断言。
 BASE="${LUMEN_SERVER_URL:-http://127.0.0.1:$PORT}"
+# 上一次失败的运行可能在真实凭据库留下本条目的设备令牌（设备优先注销会保留它，
+# 收尾钩子失败跳过时也留）：先清掉。否则 watcher 会捡到陈旧令牌直接用——对新起
+# 的空服务端 401，而自动 enroll 只在令牌缺失时触发，无效不会重注册（2026-12-17 踩过）。
+cmdkey_ "/delete:lumen:$BASE" >/dev/null 2>&1 || true
+cmdkey_ "/delete:lumen-device:$BASE" >/dev/null 2>&1 || true
 if [ -z "${LUMEN_SERVER_URL:-}" ]; then
   build_bin "$WORK/lumen-server.exe" ./cmd/lumen-server
   LUMEN_SECRET=smoke LUMEN_DATA="$WORK/data" "$WORK/lumen-server.exe" -addr "127.0.0.1:$PORT" \
@@ -378,26 +385,25 @@ expect "壳的状态页确认已登录成员" "$(sc "http://$HOSTNAME_/api/statu
 THROUGH=$(sc "http://$HOSTNAME_/api/transcripts" | python -c 'import json,sys; print(len(json.load(sys.stdin).get("transcripts",[])))')
 expect_eq "经壳的代理能看到采集上来的会话" "$THROUGH" "5"
 OUT=$(sc -X POST -H 'Content-Type: application/json' -d '{}' "http://$HOSTNAME_/api/shell/logout")
-expect "注销会先停掉后台采集再成功" "$OUT" '"ok":true'
-echo "PASS 桌面壳（登录态共享 / 代理可见采集结果 / 注销前自动停采集）"
-# 停止请求是文件 + 200ms 看门狗：等 watcher 进程退出、壳侧与 CLI 都看到「未运行」，
-# 再继续断言凭据与采集状态已清干净。
-for _ in $(seq 1 60); do
-  sc "http://$HOSTNAME_/api/shell" | grep -q '"watchRunning":false' && break
-  sleep 0.5
-done
-expect "壳报告采集已停" "$(sc "http://$HOSTNAME_/api/shell")" '"watchRunning":false'
-wait "$WATCH_PID" 2>/dev/null || true; WATCH_PID=""
+expect "注销成功（设备优先：吊销用户会话、清用户令牌，不停采集）" "$OUT" '"ok":true'
+echo "PASS 桌面壳（登录态共享 / 经 Cookie 代理可见采集结果）"
+# 设备优先模式退出不断采（shell.go handleShellLogout：不停止 watcher、保留 server.json
+# 与 device_token）：给吊销与清令牌一点时间，之后壳的状态应是
+# 「未登录 + 设备就绪 + 采集仍在跑」。
 for _ in $(seq 1 30); do
-  "$WORK/lumen.exe" status 2>&1 | grep -q "watcher：未运行" && break
+  sc "http://$HOSTNAME_/api/shell" | grep -q '"loggedIn":false' && break
   sleep 0.5
 done
-expect "停采集后 status 显示未运行" "$("$WORK/lumen.exe" status 2>&1)" "watcher：未运行"
-expect "注销后服务端会话已吊销" "$(sc -o /dev/null -w '%{http_code}' "http://$HOSTNAME_/api/me")" "401"
+SHELL_AFTER=$(sc "http://$HOSTNAME_/api/shell")
+expect "壳报告已退出登录" "$SHELL_AFTER" '"loggedIn":false'
+expect "设备身份保留且就绪" "$SHELL_AFTER" '"deviceReady":true'
+expect "退出不断采：壳报告采集仍在运行" "$SHELL_AFTER" '"watchRunning":true'
+expect "注销后服务端用户会话已吊销" "$(sc -o /dev/null -w '%{http_code}' "http://$HOSTNAME_/api/me")" "401"
 expect "lumen status 也说未登录" "$("$WORK/lumen.exe" status 2>&1)" "未登录"
-[ "$(cred_count)" = "0" ] || { echo "FAIL 注销后系统凭据库里还有测试条目"; exit 1; }
-grep -q '"host": ""' "$WORK/cfg/server.json" || grep -q '"host":""' "$WORK/cfg/server.json" || { echo "FAIL 注销后 server.json 的 host 应清空：$(cat "$WORK/cfg/server.json")"; exit 1; }
-echo "PASS 注销链（= lumen logout：吊销会话、清凭据与采集指纹）"
+[ "$(cred_count)" = "0" ] || { echo "FAIL 注销后系统凭据库里还有用户令牌条目"; exit 1; }
+cmdkey_ /list 2>/dev/null | grep -a -q "lumen-device:$BASE" || { echo "FAIL 设备优先注销后设备令牌应保留在凭据库"; exit 1; }
+grep -q "\"host\": \"$BASE\"" "$WORK/cfg/server.json" || grep -q "\"host\":\"$BASE\"" "$WORK/cfg/server.json" || { echo "FAIL 设备优先注销后 server.json 的 host 应保留：$(cat "$WORK/cfg/server.json")"; exit 1; }
+echo "PASS 注销链（设备优先：吊销用户会话、清用户令牌；设备身份、server.json 与采集保留）"
 
 # ---- M) 管理员设置查看时间：普通用户只看得到该时间之后活跃的会话 ----
 MEMBER_TOKEN=$(curl -s -X POST "$BASE/api/auth/password/login" -H 'Content-Type: application/json' \
@@ -419,8 +425,9 @@ expect_eq "清除后 member 恢复全部可见" "$(count_sessions "$MEMBER_TOKEN
 echo "PASS 管理员查看时间（普通用户只看得到之后活跃的会话，admin 不受限）"
 
 # ---- N) 统计页（AI 使用观察）：成员行全量、下钻受限、返工与停滞两条线索 ----
-# 三个接口共用一套范围校验（设计 2026-12-10 usage-stats §5、§8）。采集在 L 段注销时已经停了，
-# 新会话直接传给服务端。顺序有讲究：先把任务标成已完成，再传一条新会话并挂上去——它开始于
+# 三个接口共用一套范围校验（设计 2026-12-10 usage-stats §5、§8）。设备优先模式下采集
+# 在 L 段注销后仍在跑，但它不会生成新会话文件；N 段的会话不经采集、直接传给服务端。
+# 顺序有讲究：先把任务标成已完成，再传一条新会话并挂上去——它开始于
 # 完成之后，才构成「完成后又开了会话」。
 post_transcript() { # post_transcript <token> <会话id> <开始时间（毫秒）>：不经采集，直接传一条会话
   python - "$2" "$3" "$CWD_J" > "$WORK/ingest.json" <<'PY'

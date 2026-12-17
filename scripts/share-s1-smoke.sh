@@ -130,13 +130,12 @@ if (shared && shared.devices.length !== 1) fail.push("junction 形式的 shared 
 if (!skill["codex-only"] || norm(skill["codex-only"].devices[0].itemKey).includes(".agents")) {
   fail.push("codex-only 不在清单里，或位置不对");
 }
-const mcp = Object.fromEntries(v.mcps.map((m) => [m.name, m]));
-if (v.mcps.length !== 2 || !mcp["github"] || !mcp["remote"]) fail.push(`MCP 是 ${v.mcps.map((m) => m.name)}`);
-if (mcp["github"] && JSON.stringify(mcp["github"].secrets) !== JSON.stringify(["GITHUB_TOKEN"])) fail.push(`密钥槽是 ${mcp["github"].secrets}`);
-for (const m of v.mcps) if (m.hasLeftover) fail.push(`${m.name} 带出了 leftover`);
+// MCP 分享已下线（f2cd172）：MCP 配置不再进清单，只验证 .claude.json 的内容
+// 一个字都不泄漏。.claude.json 里的假 MCP（密钥、args、url）就是阴性证明的靶子。
+if (Array.isArray(v.mcps) && v.mcps.length) fail.push(`清单不应再有 MCP 条目，实际有 ${v.mcps.length} 个`);
 if (JSON.stringify(v).includes("ghp_SMOKE")) fail.push("清单里带出了密钥值");
 if (JSON.stringify(v).includes("server-github")) fail.push("清单里带出了 args");
 if (JSON.stringify(v).includes("https://mcp.example.invalid/mcp")) fail.push("清单里带出了 url");
-console.log(fail.length ? "FAIL\n  " + fail.join("\n  ") : "ok   设备已登记，两个 skill 与两个 MCP 在清单里，junction 归并了，密钥值没有上传");
+console.log(fail.length ? "FAIL\n  " + fail.join("\n  ") : "ok   设备已登记，两个 skill 在清单里、MCP 不再进清单，junction 归并了，密钥值没有上传");
 process.exit(fail.length ? 1 : 0);
 '

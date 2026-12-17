@@ -8,8 +8,9 @@
 #
 # 用法：bash ui-gui-full-smoke.sh <lumen 仓库目录> <工作目录>
 # 全部数据都在工作目录里（USERPROFILE / HOME / LUMEN_CONFIG_DIR / LOCALAPPDATA /
-# APPDATA / 单例锁端口显式隔离）；登录会往系统凭据库写一条（条目名带测试端口，
-# 注销删除，收尾兜底删）。`lumen login` 不在本脚本里跑（凭据经 LUMEN_TOKEN +
+# APPDATA / 单例锁端口显式隔离）；登录会往系统凭据库写用户令牌条目（条目名带测试
+# 端口，注销删除，收尾兜底删）；设备优先模式下设备令牌条目（lumen-device:<host>）
+# 注销后保留，收尾兜底删）。`lumen login` 不在本脚本里跑（凭据经 LUMEN_TOKEN +
 # server.json 给 watcher，管理员身份），桌面窗口里的登录走壳内登录。
 # 端口：PORT（服务端，默认 3997）。末行输出 ok = 通过。
 set -euo pipefail
@@ -49,6 +50,7 @@ cleanup() {
   [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null || true
   kill_work_procs
   cmdkey_ "/delete:lumen:$BASE" >/dev/null 2>&1 || true
+  cmdkey_ "/delete:lumen-device:$BASE" >/dev/null 2>&1 || true
 }
 trap cleanup EXIT
 
@@ -77,6 +79,10 @@ if [ -z "${LUMEN_PREBUILT:-}" ]; then git checkout -- internal/webdist/dist/inde
 # LUMEN_SERVER_URL：用外面起好的服务端（发行包验收的 Linux 服务端），管理员须已按
 # Admin:AdminPass1 预置——下面的登录就是对它的断言。
 BASE="${LUMEN_SERVER_URL:-http://127.0.0.1:$PORT}"
+# 开头先清自己条目的两类残留（用户 + 设备）：上次失败的运行留下的设备令牌会让
+# watcher 捡起来直接用，对新起的服务端 401（自动 enroll 只在令牌缺失时触发）。
+cmdkey_ "/delete:lumen:$BASE" >/dev/null 2>&1 || true
+cmdkey_ "/delete:lumen-device:$BASE" >/dev/null 2>&1 || true
 if [ -z "${LUMEN_SERVER_URL:-}" ]; then
   build_bin "$WORK/lumen-server.exe" ./cmd/lumen-server
   LUMEN_SECRET=smoke LUMEN_DATA="$WORK/data" "$WORK/lumen-server.exe" -addr "127.0.0.1:$PORT" \

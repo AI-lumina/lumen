@@ -2,17 +2,19 @@
 # 桌面壳 `lumen ui` 的全流程冒烟（设计 2026-12-05-lumen-desktop-shell-design.md §8）：
 # 隔离环境里起真实的 lumen-server + 真实的 lumen 客户端（默认构建，不开浏览器）→
 # 入口令牌换 Cookie → 壳内登录（= lumen login）→ 只凭 Cookie 走代理拉 /api/me、
-# 会话列表 → 本机端点（状态 / 对账 / hooks）→ 注销（先停真实 watcher，再清
-# 凭据）→ 再访问是 401。UI_WINDOW=1 时再起 wails 构建的真实桌面窗口，
+# 会话列表 → 本机端点（状态 / 对账 / hooks）→ 注销（设备优先：吊销用户会话、清
+# 用户令牌，设备身份与后台采集保留——退出不断采）→ 用户态接口再访问是 401。UI_WINDOW=1 时再起 wails 构建的真实桌面窗口，
 # UI_BROWSER=1 时用无头 Edge/Chrome 打开默认构建（浏览器形态）的入口 URL——两者都
 # 经 CDP 把界面走一遍（scripts/ui-window-e2e.ts）。
 #
 # 用法：bash ui-console-smoke.sh <lumen 仓库目录> <工作目录>
 # 全部数据都在工作目录里：USERPROFILE / HOME / LUMEN_CONFIG_DIR / LOCALAPPDATA /
 # APPDATA 显式隔离，不读真实家目录；单例锁探测换端口（本机可能有真实 watcher
-# 占着 49731）。**登录这一步会往真实的系统凭据库写一条**（Windows 凭据管理器：
-# lumen:http://127.0.0.1:<PORT>）——壳内登录本来就是这条链，不真写就测不到；条目名
-# 带测试端口，碰不到成员自己的那一条，注销时删除，退出时再兜底删一次。
+# 占着 49731）。**登录这一步会往真实的系统凭据库写一条用户令牌**（Windows 凭据管理器：
+# lumen:http://127.0.0.1:<PORT>）——壳内登录本来就是这条链，不真写就测不到；设备优先
+# 模式还会落一条设备令牌（lumen-device:http://127.0.0.1:<PORT>，注销时保留）。两类条目
+# 都带测试端口，碰不到成员自己的那一条；脚本开头先清一遍（上次失败的残留会让 watcher
+# 捡到陈旧令牌、对新服务端 401），退出钩子再兜底删一次。
 # 端口：PORT（服务器，默认 3989）、WATCH_PORT（真实 watcher 的单例锁端口，默认 49873）。
 # 末行输出 ok = 通过。
 set -euo pipefail
@@ -69,10 +71,12 @@ if [ -z "${LUMEN_PREBUILT:-}" ]; then git checkout -- internal/webdist/dist/inde
 
 cleanup() {
   [ -n "${UI_PID:-}" ] && kill "$UI_PID" 2>/dev/null || true
+  kill_left_watchers
   [ -n "${PROFILE_TAG:-}" ] && kill_edge
   [ -n "${SERVER_PID:-}" ] && kill "$SERVER_PID" 2>/dev/null || true
   # 兜底：测试用的凭据条目（名字带测试端口）不许留下。
   cmdkey_ "/delete:lumen:http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
+  cmdkey_ "/delete:lumen-device:http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
   # 假家目录下可能留下的受保护 shell 目录：不删掉，下一轮的工作目录就清不干净。
   purge_dir "$WORK/home/AppData"
 }
@@ -83,11 +87,22 @@ reject() { case "$2" in *"$3"*) echo "FAIL $1——不应包含 [$3]，得到：
 # Git Bash 会把 /list 这类参数当成路径改写（变成 C:/Program Files/Git/list），调
 # cmdkey 必须关掉参数转换。
 cmdkey_() { MSYS2_ARG_CONV_EXCL='*' cmdkey "$@"; }
-cred_entries() { cmdkey_ /list 2>/dev/null | grep -a -c "127.0.0.1:$PORT" || true; }
+# 凭据口径分两家：用户令牌 lumen:<host>、设备令牌 lumen-device:<host>（注销保留的是后者）。
+user_cred_entries() { cmdkey_ /list 2>/dev/null | grep -a -c "lumen:http://127.0.0.1:$PORT" || true; }
+device_cred_entries() { cmdkey_ /list 2>/dev/null | grep -a -c "lumen-device:http://127.0.0.1:$PORT" || true; }
+# 开头先清自己条目的两类残留：上次失败的运行留下的设备令牌会让 watcher 捡起来直接用，
+# 对新起的服务端 401（自动 enroll 只在令牌缺失时触发，无效不会重注册）。
+cmdkey_ "/delete:lumen:http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
+cmdkey_ "/delete:lumen-device:http://127.0.0.1:$PORT" >/dev/null 2>&1 || true
 # kill_edge 收掉无头浏览器的整棵进程树（按唯一的配置目录名匹配，只动本次起的）。
 kill_edge() {
   [ -n "${PROFILE_TAG:-}" ] || return 0
   powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.CommandLine -and \$_.CommandLine.Contains('$PROFILE_TAG') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >/dev/null 2>&1 || true
+}
+# 设备优先模式下注销不再停采集：壳拉起过的 watcher 会活到脚本结束，收尾按命令行
+# 精确收掉本工作目录的（exe 在 $NWORK 且带 watch 参数的 lumen.exe），不碰别的 watcher。
+kill_left_watchers() {
+  powershell -NoProfile -Command "Get-CimInstance Win32_Process | Where-Object { \$_.Name -eq 'lumen.exe' -and \$_.CommandLine -and \$_.CommandLine.Contains('$NWORK') -and \$_.CommandLine.Contains(' watch') } | ForEach-Object { Stop-Process -Id \$_.ProcessId -Force -ErrorAction SilentlyContinue }" >/dev/null 2>&1 || true
 }
 
 # ---- 1) 服务端：users 表空 → 预置的管理员就是 admin ----
@@ -97,6 +112,9 @@ LUMEN_SECRET=smoke LUMEN_DATA="$WORK/data" "$WORK/lumen-server.exe" -addr "127.0
   >> "$WORK/server.log" 2>&1 &
 SERVER_PID=$!
 BASE="http://127.0.0.1:$PORT"
+# 发行包里 exe 旁都有一份 defaults.json（本地包指本机、服务器包指团队地址）：壳的
+#「未登录也以设备态连服务器」整条链都建立在「已有配置地址」之上，模拟之。
+printf '{"serverURL":"%s"}' "$BASE" > "$WORK/defaults.json"
 for _ in $(seq 1 50); do curl -s -o /dev/null "$BASE/api/me" && break; sleep 0.2; done
 TOKEN=$(curl -s -X POST "$BASE/api/auth/password/login" -H 'Content-Type: application/json' \
   -d '{"username":"smoke","password":"smoke1234"}' | sed 's/.*"token":"\([^"]*\)".*/\1/')
@@ -159,12 +177,16 @@ MASKED=$(curl -s -D - -o /dev/null --resolve "$HOSTNAME_:127.0.0.1" "http://$HOS
 expect "掩蔽 404 带壳会话标记" "$MASKED" 'X-Lumen-Shell-Session: expired'
 echo "PASS 门卫（404 掩蔽 / Host 校验 / 入口换 Cookie）"
 
-# ---- 5) 页面：同一份 React 界面 + 壳标记；未登录 host 为空 ----
+# ---- 5) 页面：同一份 React 界面 + 壳标记；设备优先下未登录也显示配置的目标地址 ----
 PAGE=$(c "http://$HOSTNAME_/login")
 expect "页面带壳标记" "$PAGE" 'data-lumen-shell="1"'
-expect "未登录 data-lumen-host 为空" "$PAGE" 'data-lumen-host=""'
+expect "未登录 data-lumen-host 为配置的地址（设备优先）" "$PAGE" "data-lumen-host=\"$BASE\""
 expect "页面是 React 构建产物" "$PAGE" 'id="root"'
-[ "$(code "http://$HOSTNAME_/api/nope")" = "401" ] || { echo "FAIL 未登录的被代理接口应 401"; exit 1; }
+# 设备优先（console.go resolveProxyTarget）：未登录也有设备态，被代理请求带设备令牌
+# 到达服务端——/api/nope 上游没有这条路由，原样 404 透传（不再是壳的 not_logged_in 401）。
+NOPE=$(c -D - -o /dev/null "http://$HOSTNAME_/api/nope")
+expect "未登录的被代理接口带设备态到达上游（/api/nope 404）" "$NOPE" '404'
+reject "上游 404 不带壳会话标记" "$NOPE" 'X-Lumen-Shell-Session'
 echo "PASS 页面（壳标记 + 前端路由回退）"
 
 # ---- 6) 壳内登录：= lumen login（密码换 token → 系统凭据库 + server.json）----
@@ -182,7 +204,7 @@ expect "登录成功" "$LOGIN" '"ok":true'
 expect "地址归一化（补 scheme、去结尾斜杠）" "$LOGIN" "\"host\":\"$BASE\""
 reject "登录响应不回显 token" "$LOGIN" "$TOKEN"
 grep -q "$BASE" "$WORK/cfg/server.json" || { echo "FAIL server.json 没记下地址"; cat "$WORK/cfg/server.json"; exit 1; }
-[ "$(cred_entries)" -ge 1 ] || { echo "FAIL 凭据没进系统凭据库（壳内登录 = lumen login 的那条链断了）"; exit 1; }
+[ "$(user_cred_entries)" -ge 1 ] || { echo "FAIL 凭据没进系统凭据库（壳内登录 = lumen login 的那条链断了）"; exit 1; }
 # 登录成功后壳会自己拉起后台采集（cmd/lumen 的 ensureWatcher）：等它绑上单例锁。
 for _ in $(seq 1 100); do
   c "http://$HOSTNAME_/api/shell" | grep -q '"watchRunning":true' && break
@@ -239,21 +261,25 @@ post /api/ui-theme '{"theme":"dark"}' > /dev/null
 reject "切回深色后页面不再预挂 .light" "$(c "http://$HOSTNAME_/login")" 'class="light"'
 echo "PASS 本机端点（状态 / 对账装与卸 / hook 装与卸 / 主题预挂）"
 
-# ---- 9) 注销：先停登录时自动拉起的 watcher，再按序清凭据 → 401 ----
+# ---- 9) 注销：设备优先退出——吊销用户会话、清用户令牌；设备身份与采集保留 ----
 expect "后台采集在运行" "$("$WORK/lumen.exe" status 2>&1)" "watcher：运行中"
 OUT=$(post /api/shell/logout '{}')
-expect "注销会先停采集再成功" "$OUT" '"ok":true'
-for _ in $(seq 1 60); do
-  c "http://$HOSTNAME_/api/shell" | grep -q '"watchRunning":false' && break
+expect "注销成功（设备优先：不停采集）" "$OUT" '"ok":true'
+for _ in $(seq 1 30); do
+  c "http://$HOSTNAME_/api/shell" | grep -q '"loggedIn":false' && break
   sleep 0.5
 done
-expect "壳报告采集已停" "$(c "http://$HOSTNAME_/api/shell")" '"watchRunning":false'
-[ "$(code "http://$HOSTNAME_/api/me")" = "401" ] || { echo "FAIL 注销后代理接口应 401"; exit 1; }
+SHELL_AFTER=$(c "http://$HOSTNAME_/api/shell")
+expect "壳报告已退出登录" "$SHELL_AFTER" '"loggedIn":false'
+expect "设备身份保留且就绪" "$SHELL_AFTER" '"deviceReady":true'
+expect "退出不断采：壳报告采集仍在运行" "$SHELL_AFTER" '"watchRunning":true'
+[ "$(code "http://$HOSTNAME_/api/me")" = "401" ] || { echo "FAIL 注销后用户态代理接口应 401"; exit 1; }
 expect "status 回到未登录" "$(c "http://$HOSTNAME_/api/status")" '"loggedIn":false'
 expect "lumen status 也说未登录" "$("$WORK/lumen.exe" status 2>&1)" "未登录"
-expect "lumen status 说采集已停" "$("$WORK/lumen.exe" status 2>&1)" "watcher：未运行"
-[ "$(cred_entries)" = "0" ] || { echo "FAIL 注销后系统凭据库里还有测试条目"; exit 1; }
-echo "PASS 注销（= lumen logout：先停真实 watcher，凭据清干净）"
+expect "退出不断采：watcher 还在运行" "$("$WORK/lumen.exe" status 2>&1)" "watcher：运行中"
+[ "$(user_cred_entries)" = "0" ] || { echo "FAIL 注销后系统凭据库里还有用户令牌条目"; exit 1; }
+[ "$(device_cred_entries)" -ge 1 ] || { echo "FAIL 设备优先注销后设备令牌应保留在凭据库"; exit 1; }
+echo "PASS 注销（设备优先：吊销用户会话、清用户令牌；设备身份与采集保留）"
 
 # ---- 10) 壳重启：换令牌也换主机名，上一轮的 Cookie / 令牌全部作废 ----
 kill "$UI_PID" 2>/dev/null || true; wait "$UI_PID" 2>/dev/null || true; UI_PID=""
@@ -320,7 +346,8 @@ if [ "${UI_BROWSER:-0}" = "1" ]; then
   echo "PASS 浏览器形态的界面 e2e（截图在 $NWORK/shots/attach）"
 fi
 
-# 界面 e2e 里也登录过：全程走完系统凭据库里不该留下任何测试条目。
-[ "$(cred_entries)" = "0" ] || { echo "FAIL 全程走完系统凭据库里还有测试条目"; exit 1; }
+# 界面 e2e 里也登录过：全程走完不该留下任何**用户**令牌条目（设备令牌由设备优先
+# 注销保留，退出钩子删）。
+[ "$(user_cred_entries)" = "0" ] || { echo "FAIL 全程走完系统凭据库里还有用户令牌条目"; exit 1; }
 
 echo ok
