@@ -207,8 +207,8 @@ func downloadFile(ctx context.Context, a Asset, dstPath string) error {
 		}
 	}
 	routes = append(routes, downloadRoute{url: a.URL})
-	if mirror == "" && strings.TrimSpace(a.API) != "" {
-		routes = append(routes, downloadRoute{url: strings.TrimSpace(a.API), api: true})
+	if apiURL := strings.TrimSpace(a.API); apiURL != "" && apiURL != a.URL {
+		routes = append(routes, downloadRoute{url: apiURL, api: true})
 	}
 
 	client := fileClient()
@@ -321,6 +321,7 @@ func fetchOnce(ctx context.Context, client *http.Client, rawURL string, a Asset,
 	for restarted := false; ; {
 		err, restart := fetchAttempt(ctx, client, rawURL, fileName, a, dstPath, mirror, have, restarted)
 		if restart {
+			_ = os.Remove(dstPath)
 			have = 0
 			restarted = true
 			continue

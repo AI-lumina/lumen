@@ -341,6 +341,48 @@ func TestDownloadHandles416ByRestartingWhole(t *testing.T) {
 			t.Fatalf("expected 0 HTTP calls for valid complete file, got %d", calls.Load())
 		}
 	})
+
+	t.Run("restart_removes_stale_file_before_retry", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			n := calls.Add(1)
+			switch n {
+			case 1:
+				if r.Header.Get("Range") == "" {
+					http.Error(w, "expected Range", http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(http.StatusRequestedRangeNotSatisfiable)
+			case 2:
+				if r.Header.Get("Range") != "" {
+					http.Error(w, "unexpected Range on restart", http.StatusBadRequest)
+					return
+				}
+				w.WriteHeader(http.StatusServiceUnavailable)
+			default:
+				http.Error(w, "unexpected call", http.StatusInternalServerError)
+			}
+		}))
+		defer srv.Close()
+
+		dst := filepath.Join(t.TempDir(), "stale-clean.zip")
+		if err := os.WriteFile(dst, []byte("stale-bytes"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		a := Asset{
+			Name:   "stale-clean.zip",
+			URL:    srv.URL + "/stale-clean.zip",
+			Size:   int64(len(payload)),
+			SHA256: wantHash,
+		}
+		err := fetchOnce(context.Background(), fileClient(), a.URL, a, dst, "")
+		if !Network(err) {
+			t.Fatalf("expected Network error after 503, got %v", err)
+		}
+		if _, statErr := os.Stat(dst); !errors.Is(statErr, os.ErrNotExist) {
+			t.Fatalf("stale file should be removed on restart, stat err = %v", statErr)
+		}
+	})
 }
 
 func TestDownloadStallTriggersRetry(t *testing.T) {
@@ -524,6 +566,61 @@ func TestDownloadMirrorFailureFallsBackToDirect(t *testing.T) {
 		mu.Lock()
 		accept := apiAccept
 		mu.Unlock()
+		if accept != "application/octet-stream" {
+			t.Fatalf("API Accept header = %q, want application/octet-stream", accept)
+		}
+	})
+
+	t.Run("mirror_and_direct_failure_falls_back_to_api_route", func(t *testing.T) {
+		var mu sync.Mutex
+		var hosts []string
+		var apiAccept string
+
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			hosts = append(hosts, r.Host)
+			mu.Unlock()
+
+			switch r.Host {
+			case "mirror.test":
+				w.WriteHeader(http.StatusNotFound)
+			case "github.com":
+				w.WriteHeader(http.StatusNotFound)
+			case "api.github.com":
+				mu.Lock()
+				apiAccept = r.Header.Get("Accept")
+				mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				_, _ = w.Write(payload)
+			default:
+				http.Error(w, "unexpected host "+r.Host, http.StatusNotFound)
+			}
+		}))
+		defer srv.Close()
+
+		ctx := WithMirror(WithProxy(context.Background(), srv.URL), "http://mirror.test")
+		dst := filepath.Join(t.TempDir(), "three-tier.zip")
+		a := Asset{
+			Name:   "three-tier.zip",
+			URL:    "http://github.com/AI-lumina/lumen/releases/download/v0.3.0/three-tier.zip",
+			API:    "http://api.github.com/repos/AI-lumina/lumen/releases/assets/42",
+			Size:   int64(len(payload)),
+			SHA256: wantHash,
+		}
+		if err := downloadFile(ctx, a, dst); err != nil {
+			t.Fatalf("downloadFile should fall back mirror -> direct -> API: %v", err)
+		}
+		got, err := os.ReadFile(dst)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("content mismatch: err=%v got=%q", err, string(got))
+		}
+		mu.Lock()
+		seen := append([]string(nil), hosts...)
+		accept := apiAccept
+		mu.Unlock()
+		if want := []string{"mirror.test", "github.com", "api.github.com"}; strings.Join(seen, ",") != strings.Join(want, ",") {
+			t.Fatalf("route order = %v, want %v", seen, want)
+		}
 		if accept != "application/octet-stream" {
 			t.Fatalf("API Accept header = %q, want application/octet-stream", accept)
 		}
