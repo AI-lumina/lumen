@@ -231,9 +231,9 @@ func RemoveOld(exe string) {
 }
 
 // RemoveStaleStage 清理缓存目录与 .lumen-update 中与当前 exe 内容相同的残留暂存文件。
+// 没有任何候选暂存文件时仅尝试删除空目录并直接返回，不计算 exe 的 SHA-256。
 func RemoveStaleStage(exe string) {
-	curHash := fileSHA256(exe)
-	if curHash == "" {
+	if strings.TrimSpace(exe) == "" {
 		return
 	}
 	dirs := []string{filepath.Join(filepath.Dir(exe), besideStageDir)}
@@ -241,22 +241,33 @@ func RemoveStaleStage(exe string) {
 		dirs = append(dirs, d)
 	}
 	base := filepath.Base(exe) + ".new"
+	var candidates []string
+	var existingDirs []string
 	for _, d := range dirs {
 		entries, err := os.ReadDir(d)
 		if err != nil {
 			continue
 		}
+		existingDirs = append(existingDirs, d)
 		for _, e := range entries {
 			if e.IsDir() {
 				continue
 			}
 			if e.Name() == base || strings.HasPrefix(e.Name(), base+"-") {
-				p := filepath.Join(d, e.Name())
+				candidates = append(candidates, filepath.Join(d, e.Name()))
+			}
+		}
+	}
+	if len(candidates) > 0 {
+		if curHash := fileSHA256(exe); curHash != "" {
+			for _, p := range candidates {
 				if fileSHA256(p) == curHash {
 					_ = os.Remove(p)
 				}
 			}
 		}
+	}
+	for _, d := range existingDirs {
 		_ = os.Remove(d)
 	}
 }

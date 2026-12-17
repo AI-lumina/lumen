@@ -75,28 +75,41 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 		return runBrowserConsole(ctx, opts)
 	}
 
-	// 先声明退出回调与托盘的并发安全句柄，让它们能在 ui.Start 之前注入 Opts：
-	// 1) QuitForUpdate 必须触发 quitting.Store(true) + app.Quit()，避免被 WindowClosing 拦截；
-	// 2) OnUpdateReady 在 tray 初始化完成前可能先触发，先记 pendingTip，待 tray 就绪后写入。
+	// 用显式生命周期状态机协调 ui 服务回调、Ctrl+C 信号与 Wails 事件循环：
+	// - started=false 时（app.Run 尚未进入事件循环）收到退出/托盘更新请求只记 pending，
+	//   待 ApplicationStarted 后统一兑现，防止在主循环就绪前调 app.Quit 或操作托盘；
+	// - stopped=true 时一切后续回调直接空操作；
+	// - quitOnce 确保 app.Quit 最多调用一次，避免退出瞬间重复调用或阻塞。
 	var (
 		uiMu        sync.Mutex
-		quitFn      func()
+		started     bool
+		stopped     bool
 		quitPending bool
-		trayRef     *application.SystemTray
 		pendingTip  string
+		quitFn      func()
+		trayRef     *application.SystemTray
+		quitting    atomic.Bool
+		quitOnce    sync.Once
 	)
-	if opts.QuitForUpdate == nil {
-		opts.QuitForUpdate = func() {
-			uiMu.Lock()
-			fn := quitFn
-			if fn == nil {
-				quitPending = true
-			}
+	requestQuit := func() {
+		uiMu.Lock()
+		if stopped {
 			uiMu.Unlock()
-			if fn != nil {
-				fn()
-			}
+			return
 		}
+		if !started {
+			quitPending = true
+			uiMu.Unlock()
+			return
+		}
+		fn := quitFn
+		uiMu.Unlock()
+		if fn != nil {
+			fn()
+		}
+	}
+	if opts.QuitForUpdate == nil {
+		opts.QuitForUpdate = requestQuit
 	}
 	if opts.OnUpdateReady == nil {
 		opts.OnUpdateReady = func(ver string) {
@@ -105,15 +118,24 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 				tip = fmt.Sprintf("lumen（新版本 v%s 已就绪）", v)
 			}
 			uiMu.Lock()
-			t := trayRef
-			if t == nil {
+			if stopped {
+				uiMu.Unlock()
+				return
+			}
+			if !started {
 				pendingTip = tip
 				uiMu.Unlock()
 				return
 			}
+			t := trayRef
 			uiMu.Unlock()
-			application.InvokeSync(func() {
-				t.SetTooltip(tip)
+			if t == nil {
+				return
+			}
+			application.InvokeAsync(func() {
+				if !quitting.Load() {
+					t.SetTooltip(tip)
+				}
 			})
 		}
 	}
@@ -151,14 +173,14 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 		URL:    url,
 	})
 	// 点击关闭按钮时隐藏到系统托盘，不退出进程；仅托盘「退出」、更新重启或 Ctrl+C 才真正退出。
-	var quitting atomic.Bool
 	quit := func() {
-		quitting.Store(true)
-		app.Quit()
+		quitOnce.Do(func() {
+			quitting.Store(true)
+			app.Quit()
+		})
 	}
 	uiMu.Lock()
 	quitFn = quit
-	shouldQuitBeforeRun := quitPending
 	uiMu.Unlock()
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		if quitting.Load() {
@@ -182,41 +204,77 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 
 	menu := app.NewMenu()
 	menu.Add("打开主窗口").OnClick(func(*application.Context) { showMain() })
-	menu.Add("退出").OnClick(func(*application.Context) { quit() })
+	menu.Add("退出").OnClick(func(*application.Context) { requestQuit() })
 
 	tray := app.SystemTray.New()
 	tray.SetIcon(uiTrayIcon)
-	uiMu.Lock()
-	initTip := "lumen"
-	if pendingTip != "" {
-		initTip = pendingTip
-	}
-	trayRef = tray
-	uiMu.Unlock()
-	tray.SetTooltip(initTip)
+	tray.SetTooltip("lumen")
 	tray.SetMenu(menu)
 	tray.OnClick(func() { showMain() })
+	uiMu.Lock()
+	trayRef = tray
+	uiMu.Unlock()
 
-	if shouldQuitBeforeRun {
+	app.Event.OnApplicationEvent(events.Common.ApplicationStarted, func(*application.ApplicationEvent) {
 		uiMu.Lock()
-		trayRef = nil
+		if stopped {
+			uiMu.Unlock()
+			return
+		}
+		if quitPending {
+			started = true
+			fn := quitFn
+			uiMu.Unlock()
+			if fn != nil {
+				fn()
+			}
+			return
+		}
+		started = true
+		tip := pendingTip
+		pendingTip = ""
+		t := trayRef
 		uiMu.Unlock()
+		if tip != "" && t != nil {
+			application.InvokeAsync(func() {
+				if !quitting.Load() {
+					t.SetTooltip(tip)
+				}
+			})
+		}
+	})
+
+	// 终端里跑时 Ctrl+C 也要能退出窗口进程；随函数退出关闭 appDone，避免协程泄漏。
+	appDone := make(chan struct{})
+	defer close(appDone)
+	go func() {
+		select {
+		case <-ctx.Done():
+			requestQuit()
+		case <-appDone:
+			return
+		}
+	}()
+
+	// 若进入 app.Run 前已收到退出请求（如启动瞬间 Ctrl+C 或触发重启），直接清理退出。
+	uiMu.Lock()
+	skipRun := quitPending
+	if skipRun {
+		stopped = true
+		trayRef = nil
+	}
+	uiMu.Unlock()
+	if skipRun {
 		cancel()
 		<-ui.Done()
 		ui.InstallUpdateOnQuit()
 		return nil
 	}
 
-	// 终端里跑时 Ctrl+C 也要能退出窗口进程（app.Quit 从别的 goroutine 调用
-	// 是 magpie 验证过的用法）。
-	go func() {
-		<-ctx.Done()
-		quit()
-	}()
-
 	err = app.Run()
-	// 窗口关了：停掉本机界面服务并等端口释放，再顺手替换已就绪的新版本。
+	// 窗口关了：标记停止并停掉本机界面服务、等端口释放，再顺手替换已就绪的新版本。
 	uiMu.Lock()
+	stopped = true
 	trayRef = nil
 	uiMu.Unlock()
 	cancel()

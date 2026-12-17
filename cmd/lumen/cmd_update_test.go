@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -95,9 +96,12 @@ func TestCmdUpdateAutoMirrorProxySettings(t *testing.T) {
 		t.Fatal("auto 未知参数应报错")
 	}
 
-	// mirror 设置、非法拒绝、off 清理
+	// mirror 设置、非法拒绝（包括 http://，持久化要求 https://）、off 清理
 	if err := cmdUpdate([]string{"mirror", "ftp://bad.example/"}); err == nil {
 		t.Fatal("mirror 非法协议应报错")
+	}
+	if err := cmdUpdate([]string{"mirror", "http://mirror.example.com/"}); err == nil {
+		t.Fatal("mirror 持久化应拒绝非 https:// 地址")
 	}
 	if err := cmdUpdate([]string{"mirror", "https://ghfast.top/"}); err != nil {
 		t.Fatalf("mirror 设置失败：%v", err)
@@ -413,12 +417,12 @@ func TestBuildUIRelaunchArgs(t *testing.T) {
 			want:        []string{"ui", "--detach-child"},
 		},
 		{
-			name:        "桌面形态保留非默认 addr",
+			name:        "桌面形态保留非默认 addr 与 no-open",
 			browser:     false,
 			noOpen:      true,
 			addr:        "127.0.0.1:18888",
 			defaultAddr: "127.0.0.1:0",
-			want:        []string{"ui", "--detach-child", "--addr", "127.0.0.1:18888"},
+			want:        []string{"ui", "--detach-child", "--addr", "127.0.0.1:18888", "--no-open"},
 		},
 		{
 			name:        "浏览器形态默认参数",
@@ -463,4 +467,115 @@ func TestRunBrowserConsoleShutdown(t *testing.T) {
 		t.Fatalf("runBrowserConsole 正常取消应返回 nil：%v", err)
 	}
 	<-ready
+}
+
+func TestCmdUpdateInheritsSettingsAndDirectProxy(t *testing.T) {
+	updateTestEnv(t)
+	saveUpdateHooks(t)
+
+	s, err := client.LoadSettings()
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Update = &client.UpdateSettings{
+		Mirror: "https://ghfast.top/",
+		Proxy:  "http://127.0.0.1:7890",
+	}
+	if err := s.Save(); err != nil {
+		t.Fatal(err)
+	}
+
+	var gotMirror, gotProxy string
+	currentVersionFn = func() string { return "0.2.0" }
+	updateLatestFn = func(ctx context.Context) (*update.Release, error) {
+		gotMirror = update.MirrorOfContext(ctx)
+		gotProxy = update.ProxyOfContext(ctx)
+		return &update.Release{Version: "0.3.0", URL: "https://github.com/AI-lumina/lumen/releases/tag/v0.3.0"}, nil
+	}
+
+	// 未传 flag 时应继承 settings.json 的 mirror 与 proxy
+	if err := cmdUpdate([]string{"check"}); err != nil {
+		t.Fatalf("check 继承 settings 失败：%v", err)
+	}
+	if gotMirror != "https://ghfast.top/" || gotProxy != "http://127.0.0.1:7890" {
+		t.Fatalf("继承结果不符：mirror=%q proxy=%q", gotMirror, gotProxy)
+	}
+
+	// --proxy direct 应覆盖 settings.json 中的代理，但保留 settings.json 的 mirror
+	if err := cmdUpdate([]string{"check", "--proxy", "direct"}); err != nil {
+		t.Fatalf("check --proxy direct 失败：%v", err)
+	}
+	if gotMirror != "https://ghfast.top/" || gotProxy != "direct" {
+		t.Fatalf("--proxy direct 结果不符：mirror=%q proxy=%q", gotMirror, gotProxy)
+	}
+}
+
+func TestCmdUpdateWatcherRestartFailureDoesNotRollback(t *testing.T) {
+	cases := []struct {
+		name     string
+		stopErr  error
+		startErr error
+		wantSeq  []string
+	}{
+		{
+			name:    "停旧 watcher 失败不回滚替换",
+			stopErr: errors.New("stop timeout"),
+			wantSeq: []string{"stage", "install", "stop"},
+		},
+		{
+			name:     "拉起新 watcher 失败不回滚替换",
+			startErr: errors.New("exec failed"),
+			wantSeq:  []string{"stage", "install", "stop", "start"},
+		},
+	}
+
+	for _, c := range cases {
+		t.Run(c.name, func(t *testing.T) {
+			dir := updateTestEnv(t)
+			saveUpdateHooks(t)
+
+			exePath := filepath.Join(dir, "lumen.exe")
+			if err := os.WriteFile(exePath, []byte("old"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+
+			var seq []string
+			currentVersionFn = func() string { return "0.2.0" }
+			updateExecutableFn = func() (string, error) { return exePath, nil }
+			updateLatestFn = func(context.Context) (*update.Release, error) {
+				return &update.Release{Version: "0.3.0"}, nil
+			}
+			updateStageFn = func(context.Context, *update.Release) (string, error) {
+				seq = append(seq, "stage")
+				return filepath.Join(dir, "lumen.exe.new"), nil
+			}
+			updateInstallFn = func(staged, exe string) (string, error) {
+				seq = append(seq, "install")
+				if err := os.WriteFile(exe, []byte("new-v0.3.0"), 0o755); err != nil {
+					return "", err
+				}
+				return exe + ".old", nil
+			}
+			updateWatcherRunningFn = func() bool { return true }
+			updateStopWatcherFn = func() error {
+				seq = append(seq, "stop")
+				return c.stopErr
+			}
+			updateStartWatcherFn = func(string) error {
+				seq = append(seq, "start")
+				return c.startErr
+			}
+
+			if err := cmdUpdate(nil); err != nil {
+				t.Fatalf("watcher 重启失败不应让已完成的更新报错：%v", err)
+			}
+			if !reflect.DeepEqual(seq, c.wantSeq) {
+				t.Fatalf("顺序 = %v，期望 %v", seq, c.wantSeq)
+			}
+			got, err := os.ReadFile(exePath)
+			if err != nil || string(got) != "new-v0.3.0" {
+				t.Fatalf("新版本不应被回滚：got=%q err=%v", got, err)
+			}
+		})
+	}
 }

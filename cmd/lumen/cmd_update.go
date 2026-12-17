@@ -6,10 +6,12 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
+	"os/signal"
 	"path/filepath"
 	"runtime"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"lumen/internal/client"
@@ -36,7 +38,7 @@ func startWatcherWithExe(exe string) error {
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	go func() { _ = cmd.Wait() }()
+	_ = cmd.Process.Release()
 	return nil
 }
 
@@ -162,7 +164,8 @@ func runUpdate(flags updateFlags) error {
 		return fmt.Errorf("读取配置失败：%w", err)
 	}
 
-	baseCtx := context.Background()
+	baseCtx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
 	// 代理优先取 CLI flag：--proxy off 表示不覆盖、按环境变量；--proxy direct 表示强制直连。
 	if flags.proxySet {
 		if flags.proxy != "off" {
@@ -226,15 +229,17 @@ func runUpdate(flags updateFlags) error {
 
 	tty := isTTY(os.Stdout)
 	var (
-		progMu    sync.Mutex
-		hadInline bool
-		lastPrint time.Time
-		lastStep  string
+		progMu        sync.Mutex
+		hadInline     bool
+		lastLineWidth int
+		lastPrint     time.Time
+		lastStep      string
 	)
 	finishInline := func() {
 		if hadInline {
 			fmt.Println()
 			hadInline = false
+			lastLineWidth = 0
 		}
 	}
 
@@ -257,16 +262,24 @@ func runUpdate(flags updateFlags) error {
 		}
 		lastPrint = now
 		doneMB := float64(done) / (1024 * 1024)
+		var line string
 		if total > 0 {
 			pct := float64(done) * 100 / float64(total)
 			if pct > 100 {
 				pct = 100
 			}
 			totalMB := float64(total) / (1024 * 1024)
-			fmt.Printf("\r正在下载 v%s：%.1f%%（%.2f / %.2f MB）", latestVer, pct, doneMB, totalMB)
+			line = fmt.Sprintf("正在下载 v%s：%.1f%%（%.2f / %.2f MB）", latestVer, pct, doneMB, totalMB)
 		} else {
-			fmt.Printf("\r正在下载 v%s：%.2f MB", latestVer, doneMB)
+			line = fmt.Sprintf("正在下载 v%s：%.2f MB", latestVer, doneMB)
 		}
+		w := termDisplayWidth(line)
+		pad := ""
+		if w < lastLineWidth {
+			pad = strings.Repeat(" ", lastLineWidth-w)
+		}
+		fmt.Printf("\r%s%s", line, pad)
+		lastLineWidth = w
 		hadInline = true
 	})
 	dlCtx = update.WithStep(dlCtx, func(step string) {
@@ -446,8 +459,8 @@ func cmdUpdateMirror(args []string) error {
 		return nil
 	}
 
-	if err := update.CheckMirror(val); err != nil {
-		return fmt.Errorf("镜像前缀无效（应为 http(s):// 地址，例如 https://ghfast.top/）：%q", update.RedactProxy(val))
+	if err := update.CheckMirrorURL(val); err != nil {
+		return fmt.Errorf("镜像前缀必须是完整的 https:// 地址（例如 https://ghfast.top/），收到 %q", update.RedactProxy(val))
 	}
 	if settings.Update == nil {
 		settings.Update = &client.UpdateSettings{}
@@ -511,4 +524,17 @@ func cmdUpdateProxy(args []string) error {
 		fmt.Printf("已设置更新代理：%s\n", update.RedactProxy(val))
 	}
 	return nil
+}
+
+// termDisplayWidth 估算终端列宽（ASCII 占 1 列，非 ASCII 占 2 列），用于 TTY 单行覆盖补空格防残影。
+func termDisplayWidth(s string) int {
+	w := 0
+	for _, r := range s {
+		if r < 128 {
+			w++
+		} else {
+			w += 2
+		}
+	}
+	return w
 }

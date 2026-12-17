@@ -352,6 +352,17 @@ func TestReplacedAndRemoveStaleStage(t *testing.T) {
 	if _, err := os.Stat(newerBeside); err != nil {
 		t.Fatalf("expected different-content staged file %s preserved, err=%v", newerBeside, err)
 	}
+
+	// 无候选文件时应尝试删除空目录且绝不计算 exe SHA-256
+	emptyBeside := filepath.Join(dir, "emptycase")
+	if err := os.MkdirAll(filepath.Join(emptyBeside, besideStageDir), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	missingExe := filepath.Join(emptyBeside, "lumen.exe") // 故意不存在，若先算 fileSHA256(exe) 会直接早退且不会删空目录
+	RemoveStaleStage(missingExe)
+	if _, err := os.Stat(filepath.Join(emptyBeside, besideStageDir)); !os.IsNotExist(err) {
+		t.Fatalf("expected empty beside stage dir removed without hashing exe")
+	}
 }
 
 func TestRemoveOldHandlesBlockedAndGlobMetaChars(t *testing.T) {

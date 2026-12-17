@@ -187,19 +187,17 @@ func cmdUi(args []string) error {
 
 // buildUIRelaunchArgs 构造更新重启时拉起新版客户端的命令行参数，保留当前启动形态与非默认标志。
 func buildUIRelaunchArgs(browser, noOpen bool, addr, defaultAddr string) []string {
+	var args []string
 	if browser {
-		args := []string{"ui", "--browser"}
-		if addr != "" && addr != defaultAddr {
-			args = append(args, "--addr", addr)
-		}
-		if noOpen {
-			args = append(args, "--no-open")
-		}
-		return args
+		args = []string{"ui", "--browser"}
+	} else {
+		args = []string{"ui", "--detach-child"}
 	}
-	args := []string{"ui", "--detach-child"}
 	if addr != "" && addr != defaultAddr {
 		args = append(args, "--addr", addr)
+	}
+	if noOpen {
+		args = append(args, "--no-open")
 	}
 	return args
 }
@@ -218,7 +216,10 @@ func runBrowserConsole(ctx context.Context, opts uiconsole.Opts) error {
 		return err
 	}
 	err := <-ui.Done()
-	ui.InstallUpdateOnQuit()
+	cancelRun()
+	if err == nil || errors.Is(err, context.Canceled) {
+		ui.InstallUpdateOnQuit()
+	}
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

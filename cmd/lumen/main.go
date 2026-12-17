@@ -52,13 +52,16 @@ var commands = map[string]func([]string) error{
 	"prune-codex": cmdPruneCodex,
 }
 
-func main() {
-	// 若由上一版本重启拉起，先报活并等待旧进程及其 WebView2 子进程彻底退出。
-	update.AwaitPredecessor()
+func cleanupUpdateArtifacts() {
 	if exe, err := update.Executable(); err == nil {
 		update.RemoveOld(exe)
 		update.RemoveStaleStage(exe)
 	}
+}
+
+func main() {
+	// 若由上一版本重启拉起，先报活并等待旧进程及其 WebView2 子进程彻底退出（无环境变量时零 I/O）。
+	update.AwaitPredecessor()
 
 	args := os.Args[1:]
 
@@ -76,6 +79,7 @@ func main() {
 	}
 
 	if len(args) == 0 {
+		cleanupUpdateArtifacts()
 		// 无参数（双击 exe）的入口按构建标签二选一：桌面窗口构建直接开壳，
 		// 浏览器构建走终端里的引导。
 		if err := runNoArgs(guidedHost); err != nil {
@@ -115,6 +119,10 @@ func main() {
 		fmt.Fprintln(os.Stderr, "                 检查或更新客户端；auto / mirror / proxy 管理自动更新与网络设置")
 		fmt.Fprintln(os.Stderr, "  logout         退出登录（吊销服务端会话，清除本机凭据与采集指纹）")
 		os.Exit(2)
+	}
+	switch args[0] {
+	case "ui", "watch", "update":
+		cleanupUpdateArtifacts()
 	}
 	if err := fn(args[1:]); err != nil {
 		fmt.Fprintln(os.Stderr, "lumen:", err)
