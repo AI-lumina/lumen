@@ -3,7 +3,9 @@ import {
   filterAdminDevices,
   formatDurationMs,
   groupDevicesByMember,
+  memberDisplayName,
   parseAdminTab,
+  unboundDevicesFrom,
 } from "../src/lib/devices";
 import type { AdminDeviceMember, AdminDeviceRow } from "../src/types";
 
@@ -90,4 +92,64 @@ test("parseAdminTab 解析合法 tab 并将缺省/非法值回退为 users", () 
   expect(parseAdminTab("devices")).toBe("devices");
   expect(parseAdminTab("acl")).toBe("acl");
   expect(parseAdminTab("window")).toBe("window");
+});
+
+test("memberDisplayName 对 null/undefined 返回未绑定，正常用户返回展示名", () => {
+  expect(memberDisplayName(null)).toBe("未绑定");
+  expect(memberDisplayName(undefined)).toBe("未绑定");
+  expect(memberDisplayName({ id: "u1", username: "alice", displayName: "Alice" })).toBe("Alice (@alice)");
+  expect(memberDisplayName({ id: "u1", username: "alice", displayName: "alice" })).toBe("@alice");
+  expect(memberDisplayName({ id: "u1", username: "alice", displayName: "" })).toBe("@alice");
+});
+
+test("filterAdminDevices 支持 bindFilter 及对 user: null 的 memberFilter 安全处理", () => {
+  const list: AdminDeviceRow[] = [
+    makeDevice({ id: "d1", online: true, bound: true, user: { id: "u1", username: "alice", displayName: "Alice" } }),
+    makeDevice({ id: "d2", online: false, bound: true, user: { id: "u2", username: "bob", displayName: "Bob" } }),
+    makeDevice({ id: "d3", online: true, bound: false, user: null }),
+    makeDevice({ id: "d4", online: false, bound: false, user: null }),
+  ];
+
+  // 默认 bindFilter = "all"
+  expect(filterAdminDevices(list, "all", "").map((d) => d.id)).toEqual(["d1", "d2", "d3", "d4"]);
+  expect(filterAdminDevices(list, "all", "", "all").map((d) => d.id)).toEqual(["d1", "d2", "d3", "d4"]);
+
+  // bindFilter = "bound" / "unbound"
+  expect(filterAdminDevices(list, "all", "", "bound").map((d) => d.id)).toEqual(["d1", "d2"]);
+  expect(filterAdminDevices(list, "all", "", "unbound").map((d) => d.id)).toEqual(["d3", "d4"]);
+  expect(filterAdminDevices(list, "online", "", "unbound").map((d) => d.id)).toEqual(["d3"]);
+  expect(filterAdminDevices(list, "offline", "", "unbound").map((d) => d.id)).toEqual(["d4"]);
+
+  // memberFilter 处理 user: null 不崩溃，且支持 __unbound__
+  expect(filterAdminDevices(list, "all", "u1").map((d) => d.id)).toEqual(["d1"]);
+  expect(filterAdminDevices(list, "all", "__unbound__").map((d) => d.id)).toEqual(["d3", "d4"]);
+  expect(filterAdminDevices(list, "online", "__unbound__").map((d) => d.id)).toEqual(["d3"]);
+  // 互斥筛选：memberFilter = __unbound__ 且 bindFilter = bound => 空
+  expect(filterAdminDevices(list, "all", "__unbound__", "bound").map((d) => d.id)).toEqual([]);
+});
+
+test("groupDevicesByMember 含 user: null 设备时不崩溃并安全跳过，unboundDevicesFrom 提取未绑定设备", () => {
+  const members: AdminDeviceMember[] = [
+    {
+      user: { id: "u1", username: "alice", displayName: "Alice" },
+      totalDevices: 1,
+      onlineDevices: 1,
+      online: true,
+      onlineMs: 2 * HOUR,
+      todayOnlineMs: HOUR,
+      lastSeenAt: 3000,
+    },
+  ];
+  const devices: AdminDeviceRow[] = [
+    makeDevice({ id: "d1", online: true, bound: true, user: members[0].user }),
+    makeDevice({ id: "d2", online: true, bound: false, user: null }),
+    makeDevice({ id: "d3", online: false, bound: false, user: null }),
+  ];
+
+  const groups = groupDevicesByMember(members, devices);
+  expect(groups.length).toBe(1);
+  expect(groups[0].member.user.id).toBe("u1");
+  expect(groups[0].devices.map((d) => d.id)).toEqual(["d1"]);
+
+  expect(unboundDevicesFrom(devices).map((d) => d.id)).toEqual(["d2", "d3"]);
 });

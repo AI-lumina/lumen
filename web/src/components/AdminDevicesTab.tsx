@@ -9,10 +9,13 @@ import { formatDateTime } from "../lib/format";
 import { AGENT_LABEL } from "../lib/shares";
 import {
   DEVICE_WINDOW_OPTIONS,
+  UNBOUND_MEMBER_FILTER,
   filterAdminDevices,
   formatDurationMs,
   groupDevicesByMember,
   memberDisplayName,
+  unboundDevicesFrom,
+  type DeviceBindFilter,
   type DeviceStatusFilter,
 } from "../lib/devices";
 import type {
@@ -53,9 +56,11 @@ function formatShortDateTime(ms: number): string {
 export default function AdminDevicesTab() {
   const [days, setDays] = useState<number>(7);
   const [statusFilter, setStatusFilter] = useState<DeviceStatusFilter>("all");
+  const [bindFilter, setBindFilter] = useState<DeviceBindFilter>("all");
   const [memberFilter, setMemberFilter] = useState<string>("");
   const [viewMode, setViewMode] = useState<ViewMode>("devices");
   const [expandedId, setExpandedId] = useState<string | null>(null);
+  const [unboundSectionOpen, setUnboundSectionOpen] = useState<boolean>(true);
 
   const q = useQuery({
     queryKey: ["admin-devices", days],
@@ -69,8 +74,8 @@ export default function AdminDevicesTab() {
   const windowLabel = days === 1 ? "今日" : `近 ${days} 天`;
 
   const filteredDevices = useMemo(
-    () => filterAdminDevices(data?.devices ?? [], statusFilter, memberFilter),
-    [data?.devices, statusFilter, memberFilter],
+    () => filterAdminDevices(data?.devices ?? [], statusFilter, memberFilter, bindFilter),
+    [data?.devices, statusFilter, memberFilter, bindFilter],
   );
 
   const memberGroups = useMemo(
@@ -78,8 +83,34 @@ export default function AdminDevicesTab() {
     [data?.members, filteredDevices],
   );
 
+  const filteredUnboundDevices = useMemo(
+    () => unboundDevicesFrom(filteredDevices),
+    [filteredDevices],
+  );
+
   function toggleExpand(id: string) {
     setExpandedId((prev) => (prev === id ? null : id));
+  }
+
+  function handleBindFilterChange(next: DeviceBindFilter) {
+    setBindFilter(next);
+    if (next === "unbound") {
+      if (viewMode === "members") setViewMode("devices");
+      if (memberFilter && memberFilter !== UNBOUND_MEMBER_FILTER) {
+        setMemberFilter("");
+      }
+    } else if (next === "bound" && memberFilter === UNBOUND_MEMBER_FILTER) {
+      setMemberFilter("");
+    }
+  }
+
+  function handleMemberFilterChange(next: string) {
+    setMemberFilter(next);
+    if (next === UNBOUND_MEMBER_FILTER && bindFilter === "bound") {
+      setBindFilter("all");
+    } else if (next && next !== UNBOUND_MEMBER_FILTER && bindFilter === "unbound") {
+      setBindFilter("all");
+    }
   }
 
   if (q.isLoading && !data) {
@@ -97,6 +128,7 @@ export default function AdminDevicesTab() {
   if (!data) return null;
 
   const { summary } = data;
+  const unboundCount = summary.unboundDevices ?? unboundDevicesFrom(data.devices).length;
 
   return (
     <div className="space-y-4">
@@ -109,6 +141,14 @@ export default function AdminDevicesTab() {
               <span className="inline-block h-2 w-2 rounded-full bg-emerald-400" />
               <span className="text-emerald-400">{summary.onlineDevices}</span>
               <span className="text-sm font-normal text-zinc-500">/ {summary.totalDevices} 台</span>
+            </span>
+          }
+          sub={
+            <span>
+              在线 {summary.onlineDevices} · 离线 {summary.offlineDevices} ·{" "}
+              <span className={unboundCount > 0 ? "font-medium text-amber-400" : undefined}>
+                未绑定 {unboundCount}
+              </span>
             </span>
           }
         />
@@ -173,13 +213,38 @@ export default function AdminDevicesTab() {
           ))}
         </div>
 
+        <span className="hidden h-4 w-px bg-zinc-800 sm:inline-block" />
+
+        <div className="flex items-center gap-1" role="group" aria-label="绑定状态筛选">
+          {(
+            [
+              ["all", "全部"],
+              ["bound", "已绑定"],
+              ["unbound", "未绑定"],
+            ] as const
+          ).map(([val, label]) => (
+            <button
+              key={val}
+              type="button"
+              onClick={() => handleBindFilterChange(val)}
+              className={segCls(bindFilter === val)}
+            >
+              {label}
+              {val === "unbound" && unboundCount > 0 ? ` (${unboundCount})` : ""}
+            </button>
+          ))}
+        </div>
+
         <select
           aria-label="按成员筛选"
           value={memberFilter}
-          onChange={(e) => setMemberFilter(e.target.value)}
+          onChange={(e) => handleMemberFilterChange(e.target.value)}
           className={selectCls}
         >
           <option value="">全部成员（{data.members.length}）</option>
+          {unboundCount > 0 && (
+            <option value={UNBOUND_MEMBER_FILTER}>未绑定设备 ({unboundCount})</option>
+          )}
           {data.members.map((m) => (
             <option key={m.user.id} value={m.user.id}>
               {memberDisplayName(m.user)} · {m.online ? "在线" : "离线"} ({m.onlineDevices}/{m.totalDevices})
@@ -300,6 +365,50 @@ export default function AdminDevicesTab() {
               </div>
             </div>
           ))}
+
+          {filteredUnboundDevices.length > 0 && (
+            <div className="rounded-xl border border-zinc-800 bg-zinc-900/30 p-3">
+              <button
+                type="button"
+                onClick={() => setUnboundSectionOpen((prev) => !prev)}
+                className={`flex w-full flex-wrap items-center justify-between gap-2 text-left ${
+                  unboundSectionOpen ? "mb-2.5 border-b border-zinc-800/80 pb-2" : ""
+                }`}
+              >
+                <div className="flex items-center gap-2">
+                  <span className="w-3 shrink-0 text-xs text-zinc-500">
+                    {unboundSectionOpen ? "▾" : "▸"}
+                  </span>
+                  <span className="inline-flex items-center rounded border border-zinc-700 bg-zinc-800/60 px-1.5 py-0.5 text-xs font-medium text-zinc-300">
+                    未绑定设备
+                  </span>
+                  <span className="rounded border border-zinc-800 bg-zinc-900 px-1.5 py-0.5 text-[11px] text-zinc-400">
+                    在线 {filteredUnboundDevices.filter((d) => d.online).length}/
+                    {filteredUnboundDevices.length} 台
+                  </span>
+                </div>
+                <span className="text-xs text-zinc-500">
+                  尚未绑定成员账号 · 点击{unboundSectionOpen ? "收起" : "展开"}
+                </span>
+              </button>
+              {unboundSectionOpen && (
+                <div className="space-y-2">
+                  {filteredUnboundDevices.map((d) => (
+                    <DeviceMonitorRow
+                      key={d.id}
+                      device={d}
+                      serverNow={data.now}
+                      days={days}
+                      windowLabel={windowLabel}
+                      showOwner={false}
+                      expanded={expandedId === d.id}
+                      onToggle={() => toggleExpand(d.id)}
+                    />
+                  ))}
+                </div>
+              )}
+            </div>
+          )}
         </div>
       )}
 
@@ -318,7 +427,7 @@ function SummaryCard({
 }: {
   label: string;
   value: React.ReactNode;
-  sub?: string;
+  sub?: React.ReactNode;
 }) {
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 px-3.5 py-3">
@@ -372,9 +481,14 @@ function DeviceMonitorRow({
               {device.online ? "在线" : "离线"}
             </span>
             <span className="truncate text-sm font-medium text-zinc-100">{device.name}</span>
-            {showOwner && (
-              <span className="text-xs text-sky-400">{memberDisplayName(device.user)}</span>
-            )}
+            {showOwner &&
+              (device.user ? (
+                <span className="text-xs text-sky-400">{memberDisplayName(device.user)}</span>
+              ) : (
+                <span className="inline-flex items-center rounded border border-zinc-700 bg-zinc-800/60 px-1.5 py-0.5 text-xs text-zinc-400">
+                  未绑定
+                </span>
+              ))}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
             <span>{device.platform}</span>

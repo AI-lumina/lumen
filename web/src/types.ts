@@ -882,6 +882,7 @@ export interface AdminDeviceSummary {
   totalDevices: number;
   onlineDevices: number;
   offlineDevices: number;
+  unboundDevices?: number;
   totalMembers: number;
   onlineMembers: number;
   totalOnlineMs: number;
@@ -899,7 +900,8 @@ export interface AdminDeviceMember {
 
 export interface AdminDeviceRow {
   id: string;
-  user: UserRef;
+  user: UserRef | null;
+  bound?: boolean;
   name: string;
   platform: string;
   version: string;

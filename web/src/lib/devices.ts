@@ -1,7 +1,10 @@
-import type { AdminDeviceMember, AdminDeviceRow } from "../types";
+import type { AdminDeviceMember, AdminDeviceRow, UserRef } from "../types";
 
 export type DeviceStatusFilter = "all" | "online" | "offline";
+export type DeviceBindFilter = "all" | "bound" | "unbound";
 export type AdminTab = "users" | "devices" | "acl" | "window";
+
+export const UNBOUND_MEMBER_FILTER = "__unbound__";
 
 export function parseAdminTab(raw: string | null | undefined): AdminTab {
   if (raw === "devices" || raw === "acl" || raw === "window") return raw;
@@ -25,7 +28,8 @@ export function formatDurationMs(ms: number): string {
   return `${hours} 小时 ${mins} 分`;
 }
 
-export function memberDisplayName(user: { username: string; displayName?: string }): string {
+export function memberDisplayName(user: UserRef | null | undefined): string {
+  if (!user) return "未绑定";
   const dn = (user.displayName ?? "").trim();
   return dn && dn !== user.username ? `${dn} (@${user.username})` : `@${user.username}`;
 }
@@ -33,12 +37,21 @@ export function memberDisplayName(user: { username: string; displayName?: string
 export function filterAdminDevices(
   devices: AdminDeviceRow[],
   status: DeviceStatusFilter,
-  userId: string,
+  memberFilter: string,
+  bindFilter: DeviceBindFilter = "all",
 ): AdminDeviceRow[] {
   return devices.filter((d) => {
     if (status === "online" && !d.online) return false;
     if (status === "offline" && d.online) return false;
-    if (userId && d.user.id !== userId) return false;
+    if (bindFilter === "bound" && d.user == null) return false;
+    if (bindFilter === "unbound" && d.user != null) return false;
+    if (memberFilter) {
+      if (memberFilter === UNBOUND_MEMBER_FILTER) {
+        if (d.user != null) return false;
+      } else if (d.user?.id !== memberFilter) {
+        return false;
+      }
+    }
     return true;
   });
 }
@@ -54,6 +67,7 @@ export function groupDevicesByMember(
 ): MemberDeviceGroup[] {
   const byUser = new Map<string, AdminDeviceRow[]>();
   for (const d of filteredDevices) {
+    if (d.user == null) continue;
     const arr = byUser.get(d.user.id);
     if (arr) arr.push(d);
     else byUser.set(d.user.id, [d]);
@@ -66,4 +80,8 @@ export function groupDevicesByMember(
     }
   }
   return out;
+}
+
+export function unboundDevicesFrom(devices: AdminDeviceRow[]): AdminDeviceRow[] {
+  return devices.filter((d) => d.user == null);
 }
