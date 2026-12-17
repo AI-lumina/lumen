@@ -12,6 +12,7 @@ import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
 import { apiPost, ApiError, fetchMe } from "../api";
 import ConfirmButton from "./ConfirmButton";
+import UpdateBanner from "./UpdateBanner";
 import { inShell, SHELL_LOGOUT_PATH } from "../shell";
 import { appliedTheme, loadTheme, setTheme, type Theme } from "../theme";
 
@@ -134,6 +135,7 @@ export default function TopNav({ children }: { children?: ReactNode }) {
             {logoutErr}
           </span>
         )}
+        {inShell && <UpdateBanner />}
         <button
           type="button"
           onClick={toggleTheme}

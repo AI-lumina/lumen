@@ -10,7 +10,24 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, apiPost, ApiError } from "../api";
 import TopNav from "../components/TopNav";
 import ConfirmButton from "../components/ConfirmButton";
+import { ReleaseNotesMarkdown } from "../components/UpdateBanner";
 import { formatDateTime } from "../lib/format";
+import {
+  describeUpdateState,
+  downloadPercent,
+  fetchUpdate,
+  formatBytes,
+  formatSpeed,
+  formatStep,
+  formatVersionTag,
+  pollIntervalMs,
+  saveUpdateSettings,
+  triggerUpdateCheck,
+  triggerUpdateRestart,
+  UPDATE_QUERY_KEY,
+  type UpdateSettings,
+  type UpdateSnapshot,
+} from "../lib/update";
 import { inShell } from "../shell";
 
 // ─── 壳的本机端点的应答形状（与 internal/uiconsole 的 JSON 一一对应）──────────
@@ -139,6 +156,7 @@ export default function Local() {
     <div className="mx-auto max-w-4xl px-4 py-6">
       <TopNav />
       <StatusSection />
+      <UpdateSection />
       <SyncSection />
       <HooksSection />
     </div>
@@ -263,6 +281,496 @@ function StatusSection() {
           }
           sub="watcher 之上的加法来源；在下方逐个安装 / 卸载"
         />
+      </div>
+    </Card>
+  );
+}
+
+// ─── 版本与更新 ─────────────────────────────────────────────────────────────
+
+const UPDATE_EVERY_OPTIONS = [
+  { value: 30, label: "30 分钟" },
+  { value: 60, label: "1 小时" },
+  { value: 360, label: "6 小时" },
+  { value: 1440, label: "24 小时" },
+];
+
+function updateBadgeClass(u: UpdateSnapshot): string {
+  if (u.restarting || u.state === "ready" || u.state === "latest") {
+    return "border-emerald-800 bg-emerald-950/50 text-emerald-300";
+  }
+  if (u.state === "checking" || u.state === "downloading") {
+    return "border-sky-800 bg-sky-950/50 text-sky-300";
+  }
+  if (u.state === "found" || u.state === "available") {
+    return "border-amber-800 bg-amber-950/50 text-amber-300";
+  }
+  if (u.state === "blocked" || u.state === "error") {
+    return "border-red-800 bg-red-950/50 text-red-300";
+  }
+  return "border-zinc-700 bg-zinc-950/60 text-zinc-400";
+}
+
+function UpdateSection() {
+  const queryClient = useQueryClient();
+  const [actionErr, setActionErr] = useState<string | null>(null);
+  const [restartingLocal, setRestartingLocal] = useState(false);
+  const [restartStarted, setRestartStarted] = useState(false);
+  const [notesOpen, setNotesOpen] = useState(false);
+
+  // 更新设置折叠表单（脏标记保护，防止 60s 轮询覆盖用户正在输入的内容）
+  const [settingsOpen, setSettingsOpen] = useState(false);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [form, setForm] = useState<UpdateSettings>({
+    autoCheck: true,
+    autoDownload: true,
+    everyMinutes: 60,
+    mirror: "",
+    proxy: "",
+  });
+  const [settingsErr, setSettingsErr] = useState<string | null>(null);
+  const [settingsSaved, setSettingsSaved] = useState(false);
+
+  const q = useQuery({
+    queryKey: UPDATE_QUERY_KEY,
+    queryFn: fetchUpdate,
+    refetchInterval: (query) =>
+      pollIntervalMs(query.state.data?.state, query.state.data?.restarting || restartingLocal),
+    retry: false,
+  });
+
+  const u = q.data;
+
+  // 未编辑状态下，与服务端快照同步设置初值。
+  useEffect(() => {
+    if (!u || settingsDirty) return;
+    setForm({
+      autoCheck: u.settings.autoCheck,
+      autoDownload: u.settings.autoDownload,
+      everyMinutes: u.settings.everyMinutes,
+      mirror: u.settings.mirror,
+      proxy: u.settings.proxy,
+    });
+  }, [u, settingsDirty]);
+
+  const checkMut = useMutation({
+    mutationFn: (opts?: { download?: boolean; direct?: boolean }) => triggerUpdateCheck(opts),
+    onMutate: () => setActionErr(null),
+    onSuccess: (snap) => {
+      queryClient.setQueryData(UPDATE_QUERY_KEY, snap);
+      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+    },
+    onError: (e) => setActionErr(describe(e)),
+  });
+
+  const saveSettingsMut = useMutation({
+    mutationFn: (next: UpdateSettings) => saveUpdateSettings(next),
+    onMutate: () => {
+      setSettingsErr(null);
+      setSettingsSaved(false);
+    },
+    onSuccess: (snap) => {
+      queryClient.setQueryData(UPDATE_QUERY_KEY, snap);
+      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+      setForm({
+        autoCheck: snap.settings.autoCheck,
+        autoDownload: snap.settings.autoDownload,
+        everyMinutes: snap.settings.everyMinutes,
+        mirror: snap.settings.mirror,
+        proxy: snap.settings.proxy,
+      });
+      setSettingsDirty(false);
+      setSettingsSaved(true);
+    },
+    onError: (e) => setSettingsErr(describe(e)),
+  });
+
+  async function onRestart() {
+    setActionErr(null);
+    setRestartingLocal(true);
+    try {
+      await triggerUpdateRestart();
+      setRestartStarted(true);
+      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+    } catch (e) {
+      setRestartingLocal(false);
+      setActionErr(describe(e));
+      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+    }
+  }
+
+  function toggleSettings() {
+    setSettingsErr(null);
+    setSettingsSaved(false);
+    setSettingsOpen((prev) => {
+      const next = !prev;
+      if (next && u) {
+        setForm({
+          autoCheck: u.settings.autoCheck,
+          autoDownload: u.settings.autoDownload,
+          everyMinutes: u.settings.everyMinutes,
+          mirror: u.settings.mirror,
+          proxy: u.settings.proxy,
+        });
+        setSettingsDirty(false);
+      }
+      return next;
+    });
+  }
+
+  function updateFormField<K extends keyof UpdateSettings>(key: K, value: UpdateSettings[K]) {
+    setSettingsDirty(true);
+    setSettingsSaved(false);
+    setSettingsErr(null);
+    setForm((prev) => ({ ...prev, [key]: value }));
+  }
+
+  function onSubmitSettings(e: FormEvent) {
+    e.preventDefault();
+    saveSettingsMut.mutate({
+      autoCheck: form.autoCheck,
+      autoDownload: form.autoDownload,
+      everyMinutes: form.everyMinutes,
+      mirror: form.mirror.trim(),
+      proxy: form.proxy.trim(),
+    });
+  }
+
+  const isRestarting = restartingLocal || restartStarted || !!u?.restarting;
+  const checkDisabled =
+    checkMut.isPending ||
+    isRestarting ||
+    u?.state === "checking" ||
+    u?.state === "downloading";
+
+  const currentTag = formatVersionTag(u?.current);
+  const latestTag = formatVersionTag(u?.latest);
+  const pct = downloadPercent(u?.done, u?.total);
+  const stepText = formatStep(u?.step);
+  const speedText = formatSpeed(u?.speed);
+
+  return (
+    <Card
+      title="版本与更新"
+      actions={
+        <>
+          {u && (
+            <span className="font-mono text-xs text-zinc-400">
+              {currentTag || "未知"}
+              {u.commit ? ` (${u.commit})` : ""}
+            </span>
+          )}
+          {u && (
+            <span className={`rounded-full border px-2.5 py-0.5 text-xs ${updateBadgeClass(u)}`}>
+              {describeUpdateState(u)}
+            </span>
+          )}
+          <button
+            type="button"
+            className={btn}
+            disabled={checkDisabled}
+            onClick={() => checkMut.mutate(undefined)}
+          >
+            {u?.state === "checking" || checkMut.isPending ? "检查中…" : "检查更新"}
+          </button>
+        </>
+      }
+    >
+      <ErrorLine msg={actionErr ?? (q.isError ? describe(q.error) : null)} />
+
+      {/* 状态说明、最新版本与上次检查时间 */}
+      <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-zinc-300">
+        {u && (
+          <span>
+            {u.state === "ready" && u.replacedExternally
+              ? "磁盘程序已由外部更新，重启客户端即可生效。"
+              : u.state === "ready" && latestTag
+                ? `新版本 ${latestTag} 已下载并校验通过，重启客户端即可生效。`
+                : u.state === "found" && latestTag
+                  ? `发现新版本 ${latestTag}，点击下方按钮开始下载。`
+                  : u.state === "latest"
+                    ? "当前已是最新版本。"
+                    : u.state === "checking"
+                      ? "正在向 GitHub 查询最新版本…"
+                      : u.state === "downloading" && latestTag
+                        ? `正在下载新版本 ${latestTag}…`
+                        : u.state === "idle"
+                          ? "点击右上角「检查更新」查看是否有新版本。"
+                          : describeUpdateState(u)}
+          </span>
+        )}
+        {latestTag && latestTag !== currentTag && (
+          <span className="text-xs text-zinc-400">
+            最新版本：<span className="font-mono text-emerald-300">{latestTag}</span>
+          </span>
+        )}
+        <span className="text-xs text-zinc-500">
+          {u?.checkedAt ? `上次检查：${formatDateTime(u.checkedAt)}` : "尚未检查过更新"}
+        </span>
+      </div>
+
+      {/* available 原因说明（source / not-writable） */}
+      {u?.state === "available" && (
+        <div className="mt-3 rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2.5 text-xs leading-5 text-amber-300">
+          {u.stuck === "source" ? (
+            <div>
+              当前为源码构建版本（非正式发行包），无法自动替换更新。请前往 GitHub 发布页手动下载安装最新版本。
+            </div>
+          ) : u.stuck === "not-writable" ? (
+            <>
+              <div>当前程序所在目录没有写入权限，无法自动替换更新。</div>
+              {u.stuckDir && (
+                <div className="mt-1 break-all font-mono text-[11px] text-amber-300/90">
+                  目录：{u.stuckDir}
+                </div>
+              )}
+              <div className="mt-1">请将程序移至可写目录，或前往 GitHub 发布页手动下载覆盖。</div>
+            </>
+          ) : (
+            <div>当前环境暂不支持自动替换更新，请前往 GitHub 发布页手动下载最新版本。</div>
+          )}
+        </div>
+      )}
+
+      {/* blocked 详细原因（含 Smart App Control 提示） */}
+      {u?.state === "blocked" && (
+        <div className="mt-3 rounded-lg border border-red-900 bg-red-950/50 px-3 py-2.5 text-xs leading-5 text-red-300">
+          <div className="font-medium">
+            新版本{u.blocked?.version ? ` ${formatVersionTag(u.blocked.version)} ` : " "}启动被阻止，已保留当前版本
+          </div>
+          {(u.blocked?.error || u.error) && (
+            <div className="mt-1 break-words text-red-300/90">
+              原因：{u.blocked?.error || u.error}
+            </div>
+          )}
+          <div className="mt-1.5 text-zinc-300">
+            提示：在 Windows 上这通常与 <strong className="font-medium text-zinc-100">Smart App Control</strong>{" "}
+            或系统应用控制策略拦截未签名可执行文件有关。后台自动检查将不再重复下载该版本；如需升级，请前往 GitHub 发布页手动下载运行。
+          </div>
+        </div>
+      )}
+
+      {/* 下载中进度条 */}
+      {u?.state === "downloading" && (
+        <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+          <div className="flex items-center justify-between text-xs text-zinc-300">
+            <span>{stepText || "正在下载"}</span>
+            <span className="font-mono">{u.total > 0 ? `${pct}%` : "…"}</span>
+          </div>
+          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
+            <div
+              className="h-full rounded-full bg-emerald-400 transition-all duration-200"
+              style={{ width: `${u.total > 0 ? pct : 100}%` }}
+            />
+          </div>
+          <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+            <span>
+              {u.total > 0
+                ? `${formatBytes(u.done)} / ${formatBytes(u.total)}`
+                : u.done > 0
+                  ? formatBytes(u.done)
+                  : "准备中…"}
+            </span>
+            {speedText && <span className="font-mono">{speedText}</span>}
+          </div>
+        </div>
+      )}
+
+      {/* 错误提示与重试动作 */}
+      {u && u.state !== "blocked" && u.error && (
+        <div className="mt-3 rounded-md border border-red-900 bg-red-950/50 px-3 py-2.5 text-sm text-red-300">
+          <p className="break-words">{u.error}</p>
+          {(u.retry || u.mirror) && (
+            <div className="mt-2.5 flex flex-wrap items-center gap-2">
+              {u.retry && (
+                <button
+                  type="button"
+                  className={btn}
+                  disabled={checkMut.isPending}
+                  onClick={() => checkMut.mutate({ download: true })}
+                >
+                  重试
+                </button>
+              )}
+              {u.mirror && (
+                <button
+                  type="button"
+                  className={btn}
+                  disabled={checkMut.isPending}
+                  onClick={() => checkMut.mutate({ download: true, direct: true })}
+                >
+                  改直连 GitHub 重试
+                </button>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {/* 重启提示 */}
+      {restartStarted && (
+        <div className="mt-3 rounded-md border border-emerald-800 bg-emerald-950/40 px-3 py-2 text-sm text-emerald-300">
+          正在重启，请稍候…
+        </div>
+      )}
+
+      {/* 主行动按钮栏 */}
+      {u && (u.state === "ready" || u.state === "found" || u.url || u.notes) && (
+        <div className="mt-4 flex flex-wrap items-center gap-2">
+          {u.state === "ready" && (
+            <button
+              type="button"
+              disabled={isRestarting}
+              onClick={() => void onRestart()}
+              className="rounded-md border border-emerald-700 bg-emerald-950/60 px-3 py-1.5 text-sm font-medium text-emerald-300 transition-colors hover:border-emerald-400 disabled:opacity-50"
+            >
+              {isRestarting ? "正在重启，请稍候…" : "立即重启更新"}
+            </button>
+          )}
+          {u.state === "found" && (
+            <button
+              type="button"
+              className={btnPrimary}
+              disabled={checkMut.isPending || isRestarting}
+              onClick={() => checkMut.mutate({ download: true })}
+            >
+              {checkMut.isPending
+                ? "正在启动下载…"
+                : u.size > 0
+                  ? `下载更新（${formatBytes(u.size)}）`
+                  : "下载更新"}
+            </button>
+          )}
+          {u.url && (
+            <a
+              href={u.url}
+              target="_blank"
+              rel="noopener noreferrer"
+              className={btn}
+            >
+              GitHub 发布页 ↗
+            </a>
+          )}
+          {u.notes && (
+            <button
+              type="button"
+              className={btn}
+              onClick={() => setNotesOpen((v) => !v)}
+            >
+              {notesOpen ? "收起更新说明" : "查看更新说明"}
+            </button>
+          )}
+        </div>
+      )}
+
+      {/* 可展开/收起的更新说明 */}
+      {u?.notes && notesOpen && (
+        <div className="mt-3 max-h-80 overflow-y-auto rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+          <ReleaseNotesMarkdown notes={u.notes} />
+        </div>
+      )}
+
+      {/* 底部可折叠更新设置 */}
+      <div className="mt-5 border-t border-zinc-800/80 pt-3">
+        <button
+          type="button"
+          onClick={toggleSettings}
+          className="text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
+        >
+          {settingsOpen ? "▾ 收起更新设置" : "▸ 更新设置"}
+        </button>
+
+        {settingsOpen && (
+          <form onSubmit={onSubmitSettings} className="mt-3 space-y-3 rounded-lg border border-zinc-800 bg-zinc-950/50 p-4">
+            {settingsErr && (
+              <p className="rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-xs text-red-300">
+                {settingsErr}
+              </p>
+            )}
+            {settingsSaved && (
+              <p className="rounded-md border border-emerald-800 bg-emerald-950/40 px-3 py-2 text-xs text-emerald-300">
+                更新设置已保存
+              </p>
+            )}
+
+            <div className="flex flex-wrap gap-x-6 gap-y-2 text-sm text-zinc-300">
+              <label className="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.autoCheck}
+                  onChange={(e) => updateFormField("autoCheck", e.target.checked)}
+                  className="size-4 rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                />
+                <span>自动检查更新</span>
+              </label>
+              <label className="inline-flex cursor-pointer items-center gap-2">
+                <input
+                  type="checkbox"
+                  checked={form.autoDownload}
+                  onChange={(e) => updateFormField("autoDownload", e.target.checked)}
+                  className="size-4 rounded border-zinc-700 bg-zinc-950 accent-emerald-500"
+                />
+                <span>发现后自动下载</span>
+              </label>
+            </div>
+
+            <div className="grid grid-cols-1 gap-3 sm:grid-cols-3">
+              <div>
+                <label htmlFor="update-every" className="mb-1 block text-xs text-zinc-400">
+                  检查周期
+                </label>
+                <select
+                  id="update-every"
+                  value={form.everyMinutes}
+                  onChange={(e) => updateFormField("everyMinutes", Number(e.target.value))}
+                  className={inputCls}
+                >
+                  {UPDATE_EVERY_OPTIONS.map((opt) => (
+                    <option key={opt.value} value={opt.value}>
+                      {opt.label}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <div>
+                <label htmlFor="update-mirror" className="mb-1 block text-xs text-zinc-400">
+                  GitHub 镜像前缀
+                </label>
+                <input
+                  id="update-mirror"
+                  value={form.mirror}
+                  onChange={(e) => updateFormField("mirror", e.target.value)}
+                  placeholder="https://ghfast.top/"
+                  spellCheck={false}
+                  className={inputCls}
+                />
+              </div>
+              <div>
+                <label htmlFor="update-proxy" className="mb-1 block text-xs text-zinc-400">
+                  更新代理
+                </label>
+                <input
+                  id="update-proxy"
+                  value={form.proxy}
+                  onChange={(e) => updateFormField("proxy", e.target.value)}
+                  placeholder="http://127.0.0.1:7890 或 direct"
+                  spellCheck={false}
+                  className={inputCls}
+                />
+              </div>
+            </div>
+
+            <div className="flex items-center justify-end gap-2">
+              <button
+                type="submit"
+                className={btnPrimary}
+                disabled={saveSettingsMut.isPending}
+              >
+                {saveSettingsMut.isPending ? "保存中…" : "保存设置"}
+              </button>
+            </div>
+          </form>
+        )}
       </div>
     </Card>
   );
