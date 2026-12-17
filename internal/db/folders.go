@@ -41,3 +41,28 @@ func (d *DB) ListVisibleFolders(userID string) ([]FolderGroup, error) {
 	}
 	return out, rows.Err()
 }
+
+// ListDeviceFolders 设备态按工作目录分组列出本设备未归属会话（t.device_id = ? AND t.user_id IS NULL），
+// Mine 恒为 0。
+func (d *DB) ListDeviceFolders(deviceID string) ([]FolderGroup, error) {
+	rows, err := d.Query(`SELECT COALESCE(t.cwd,'') AS folder, COUNT(*),
+		COALESCE(SUM(t.total_tokens),0), COALESCE(MAX(t.updated_at),0)
+		FROM transcripts t
+		WHERE t.device_id = ? AND t.user_id IS NULL
+		GROUP BY COALESCE(t.cwd,'')
+		ORDER BY MAX(t.updated_at) DESC, folder ASC`, deviceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []FolderGroup{}
+	for rows.Next() {
+		var f FolderGroup
+		if err := rows.Scan(&f.Path, &f.Sessions, &f.Tokens, &f.LastActivity); err != nil {
+			return nil, err
+		}
+		f.Key = f.Path
+		out = append(out, f)
+	}
+	return out, rows.Err()
+}

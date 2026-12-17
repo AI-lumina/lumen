@@ -151,7 +151,6 @@ type unboundTranscriptRow struct {
 	ID                string
 	RepoID            sql.NullString
 	TranscriptID      string
-	Source            string
 	SHA256            string
 	Model             sql.NullString
 	CWD               sql.NullString
@@ -250,6 +249,9 @@ func (d *DB) BindDevice(userID, deviceTokenHash, legacySessionHash string) (*Bin
 			if _, err := tx.Exec(`UPDATE devices SET name=?, auto_sync_own=? WHERE id=?`, devName, devAutoSync, devID); err != nil {
 				return nil, err
 			}
+			if _, err := tx.Exec(`UPDATE transcripts SET device_id=? WHERE device_id=? AND user_id IS NOT NULL`, devID, oldID); err != nil {
+				return nil, err
+			}
 			if _, err := tx.Exec(`DELETE FROM devices WHERE id=?`, oldID); err != nil {
 				return nil, err
 			}
@@ -265,7 +267,7 @@ func (d *DB) BindDevice(userID, deviceTokenHash, legacySessionHash string) (*Bin
 	}
 
 	// 4. 将该设备未归属会话全部读入内存并关闭游标，再逐条认领或合并
-	rows, err := tx.Query(`SELECT id, repo_id, transcript_id, source, sha256, model, cwd,
+	rows, err := tx.Query(`SELECT id, repo_id, transcript_id, sha256, model, cwd,
 		blended_tokens, cost_usd, message_count, tool_count, user_msg_count,
 		files_changed, lines_added, lines_removed, input_tokens, cached_input_tokens,
 		output_tokens, reasoning_tokens, total_tokens, created_at, updated_at,
@@ -278,7 +280,7 @@ func (d *DB) BindDevice(userID, deviceTokenHash, legacySessionHash string) (*Bin
 	for rows.Next() {
 		var u unboundTranscriptRow
 		if err := rows.Scan(
-			&u.ID, &u.RepoID, &u.TranscriptID, &u.Source, &u.SHA256, &u.Model, &u.CWD,
+			&u.ID, &u.RepoID, &u.TranscriptID, &u.SHA256, &u.Model, &u.CWD,
 			&u.BlendedTokens, &u.CostUSD, &u.MessageCount, &u.ToolCount, &u.UserMsgCount,
 			&u.FilesChanged, &u.LinesAdded, &u.LinesRemoved, &u.InputTokens, &u.CachedInputTokens,
 			&u.OutputTokens, &u.ReasoningTokens, &u.TotalTokens, &u.CreatedAt, &u.UpdatedAt,

@@ -203,6 +203,9 @@ func TestListAdminDevicesAndUnionByMember(t *testing.T) {
 	if len(res.Devices) != 3 || res.Devices[0].ID != d1.ID || !res.Devices[0].Online {
 		t.Fatalf("devices order/online wrong: %+v", res.Devices)
 	}
+	if !res.Devices[0].Bound || res.Devices[0].User == nil || res.Devices[0].User.ID != alice.ID {
+		t.Fatalf("d1 bound/user wrong: %+v", res.Devices[0])
+	}
 	if res.Devices[0].CurrentOnlineMs != 4*h || res.Devices[0].TodayOnlineMs != 4*h || res.Devices[0].WindowOnlineMs != 6*h {
 		t.Fatalf("d1 metrics wrong: %+v", res.Devices[0])
 	}
@@ -264,5 +267,74 @@ func TestGetAdminDeviceOnlineCrossMidnight(t *testing.T) {
 
 	if _, err := d.GetAdminDeviceOnline("missing-dev", win, 50); err != ErrNotFound {
 		t.Fatalf("missing device err = %v, want ErrNotFound", err)
+	}
+}
+
+func TestListAdminDevicesIncludesUnboundOnlineDuration(t *testing.T) {
+	d := openShareTestDB(t)
+	alice := createShareUser(t, d, "alice")
+
+	now := time.Date(2026, 12, 15, 14, 0, 0, 0, time.Local)
+	nowMs := now.UnixMilli()
+	today0 := time.Date(2026, 12, 15, 0, 0, 0, 0, time.Local).UnixMilli()
+	h := int64(time.Hour / time.Millisecond)
+	m := int64(time.Minute / time.Millisecond)
+
+	boundDev, err := d.UpsertDevice(alice.ID, createSession(t, d, alice.ID), DeviceUpsert{
+		Name: "alice-pc", Platform: "windows/amd64", Version: "1.0", Agents: []string{"claude"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	unboundDev, _, err := d.EnrollDevice("key-online-unbound", "tok-online-unbound", "", DeviceUpsert{
+		Name: "kiosk-pc", Platform: "linux/amd64", Version: "1.0", Agents: []string{"codex"},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := d.Exec(`DELETE FROM device_online_sessions`); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`INSERT INTO device_online_sessions(device_id, started_at, last_seen_at) VALUES (?,?,?), (?,?,?)`,
+		boundDev.ID, today0+9*h, today0+10*h,
+		unboundDev.ID, today0+11*h, nowMs-m); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE devices SET last_seen_at=? WHERE id=?`, today0+10*h, boundDev.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Exec(`UPDATE devices SET last_seen_at=? WHERE id=?`, nowMs-m, unboundDev.ID); err != nil {
+		t.Fatal(err)
+	}
+
+	win := NewUsageWindow(7, now)
+	res, err := d.ListAdminDevices(win)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.Summary.TotalDevices != 2 || res.Summary.UnboundDevices != 1 || res.Summary.OnlineDevices != 1 || res.Summary.OfflineDevices != 1 {
+		t.Fatalf("summary mismatch: %+v", res.Summary)
+	}
+	if res.Summary.TotalMembers != 1 || res.Summary.OnlineMembers != 0 {
+		t.Fatalf("members summary mismatch: %+v", res.Summary)
+	}
+	// bound: 1h, unbound: 3h (11:00 ~ 14:00)
+	if res.Summary.TotalOnlineMs != 4*h {
+		t.Fatalf("TotalOnlineMs = %d, want %d", res.Summary.TotalOnlineMs, 4*h)
+	}
+	if len(res.Devices) != 2 || res.Devices[0].ID != unboundDev.ID || res.Devices[0].User != nil || res.Devices[0].Bound {
+		t.Fatalf("unbound row mismatch: %+v", res.Devices)
+	}
+	if res.Devices[1].ID != boundDev.ID || res.Devices[1].User == nil || !res.Devices[1].Bound {
+		t.Fatalf("bound row mismatch: %+v", res.Devices)
+	}
+
+	detail, err := d.GetAdminDeviceOnline(unboundDev.ID, win, 50)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if detail.Device.User != nil || detail.Device.Bound || detail.Device.WindowOnlineMs != 3*h {
+		t.Fatalf("unbound detail mismatch: %+v", detail.Device)
 	}
 }

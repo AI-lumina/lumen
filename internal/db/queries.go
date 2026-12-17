@@ -20,6 +20,7 @@ type TranscriptRow struct {
 	ID                string         `json:"id"`
 	RepoID            *string        `json:"repoId"`
 	UserID            string         `json:"-"`
+	DeviceID          string         `json:"-"`
 	TranscriptID      string         `json:"transcriptId"`
 	Source            string         `json:"source"`
 	Sha256            string         `json:"sha256"`
@@ -40,26 +41,32 @@ type TranscriptRow struct {
 	TotalTokens       int64          `json:"totalTokens"`
 	CreatedAt         int64          `json:"createdAt"`
 	UpdatedAt         int64          `json:"updatedAt"`
-	Username          string         `json:"username"`        // owner 用户名（JOIN 填充）
-	Tasks             []task.TaskRef `json:"tasks,omitempty"` // 仅 project 过滤的列表：在本项目里已挂到的任务（handleListTranscripts 填充）
+	Username          string         `json:"username"`             // owner 用户名（JOIN 填充，未绑定为空）
+	DeviceName        string         `json:"deviceName,omitempty"` // 所属设备名（LEFT JOIN devices 填充）
+	Tasks             []task.TaskRef `json:"tasks,omitempty"`      // 仅 project 过滤的列表：在本项目里已挂到的任务（handleListTranscripts 填充）
 }
 
-const transcriptCols = `t.id, t.repo_id, t.user_id, t.transcript_id, t.source, t.sha256,
+const transcriptCols = `t.id, t.repo_id, t.user_id, t.device_id, t.transcript_id, t.source, t.sha256,
 	t.model, t.cwd, t.blended_tokens, t.cost_usd, t.message_count, t.tool_count, t.user_msg_count,
 	t.files_changed, t.lines_added, t.lines_removed, t.input_tokens, t.cached_input_tokens,
 	t.output_tokens, t.reasoning_tokens, t.total_tokens, t.created_at, t.updated_at`
 
-// scanTranscriptRowWithUser 按 transcriptCols + u.username 的列序扫描一行。
+// scanTranscriptRowWithUser 按 transcriptCols + u.username + d.name 的列序扫描一行。
 func scanTranscriptRowWithUser(sc func(...any) error) (*TranscriptRow, error) {
 	tr := &TranscriptRow{}
-	err := sc(&tr.ID, &tr.RepoID, &tr.UserID, &tr.TranscriptID, &tr.Source, &tr.Sha256,
+	var userID, deviceID, username, deviceName sql.NullString
+	err := sc(&tr.ID, &tr.RepoID, &userID, &deviceID, &tr.TranscriptID, &tr.Source, &tr.Sha256,
 		&tr.Model, &tr.Cwd, &tr.BlendedTokens, &tr.CostUSD, &tr.MessageCount, &tr.ToolCount,
 		&tr.UserMsgCount, &tr.FilesChanged, &tr.LinesAdded, &tr.LinesRemoved,
 		&tr.InputTokens, &tr.CachedInputTokens, &tr.OutputTokens, &tr.ReasoningTokens,
-		&tr.TotalTokens, &tr.CreatedAt, &tr.UpdatedAt, &tr.Username)
+		&tr.TotalTokens, &tr.CreatedAt, &tr.UpdatedAt, &username, &deviceName)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	tr.UserID = userID.String
+	tr.DeviceID = deviceID.String
+	tr.Username = username.String
+	tr.DeviceName = deviceName.String
 	return tr, err
 }
 
@@ -89,9 +96,10 @@ func (d *DB) ListVisibleTranscripts(userID string, repoID, folder, projectID *st
 	if limit <= 0 {
 		limit = 20
 	}
-	q := `SELECT ` + transcriptCols + `, u.username
+	q := `SELECT ` + transcriptCols + `, u.username, d.name
 		FROM transcripts t
-		JOIN users u ON u.id = t.user_id
+		LEFT JOIN users u ON u.id = t.user_id
+		LEFT JOIN devices d ON d.id = t.device_id
 		WHERE ` + TranscriptCanSeeSQL
 	args := CanSeeArgs(userID)
 	if mine {
@@ -144,10 +152,71 @@ func (d *DB) ListVisibleTranscripts(userID string, repoID, folder, projectID *st
 // GetTranscriptForUser 按 CanSee 谓词取单条 transcript；不可见/不存在均返回 ErrNotFound。
 func (d *DB) GetTranscriptForUser(userID, rowID string) (*TranscriptRow, error) {
 	args := append([]any{rowID}, CanSeeArgs(userID)...)
-	row := d.QueryRow(`SELECT `+transcriptCols+`, u.username
+	row := d.QueryRow(`SELECT `+transcriptCols+`, u.username, d.name
 		FROM transcripts t
-		JOIN users u ON u.id = t.user_id
+		LEFT JOIN users u ON u.id = t.user_id
+		LEFT JOIN devices d ON d.id = t.device_id
 		WHERE t.id = ? AND `+TranscriptCanSeeSQL+` LIMIT 1`, args...)
+	return scanTranscriptRowWithUser(row.Scan)
+}
+
+// ListDeviceTranscripts 设备态只读会话列表：严格限定 t.device_id = ? AND t.user_id IS NULL，
+// 沿用 (created_at, id) DESC keyset 分页与 repoID/folder 过滤；Username 恒为空，DeviceName 由 devices 填充。
+func (d *DB) ListDeviceTranscripts(deviceID string, repoID, folder *string, cursor string, limit int) ([]TranscriptRow, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	q := `SELECT ` + transcriptCols + `, '' AS username, d.name
+		FROM transcripts t
+		LEFT JOIN devices d ON d.id = t.device_id
+		WHERE t.device_id = ? AND t.user_id IS NULL`
+	args := []any{deviceID}
+	if repoID != nil {
+		q += ` AND t.repo_id = ?`
+		args = append(args, *repoID)
+	}
+	if folder != nil {
+		if *folder == "" {
+			q += ` AND (t.cwd IS NULL OR t.cwd = '')`
+		} else {
+			q += ` AND t.cwd = ?`
+			args = append(args, *folder)
+		}
+	}
+	if cursor != "" {
+		ms, id, err := decodeTranscriptCursor(cursor)
+		if err != nil {
+			return nil, err
+		}
+		q += ` AND (t.created_at < ? OR (t.created_at = ? AND t.id < ?))`
+		args = append(args, ms, ms, id)
+	}
+	q += ` ORDER BY t.created_at DESC, t.id DESC LIMIT ?`
+	args = append(args, limit)
+
+	rows, err := d.Query(q, args...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []TranscriptRow{}
+	for rows.Next() {
+		tr, err := scanTranscriptRowWithUser(rows.Scan)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, *tr)
+	}
+	return out, rows.Err()
+}
+
+// GetTranscriptForDevice 设备态取单条 transcript：严格限定 t.device_id = ? AND t.user_id IS NULL，
+// 不可见或不存在均返回 ErrNotFound。
+func (d *DB) GetTranscriptForDevice(deviceID, rowID string) (*TranscriptRow, error) {
+	row := d.QueryRow(`SELECT `+transcriptCols+`, '' AS username, d.name
+		FROM transcripts t
+		LEFT JOIN devices d ON d.id = t.device_id
+		WHERE t.id = ? AND t.device_id = ? AND t.user_id IS NULL LIMIT 1`, rowID, deviceID)
 	return scanTranscriptRowWithUser(row.Scan)
 }
 
@@ -166,6 +235,28 @@ func (d *DB) ListVisibleRepos(userID string) ([]RepoRow, error) {
 		WHERE EXISTS (SELECT 1 FROM transcripts t
 			WHERE t.repo_id = r.id AND `+TranscriptCanSeeSQL+`)
 		ORDER BY r.last_activity DESC, r.created_at DESC`, CanSeeArgs(userID)...)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := []RepoRow{}
+	for rows.Next() {
+		var rp RepoRow
+		if err := rows.Scan(&rp.ID, &rp.Repo, &rp.LastActivity, &rp.CreatedAt); err != nil {
+			return nil, err
+		}
+		out = append(out, rp)
+	}
+	return out, rows.Err()
+}
+
+// ListDeviceRepos 列出存在至少一条该设备未归属 transcript（t.device_id = ? AND t.user_id IS NULL）的仓库。
+func (d *DB) ListDeviceRepos(deviceID string) ([]RepoRow, error) {
+	rows, err := d.Query(`SELECT r.id, r.repo, r.last_activity, r.created_at
+		FROM repos r
+		WHERE EXISTS (SELECT 1 FROM transcripts t
+			WHERE t.repo_id = r.id AND t.device_id = ? AND t.user_id IS NULL)
+		ORDER BY r.last_activity DESC, r.created_at DESC`, deviceID)
 	if err != nil {
 		return nil, err
 	}

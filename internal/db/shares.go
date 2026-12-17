@@ -360,9 +360,9 @@ type JobRow struct {
 // 错误映射建议（Task 4 的 writeDBErr）：设备不属于 owner → ErrNotAllowed（403）；
 // 条目不在清单 → ErrCatalogMismatch（409）。
 func (d *DB) CreatePrepareJob(ownerID, deviceID, shareID, kind, itemKey string) (string, string, error) {
-	var devOwner string
+	var devOwner sql.NullString
 	err := d.QueryRow(`SELECT user_id FROM devices WHERE id = ?`, deviceID).Scan(&devOwner)
-	if errors.Is(err, sql.ErrNoRows) || (err == nil && devOwner != ownerID) {
+	if errors.Is(err, sql.ErrNoRows) || (err == nil && (!devOwner.Valid || devOwner.String != ownerID)) {
 		return "", "", ErrNotAllowed
 	}
 	if err != nil {

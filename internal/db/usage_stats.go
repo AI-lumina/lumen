@@ -72,7 +72,8 @@ type UsageSession struct {
 	Source          string  `json:"source"`
 	Model           *string `json:"model"`
 	Cwd             *string `json:"cwd,omitempty"`
-	Username        string  `json:"username,omitempty"` // 管理范围才有
+	Username        string  `json:"username,omitempty"`   // 管理范围才有
+	DeviceName      string  `json:"deviceName,omitempty"` // 设备名（LEFT JOIN devices 填充）
 	CreatedAt       int64   `json:"createdAt"`
 	UpdatedAt       int64   `json:"updatedAt"`
 	MessageCount    int     `json:"messageCount"`
@@ -117,10 +118,16 @@ type UsageOverview struct {
 
 // UsageScope 是统计页选定的范围（设计 §5）。三个查询共用这一份判定，别处不得另写条件。
 type UsageScope struct {
-	Kind      string // me | team | project
+	Kind      string // me | team | project | device
 	ProjectID string // 仅 project
 	UserID    string // 调用者
-	Member    string // 按人筛选（仅 team | project）：只看这个成员的数字；空 = 范围内全部人。me 恒为本人
+	DeviceID  string // 仅 device
+	Member    string // 按人筛选（仅 team | project）：只看这个成员的数字；空 = 范围内全部人。me/device 恒不按人筛
+}
+
+// ResolveDeviceUsageScope 构造设备态统计范围：严格限定本设备未归属（user_id IS NULL）的会话。
+func ResolveDeviceUsageScope(deviceID string) *UsageScope {
+	return &UsageScope{Kind: "device", DeviceID: deviceID}
 }
 
 // ResolveUsageScope 判定调用者能不能选这个范围：
@@ -164,10 +171,10 @@ func (d *DB) ResolveUsageScope(userID, scope, projectID string) (*UsageScope, er
 	return nil, ErrNotFound
 }
 
-// WithMember 在管理范围上按人筛选：趋势、任务汇总、用法都只看这个成员。me 范围恒为本人，
-// 传入的 id 不认。
+// WithMember 在管理范围上按人筛选：趋势、任务汇总、用法都只看这个成员。me/device 范围
+// 不按人筛选，传入的 id 不认。
 func (s *UsageScope) WithMember(id string) *UsageScope {
-	if s.Kind != "me" {
+	if s.Kind != "me" && s.Kind != "device" {
 		s.Member = id
 	}
 	return s
@@ -189,6 +196,8 @@ func (s *UsageScope) sessionCond() (string, []any) {
 	switch s.Kind {
 	case "me":
 		return `t.user_id = ? AND ` + TranscriptCanSeeSQL, append([]any{s.UserID}, CanSeeArgs(s.UserID)...)
+	case "device":
+		return `t.device_id = ? AND t.user_id IS NULL`, []any{s.DeviceID}
 	case "project":
 		return s.byMember(projectFolderSQL, []any{s.ProjectID})
 	}
@@ -330,14 +339,14 @@ func (d *DB) usageSessionAggAndDist(cond string, args []any, w UsageWindow) (map
 	defer rows.Close()
 	out := map[string]*usageSessionAgg{}
 	for rows.Next() {
-		var user string
+		var user sql.NullString
 		var a usageSessionAgg
 		if err := rows.Scan(&user, &a.sessions, &a.prompts, &a.tools, &a.compacted,
 			&a.lengths[0], &a.lengths[1], &a.lengths[2], &a.lengths[3], &a.lengths[4],
 			&a.toolsPerPrompt[0], &a.toolsPerPrompt[1], &a.toolsPerPrompt[2], &a.toolsPerPrompt[3]); err != nil {
 			return nil, err
 		}
-		out[user] = &a
+		out[user.String] = &a
 	}
 	return out, rows.Err()
 }
@@ -370,6 +379,11 @@ func (d *DB) usageDailyStats(s *UsageScope, w UsageWindow, bs []usageTrendBucket
 			JOIN transcripts t ON t.id = da.transcript_id
 			WHERE da.day >= ? AND da.day <= ? AND da.user_id = ? AND ` + TranscriptCanSeeSQL
 		args = usageArgs([]any{fromDay, toDay, s.UserID}, CanSeeArgs(s.UserID)...)
+	case "device":
+		q = `SELECT da.day, da.user_id, da.transcript_id, da.is_active, da.work_ms
+			FROM transcript_daily_activity da
+			WHERE da.day >= ? AND da.day <= ? AND da.device_id = ? AND da.user_id = ''`
+		args = []any{fromDay, toDay, s.DeviceID}
 	case "project":
 		q = `SELECT da.day, da.user_id, da.transcript_id, da.is_active, da.work_ms
 			FROM transcript_daily_activity da
@@ -411,9 +425,9 @@ func (d *DB) usageDailyStats(s *UsageScope, w UsageWindow, bs []usageTrendBucket
 		}
 		if idx, ok := dayToBucket[day]; ok {
 			if isActive != 0 {
-				if subject != "" {
+				if subject != "" || s.Kind == "device" {
 					active[idx][day] = struct{}{}
-				} else {
+				} else if userID != "" {
 					active[idx][userID] = struct{}{}
 				}
 				seen[idx][tid] = struct{}{}
@@ -441,17 +455,17 @@ func (d *DB) usageDailyStats(s *UsageScope, w UsageWindow, bs []usageTrendBucket
 // UsageOverview 算一页的汇总（设计 §4）：成员行、任务汇总、趋势、两个直方图、两个榜单。
 // 全部现算，不缓存。按人筛选（UsageScope.Member）时，成员行以外的每一块都只看这个成员。
 func (d *DB) UsageOverview(s *UsageScope, w UsageWindow) (*UsageOverview, error) {
-	o := &UsageOverview{Scope: s.Kind, Days: w.Days, From: w.From, To: w.To}
+	scopeLabel := s.Kind
+	if s.Kind == "device" {
+		scopeLabel = "me"
+	}
+	o := &UsageOverview{Scope: scopeLabel, Days: w.Days, From: w.From, To: w.To}
 	cond, args := s.sessionCond()
 
 	// 成员表每行本来就是一个人的数字，不跟着按人筛选走：页面上筛选用的成员下拉还要靠它
 	// 列出全部成员。
 	all := *s
 	all.Member = ""
-	rows, err := d.usageMemberRows(&all)
-	if err != nil {
-		return nil, err
-	}
 	mcond, margs := all.sessionCond()
 	agg, err := d.usageSessionAggAndDist(mcond, margs, w)
 	if err != nil {
@@ -462,47 +476,62 @@ func (d *DB) UsageOverview(s *UsageScope, w UsageWindow) (*UsageOverview, error)
 	if err != nil {
 		return nil, err
 	}
-	tasks, err := d.usageMemberTasks(s, w)
-	if err != nil {
-		return nil, err
-	}
-	for i := range rows {
-		u := rows[i].User.ID
-		rows[i].ActiveDays = dayCount[u]
-		if a := agg[u]; a != nil {
-			rows[i].Sessions, rows[i].Prompts, rows[i].CompactedSessions = a.sessions, a.prompts, a.compacted
+	if s.Kind == "device" {
+		me := UsageMember{ActiveDays: dayCount[""]}
+		if a := agg[""]; a != nil {
+			me.Sessions, me.Prompts, me.CompactedSessions = a.sessions, a.prompts, a.compacted
 			if a.prompts > 0 {
-				rows[i].ToolsPerPrompt = float64Ptr(round1(float64(a.tools) / float64(a.prompts)))
+				me.ToolsPerPrompt = float64Ptr(round1(float64(a.tools) / float64(a.prompts)))
 			}
 		}
-		if t := tasks.done[u]; t != nil {
-			rows[i].TasksDone, rows[i].WithDue, rows[i].OnTime = t.n, t.due, t.onTime
-		}
-		rows[i].TasksCreated = tasks.created[u]
-		rows[i].TasksCollab = tasks.collab[u]
-	}
-	if s.Kind == "me" {
-		o.Me = &rows[0]
+		o.Me = &me
 	} else {
-		o.Team = &UsageMembers{Total: len(rows), Rows: rows}
-		for _, r := range rows {
-			if r.ActiveDays > 0 {
-				o.Team.Active++
-			}
+		rows, err := d.usageMemberRows(&all)
+		if err != nil {
+			return nil, err
 		}
-		// 查询按用户名排好了；稳定的降序排活跃天数，得到「活跃天数降序、用户名升序」。
-		sort.SliceStable(rows, func(i, j int) bool { return rows[i].ActiveDays > rows[j].ActiveDays })
+		tasks, err := d.usageMemberTasks(s, w)
+		if err != nil {
+			return nil, err
+		}
+		for i := range rows {
+			u := rows[i].User.ID
+			rows[i].ActiveDays = dayCount[u]
+			if a := agg[u]; a != nil {
+				rows[i].Sessions, rows[i].Prompts, rows[i].CompactedSessions = a.sessions, a.prompts, a.compacted
+				if a.prompts > 0 {
+					rows[i].ToolsPerPrompt = float64Ptr(round1(float64(a.tools) / float64(a.prompts)))
+				}
+			}
+			if t := tasks.done[u]; t != nil {
+				rows[i].TasksDone, rows[i].WithDue, rows[i].OnTime = t.n, t.due, t.onTime
+			}
+			rows[i].TasksCreated = tasks.created[u]
+			rows[i].TasksCollab = tasks.collab[u]
+		}
+		if s.Kind == "me" {
+			o.Me = &rows[0]
+		} else {
+			o.Team = &UsageMembers{Total: len(rows), Rows: rows}
+			for _, r := range rows {
+				if r.ActiveDays > 0 {
+					o.Team.Active++
+				}
+			}
+			// 查询按用户名排好了；稳定的降序排活跃天数，得到「活跃天数降序、用户名升序」。
+			sort.SliceStable(rows, func(i, j int) bool { return rows[i].ActiveDays > rows[j].ActiveDays })
+		}
+
+		ownedCond, ownedArgs := s.taskOwnedCond()
+		if o.Tasks, err = d.usageTaskSummary(ownedCond, ownedArgs, w); err != nil {
+			return nil, err
+		}
 	}
 
 	if err := d.fillTrendStartedSessions(&trend, bs, cond, args, w); err != nil {
 		return nil, err
 	}
 	o.Trend = trend
-
-	ownedCond, ownedArgs := s.taskOwnedCond()
-	if o.Tasks, err = d.usageTaskSummary(ownedCond, ownedArgs, w); err != nil {
-		return nil, err
-	}
 
 	// 两个直方图直接由 usageSessionAggAndDist 的单次表扫描结果汇总，不再额外扫表。
 	o.Lengths = make([]UsageBucket, len(usageLengthLabels))
@@ -752,22 +781,31 @@ var (
 	usageToolLabels   = []string{"0", "0–2", "2–10", ">10"}
 )
 
-const usageSessionCols = `t.id, t.transcript_id, t.source, t.model, t.cwd, u.username,
+const usageSessionCols = `t.id, t.transcript_id, t.source, t.model, t.cwd, u.username, d.name,
 	t.created_at, t.updated_at, t.message_count, t.tool_count, t.user_msg_count,
 	t.compaction_count, t.files_changed, t.lines_added, t.lines_removed`
 
 // usageTopSessions 取一个榜单的前 20 条：只列调用者看得到的会话。pickCond 是入榜条件，pickOrder
-// 是排序；可见性谓词排在全部条件之后，参数的先后与它一致。
+// 是排序；可见性谓词排在全部条件之后，参数的先后与它一致。设备态已通过 cond 严格隔离。
 func (d *DB) usageTopSessions(s *UsageScope, cond string, args []any, w UsageWindow, pickCond, pickOrder string) ([]UsageSession, error) {
+	if s.Kind == "device" {
+		q := `SELECT ` + usageSessionCols + ` FROM transcripts t
+			LEFT JOIN users u ON u.id = t.user_id
+			LEFT JOIN devices d ON d.id = t.device_id
+			WHERE ` + cond + ` AND t.created_at BETWEEN ? AND ? AND ` + pickCond + `
+			ORDER BY ` + pickOrder + ` LIMIT 20`
+		return d.usageSessionRows(q, usageArgs(args, w.From, w.To), s.Kind)
+	}
 	q := `SELECT ` + usageSessionCols + ` FROM transcripts t
-		JOIN users u ON u.id = t.user_id
+		LEFT JOIN users u ON u.id = t.user_id
+		LEFT JOIN devices d ON d.id = t.device_id
 		WHERE ` + cond + ` AND t.created_at BETWEEN ? AND ? AND ` + pickCond + `
 			AND ` + TranscriptCanSeeSQL + `
 		ORDER BY ` + pickOrder + ` LIMIT 20`
 	return d.usageSessionRows(q, usageArgs(usageArgs(args, w.From, w.To), CanSeeArgs(s.UserID)...), s.Kind)
 }
 
-// usageSessionRows 跑一条 usageSessionCols 形态的查询。me 范围不报归属人。
+// usageSessionRows 跑一条 usageSessionCols 形态的查询。me/device 范围不报归属人。
 func (d *DB) usageSessionRows(q string, args []any, scope string) ([]UsageSession, error) {
 	rows, err := d.Query(q, args...)
 	if err != nil {
@@ -780,7 +818,7 @@ func (d *DB) usageSessionRows(q string, args []any, scope string) ([]UsageSessio
 		if err != nil {
 			return nil, err
 		}
-		if scope == "me" {
+		if scope == "me" || scope == "device" {
 			s.Username = ""
 		}
 		out = append(out, *s)
@@ -790,8 +828,11 @@ func (d *DB) usageSessionRows(q string, args []any, scope string) ([]UsageSessio
 
 func scanUsageSession(sc func(...any) error) (*UsageSession, error) {
 	s := &UsageSession{}
-	err := sc(&s.ID, &s.TranscriptID, &s.Source, &s.Model, &s.Cwd, &s.Username,
+	var username, deviceName sql.NullString
+	err := sc(&s.ID, &s.TranscriptID, &s.Source, &s.Model, &s.Cwd, &username, &deviceName,
 		&s.CreatedAt, &s.UpdatedAt, &s.MessageCount, &s.ToolCount, &s.UserMsgCount,
 		&s.CompactionCount, &s.FilesChanged, &s.LinesAdded, &s.LinesRemoved)
+	s.Username = username.String
+	s.DeviceName = deviceName.String
 	return s, err
 }

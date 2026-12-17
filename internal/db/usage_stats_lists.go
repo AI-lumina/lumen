@@ -53,6 +53,23 @@ func usageSessionOrder(view string) string {
 // 报告其余有多少条（设计 §5「汇总全量、下钻受限」）。view 取 active / started / compacted；
 // userID 为空是范围内全部人；me 范围忽略 userID，恒为本人。
 func (d *DB) UsageSessions(s *UsageScope, w UsageWindow, userID, view string, limit, offset int) (*UsageSessionPage, error) {
+	if s.Kind == "device" {
+		cond, args := s.sessionCond()
+		where, args := usageSessionFilter(cond, args, "", view, w)
+		var total int64
+		if err := d.QueryRow(`SELECT COUNT(*) FROM transcripts t WHERE `+where, args...).Scan(&total); err != nil {
+			return nil, err
+		}
+		sessions, err := d.usageSessionRows(`SELECT `+usageSessionCols+` FROM transcripts t
+			LEFT JOIN users u ON u.id = t.user_id
+			LEFT JOIN devices d ON d.id = t.device_id
+			WHERE `+where+usageSessionOrder(view)+` LIMIT ? OFFSET ?`,
+			usageArgs(args, limit, offset), s.Kind)
+		if err != nil {
+			return nil, err
+		}
+		return &UsageSessionPage{Total: total, Hidden: 0, Sessions: sessions}, nil
+	}
 	if s.Kind == "me" {
 		userID = s.UserID
 	}
@@ -69,7 +86,8 @@ func (d *DB) UsageSessions(s *UsageScope, w UsageWindow, userID, view string, li
 	// 这一页只给看得到的：可见性谓词接在全部条件之后。
 	args = usageArgs(args, CanSeeArgs(s.UserID)...)
 	sessions, err := d.usageSessionRows(`SELECT `+usageSessionCols+` FROM transcripts t
-		JOIN users u ON u.id = t.user_id
+		LEFT JOIN users u ON u.id = t.user_id
+		LEFT JOIN devices d ON d.id = t.device_id
 		WHERE `+where+` AND `+TranscriptCanSeeSQL+usageSessionOrder(view)+` LIMIT ? OFFSET ?`,
 		usageArgs(args, limit, offset), s.Kind)
 	if err != nil {
@@ -80,7 +98,11 @@ func (d *DB) UsageSessions(s *UsageScope, w UsageWindow, userID, view string, li
 
 // UsageTasks 列出任务区的任务（设计 §4.5）。created 与 collab 必须带 userID——HTTP 层已校验。
 // 带 userID 时 done / reworked / stalled 限定处理人；me 范围忽略传入的 userID，恒为本人。
+// device 范围无任务概念，直接返回空列表。
 func (d *DB) UsageTasks(s *UsageScope, w UsageWindow, userID, filter string, idleDays, limit, offset int) (*UsageTaskPage, error) {
+	if s.Kind == "device" {
+		return &UsageTaskPage{Total: 0, Tasks: []UsageTask{}}, nil
+	}
 	if s.Kind == "me" {
 		userID = s.UserID
 	}

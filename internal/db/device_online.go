@@ -20,6 +20,7 @@ type AdminDeviceSummary struct {
 	TotalDevices   int   `json:"totalDevices"`
 	OnlineDevices  int   `json:"onlineDevices"`
 	OfflineDevices int   `json:"offlineDevices"`
+	UnboundDevices int   `json:"unboundDevices"`
 	TotalMembers   int   `json:"totalMembers"`
 	OnlineMembers  int   `json:"onlineMembers"`
 	TotalOnlineMs  int64 `json:"totalOnlineMs"`
@@ -36,19 +37,20 @@ type AdminDeviceMember struct {
 }
 
 type AdminDeviceRow struct {
-	ID                      string       `json:"id"`
-	User                    task.UserRef `json:"user"`
-	Name                    string       `json:"name"`
-	Platform                string       `json:"platform"`
-	Version                 string       `json:"version"`
-	Agents                  []string     `json:"agents"`
-	CreatedAt               int64        `json:"createdAt"`
-	LastSeenAt              int64        `json:"lastSeenAt"`
-	Online                  bool         `json:"online"`
-	CurrentSessionStartedAt *int64       `json:"currentSessionStartedAt"`
-	CurrentOnlineMs         int64        `json:"currentOnlineMs"`
-	TodayOnlineMs           int64        `json:"todayOnlineMs"`
-	WindowOnlineMs          int64        `json:"windowOnlineMs"`
+	ID                      string        `json:"id"`
+	User                    *task.UserRef `json:"user"`
+	Bound                   bool          `json:"bound"`
+	Name                    string        `json:"name"`
+	Platform                string        `json:"platform"`
+	Version                 string        `json:"version"`
+	Agents                  []string      `json:"agents"`
+	CreatedAt               int64         `json:"createdAt"`
+	LastSeenAt              int64         `json:"lastSeenAt"`
+	Online                  bool          `json:"online"`
+	CurrentSessionStartedAt *int64        `json:"currentSessionStartedAt"`
+	CurrentOnlineMs         int64         `json:"currentOnlineMs"`
+	TodayOnlineMs           int64         `json:"todayOnlineMs"`
+	WindowOnlineMs          int64         `json:"windowOnlineMs"`
 }
 
 type AdminDevicesOverview struct {
@@ -147,7 +149,7 @@ type onlineSpan struct {
 
 type adminDeviceRaw struct {
 	id         string
-	user       task.UserRef
+	user       *task.UserRef
 	name       string
 	platform   string
 	version    string
@@ -158,14 +160,22 @@ type adminDeviceRaw struct {
 
 func scanAdminDeviceRaw(sc func(...any) error) (*adminDeviceRaw, error) {
 	var r adminDeviceRaw
+	var uid, uname, udisplay sql.NullString
 	var agentsJSON string
-	err := sc(&r.id, &r.user.ID, &r.user.Username, &r.user.DisplayName,
+	err := sc(&r.id, &uid, &uname, &udisplay,
 		&r.name, &r.platform, &r.version, &agentsJSON, &r.lastSeenAt, &r.createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
 	if err != nil {
 		return nil, err
+	}
+	if uid.Valid && uid.String != "" {
+		r.user = &task.UserRef{
+			ID:          uid.String,
+			Username:    uname.String,
+			DisplayName: udisplay.String,
+		}
 	}
 	r.agents = []string{}
 	if err := json.Unmarshal([]byte(agentsJSON), &r.agents); err != nil {
@@ -270,6 +280,7 @@ func buildDeviceRow(
 	row := AdminDeviceRow{
 		ID:                      raw.id,
 		User:                    raw.user,
+		Bound:                   raw.user != nil,
 		Name:                    raw.name,
 		Platform:                raw.platform,
 		Version:                 raw.version,
@@ -293,7 +304,7 @@ func (d *DB) ListAdminDevices(win UsageWindow) (*AdminDevicesOverview, error) {
 
 	devRows, err := d.Query(`SELECT d.id, u.id, u.username, u.display_name,
 		d.name, d.platform, d.version, d.agents, d.last_seen_at, d.created_at
-		FROM devices d JOIN users u ON u.id = d.user_id`)
+		FROM devices d LEFT JOIN users u ON u.id = d.user_id`)
 	if err != nil {
 		return nil, err
 	}
@@ -358,9 +369,15 @@ func (d *DB) ListAdminDevices(win UsageWindow) (*AdminDevicesOverview, error) {
 			summary.OfflineDevices++
 		}
 
+		if raw.user == nil {
+			summary.UnboundDevices++
+			summary.TotalOnlineMs += row.WindowOnlineMs
+			continue
+		}
+
 		acc, ok := memberMap[raw.user.ID]
 		if !ok {
-			acc = &memberAcc{user: raw.user}
+			acc = &memberAcc{user: *raw.user}
 			memberMap[raw.user.ID] = acc
 		}
 		acc.totalDevices++
@@ -440,7 +457,7 @@ func (d *DB) GetAdminDeviceOnline(deviceID string, win UsageWindow, limit int) (
 
 	raw, err := scanAdminDeviceRaw(d.QueryRow(`SELECT d.id, u.id, u.username, u.display_name,
 		d.name, d.platform, d.version, d.agents, d.last_seen_at, d.created_at
-		FROM devices d JOIN users u ON u.id = d.user_id
+		FROM devices d LEFT JOIN users u ON u.id = d.user_id
 		WHERE d.id=?`, deviceID).Scan)
 	if err != nil {
 		return nil, err

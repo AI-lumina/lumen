@@ -34,7 +34,7 @@ type InstallStatusRow struct {
 // kind 是 URL 里的分享类型段：与分享行的 kind 不一致按不存在处理（404，
 // 不给猜类型留口子）。
 func (d *DB) CreateInstallJob(ownerID, deviceID, shareID, kind string) (string, int, error) {
-	var devOwner string
+	var devOwner sql.NullString
 	err := d.QueryRow(`SELECT user_id FROM devices WHERE id = ?`, deviceID).Scan(&devOwner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", 0, ErrNotFound
@@ -42,8 +42,8 @@ func (d *DB) CreateInstallJob(ownerID, deviceID, shareID, kind string) (string, 
 	if err != nil {
 		return "", 0, err
 	}
-	if devOwner != ownerID {
-		return "", 0, ErrNotFound // 别人的设备：不泄露存在性
+	if !devOwner.Valid || devOwner.String != ownerID {
+		return "", 0, ErrNotFound // 别人的或未绑定的设备：不泄露存在性
 	}
 	// 可见性走唯一谓词（铁律）：owner 视角看得到才允许装
 	rows, err := d.listShares(ownerID, shareID)
@@ -65,7 +65,7 @@ func (d *DB) CreateInstallJob(ownerID, deviceID, shareID, kind string) (string, 
 // kind 的用途同 CreateInstallJob：不一致按不存在（卸载不受可见性限制，
 // 但类型还是要对得上）。
 func (d *DB) CreateUninstallJob(ownerID, deviceID, shareID, kind string) (string, error) {
-	var devOwner string
+	var devOwner sql.NullString
 	err := d.QueryRow(`SELECT user_id FROM devices WHERE id = ?`, deviceID).Scan(&devOwner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return "", ErrNotFound
@@ -73,7 +73,7 @@ func (d *DB) CreateUninstallJob(ownerID, deviceID, shareID, kind string) (string
 	if err != nil {
 		return "", err
 	}
-	if devOwner != ownerID {
+	if !devOwner.Valid || devOwner.String != ownerID {
 		return "", ErrNotFound
 	}
 	var version int
