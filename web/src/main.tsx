@@ -3,6 +3,7 @@ import { createRoot } from "react-dom/client";
 import { QueryClient, QueryClientProvider } from "@tanstack/react-query";
 import { BrowserRouter, Route, Routes } from "react-router-dom";
 import List from "./pages/List";
+import SessionsLayout from "./components/SessionsLayout";
 import { LoginModalProvider } from "./components/LoginModal";
 import { loadTheme } from "./theme";
 import "./index.css";
@@ -49,7 +50,10 @@ createRoot(document.getElementById("root")!).render(
         <LoginModalProvider>
           <Suspense fallback={<RouteFallback />}>
             <Routes>
-              <Route path="/" element={<List />} />
+              <Route element={<SessionsLayout />}>
+                <Route path="/" element={<List />} />
+                <Route path="/t/:id" element={<Detail />} />
+              </Route>
               <Route path="/projects" element={<Projects />} />
               <Route path="/projects/:id" element={<Project />} />
               <Route path="/experts" element={<Experts />} />
@@ -58,7 +62,6 @@ createRoot(document.getElementById("root")!).render(
               <Route path="/stats" element={<Stats />} />
               <Route path="/admin" element={<Admin />} />
               <Route path="/shares" element={<Shares />} />
-              <Route path="/t/:id" element={<Detail />} />
               {/* 桌面壳里才有的「本机」页：服务器网页上打开只显示说明（入口也只在壳里给） */}
               <Route path="/local" element={<Local />} />
               <Route path="/login" element={<Login />} />

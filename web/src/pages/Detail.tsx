@@ -1,27 +1,26 @@
-// 会话详情：头部元信息 + MessageFlow 消息流 + 右侧 commits 侧栏。
+// 会话详情：承载在 SessionsLayout 右侧，头部元信息 + MessageFlow 消息流 + Commits 侧栏。
+// 加载完成后自动在左侧项目文件夹树中展开当前会话所属目录，方便随时切换同项目或跨项目会话。
 // 响应形态（read_handlers.go handleGetTranscript）：
 //   { ...TranscriptRow 平铺字段, transcript: UnifiedTranscript, commits: [...] }
 
 import { useQuery } from "@tanstack/react-query";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import type { ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
 import {
   api,
   ApiError,
-  fetchMeOptional,
   isLoginRequiredError,
   isServerNotConfiguredError,
 } from "../api";
 import type { TranscriptDetail, TranscriptTasks } from "../types";
 import MessageFlow from "../components/MessageFlow";
-import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
-import LinkTaskDialog from "../components/LinkTaskDialog";
 import PullDialog from "../components/PullDialog";
-import TopNav from "../components/TopNav";
 import LoginPrompt from "../components/LoginPrompt";
 import { useLoginModal } from "../components/LoginModal";
+import { useSessionsWorkspace } from "../components/SessionsLayout";
 import { inShell } from "../shell";
+import { folderName } from "../lib/folder";
 import { formatCost, formatDateTime, formatTokens, transcriptAuthorLabel } from "../lib/format";
 
 function HeaderMeta({ label, children }: { label: string; children: ReactNode }) {
@@ -36,12 +35,15 @@ function HeaderMeta({ label, children }: { label: string; children: ReactNode })
 export default function Detail() {
   const { id } = useParams<{ id: string }>();
   const { openLoginModal } = useLoginModal();
-  const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
-  const [linkOpen, setLinkOpen] = useState(false);
+  const {
+    loggedIn,
+    meName,
+    ensureFolderExpanded,
+    openShareDialog,
+    openLinkTaskDialog,
+  } = useSessionsWorkspace();
   const [pullOpen, setPullOpen] = useState(false);
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
-  const loggedIn = Boolean(meQ.data?.user);
-  const meName = meQ.data?.user.username ?? "";
+
   const q = useQuery({
     queryKey: ["transcript", id],
     queryFn: ({ signal }) => api<TranscriptDetail>(`/api/transcripts/${id}`, { signal }),
@@ -51,6 +53,7 @@ export default function Detail() {
     // 全站最重的查询（整条会话，可达数 MB）：比全局 staleTime 更宽，来回切页不重复拉取。
     staleTime: 60_000,
   });
+
   // 这条会话挂到了哪些任务。数据键与「关联任务」弹窗共用：弹窗里的改动会同步到这一行。
   const tasksQ = useQuery({
     queryKey: ["transcript-tasks", id],
@@ -59,48 +62,50 @@ export default function Detail() {
     retry: false,
   });
 
+  // 详情加载出来后，自动在左侧项目文件夹树中展开它所在的目录，让当前会话立即可见。
+  const loadedCwd = q.data ? (q.data.cwd ?? "") : null;
+  useEffect(() => {
+    if (loadedCwd !== null) {
+      ensureFolderExpanded(loadedCwd);
+    }
+  }, [loadedCwd, ensureFolderExpanded]);
+
   if (!id) return <p className="py-16 text-center text-sm text-zinc-500">缺少会话 id</p>;
   if (q.isLoading) return <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>;
   if (q.error) {
     if (isServerNotConfiguredError(q.error)) {
       return (
-        <div className="mx-auto max-w-6xl px-4 py-6">
-          <TopNav />
-          <div className="mx-auto my-8 max-w-md rounded-xl border border-zinc-800 bg-zinc-900/60 p-8 text-center">
-            <h2 className="text-base font-semibold text-zinc-100">尚未配置服务器地址</h2>
-            <p className="mt-2 text-sm leading-6 text-zinc-400">
-              尚未配置服务器地址，配置后即可开始采集并查看会话详情。
-            </p>
-            <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
-              {inShell && (
-                <Link
-                  to="/local"
-                  className="rounded-md border border-zinc-700 px-4 py-2 text-sm text-zinc-200 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-                >
-                  去本机配置
-                </Link>
-              )}
-              <button
-                type="button"
-                onClick={openLoginModal}
-                className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 transition-all hover:brightness-110"
+        <div className="mx-auto my-8 max-w-md rounded-xl border border-zinc-800 bg-zinc-900/60 p-8 text-center">
+          <h2 className="text-base font-semibold text-zinc-100">尚未配置服务器地址</h2>
+          <p className="mt-2 text-sm leading-6 text-zinc-400">
+            尚未配置服务器地址，配置后即可开始采集并查看会话详情。
+          </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+            {inShell && (
+              <Link
+                to="/local"
+                className="rounded-md border border-zinc-700 px-4 py-2 text-sm text-zinc-200 transition-colors hover:border-zinc-500 hover:text-zinc-100"
               >
-                直接登录
-              </button>
-            </div>
+                去本机配置
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={openLoginModal}
+              className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 transition-all hover:brightness-110"
+            >
+              直接登录
+            </button>
           </div>
         </div>
       );
     }
     if (isLoginRequiredError(q.error)) {
       return (
-        <div className="mx-auto max-w-6xl px-4 py-6">
-          <TopNav />
-          <LoginPrompt
-            title="登录后查看会话详情"
-            description="该会话需要登录账号后才能查看；登录后将自动绑定本机设备。"
-          />
-        </div>
+        <LoginPrompt
+          title="登录后查看会话详情"
+          description="该会话需要登录账号后才能查看；登录后将自动绑定本机设备。"
+        />
       );
     }
     const notFound = q.error instanceof ApiError && q.error.status === 404;
@@ -110,7 +115,7 @@ export default function Detail() {
           {notFound ? "会话不存在或无权查看" : `加载失败：${q.error.message}`}
         </p>
         <Link to="/" className="mt-3 inline-block text-xs text-sky-400 hover:underline">
-          ← 返回列表
+          ← 返回会话概览
         </Link>
       </div>
     );
@@ -118,12 +123,22 @@ export default function Detail() {
   const d = q.data;
   if (!d) return null;
   const git = d.transcript.git;
+  const cwd = d.cwd ?? "";
+  const sessionLabel = `${d.model ?? "未知模型"} · ${folderName(cwd)}`;
 
   return (
-    <div className="mx-auto max-w-6xl px-4 py-6">
-      <div className="mb-3">
-        <Link to="/" className="text-xs text-zinc-500 hover:text-zinc-300">
-          ← 返回列表
+    <div className="min-w-0">
+      <div className="mb-3 flex flex-wrap items-center gap-2 text-xs text-zinc-500">
+        <Link to="/" className="hover:text-zinc-300">
+          ← 会话概览
+        </Link>
+        <span>/</span>
+        <Link
+          to={`/?folder=${encodeURIComponent(cwd)}`}
+          className="truncate hover:text-zinc-300"
+          title={cwd || "未归类"}
+        >
+          📁 {folderName(cwd)}
         </Link>
       </div>
 
@@ -138,10 +153,16 @@ export default function Detail() {
                   ? "border-emerald-800 bg-emerald-950/60 text-emerald-300"
                   : d.source === "zcode"
                     ? "border-violet-800 bg-violet-950/60 text-violet-300"
-                    : "border-zinc-700 bg-zinc-800 text-zinc-400"
+                    : d.source === "antigravity"
+                      ? "border-amber-800 bg-amber-950/60 text-amber-300"
+                      : "border-zinc-700 bg-zinc-800 text-zinc-400"
             }`}
           >
-            {d.source === "zcode" ? "ZCode" : d.source}
+            {d.source === "zcode"
+              ? "ZCode"
+              : d.source === "antigravity"
+                ? "Antigravity"
+                : d.source}
           </span>
           <h1 className="text-base font-semibold text-zinc-100">
             {d.model ?? "未知模型"}
@@ -156,11 +177,11 @@ export default function Detail() {
             <button
               type="button"
               onClick={() =>
-                setShareTarget({
+                openShareDialog({
                   scope: "session",
                   transcriptId: d.id,
-                  folder: d.cwd ?? "",
-                  label: `${d.model ?? "未知模型"} · ${d.cwd ?? "未归类"}`,
+                  folder: cwd,
+                  label: sessionLabel,
                 })
               }
               title="分享这个会话（可只分享这一个，或整个文件夹）"
@@ -229,7 +250,7 @@ export default function Detail() {
             {meName !== "" && d.username === meName && (
               <button
                 type="button"
-                onClick={() => setLinkOpen(true)}
+                onClick={() => openLinkTaskDialog({ id: d.id, label: sessionLabel })}
                 title="把这条会话挂到任务上（或从任务上摘下来）"
                 className="ml-auto shrink-0 rounded-md border border-zinc-700 px-2 py-1 text-xs text-emerald-400 transition-colors hover:border-emerald-700 hover:text-emerald-300"
               >
@@ -240,12 +261,12 @@ export default function Detail() {
         )}
       </div>
 
-      {/* 消息流 + commits 侧栏 */}
-      <div className="mt-4 flex gap-6">
+      {/* 消息流 + commits 侧栏（超大屏左右分栏，中屏不挤压消息流） */}
+      <div className="mt-4 flex flex-col gap-5 xl:flex-row">
         <main className="min-w-0 flex-1">
           <MessageFlow key={d.id} messages={d.transcript.messages} />
         </main>
-        <aside className="hidden w-64 shrink-0 lg:block">
+        <aside className="w-full shrink-0 xl:w-60">
           <div className="sticky top-6 rounded-xl border border-zinc-800 bg-zinc-900/50 px-3 py-3">
             <p className="mb-2 text-[10px] uppercase tracking-wider text-zinc-600">
               Commits ({d.commits.length})
@@ -270,16 +291,6 @@ export default function Detail() {
         </aside>
       </div>
 
-      {shareTarget && (
-        <ShareDialog target={shareTarget} onClose={() => setShareTarget(null)} />
-      )}
-      {linkOpen && (
-        <LinkTaskDialog
-          transcriptId={d.id}
-          label={`${d.model ?? "未知模型"} · ${d.cwd ?? "未归类"}`}
-          onClose={() => setLinkOpen(false)}
-        />
-      )}
       {pullOpen && <PullDialog transcriptId={d.id} onClose={() => setPullOpen(false)} />}
     </div>
   );

@@ -50,6 +50,8 @@ export default function TopNav({ children }: { children?: ReactNode }) {
     setThemeState(next);
   }
 
+  // 会话页含列表（/）与详情（/t/:id），共用同一会话工作台布局。
+  const onSessions = location.pathname === "/" || location.pathname.startsWith("/t/");
   // /shares 页内按 ?tab= 区分「共享」与「设备」的选中态。
   const onShares = location.pathname === "/shares";
   const devicesActive = onShares && location.search.includes("tab=devices");
@@ -96,7 +98,7 @@ export default function TopNav({ children }: { children?: ReactNode }) {
           lumen
         </NavLink>
         <nav className="flex flex-wrap items-center gap-2">
-          <NavLink to="/" end className={({ isActive }) => itemCls(isActive)}>
+          <NavLink to="/" end className={() => itemCls(onSessions)}>
             会话
           </NavLink>
           <NavLink to="/projects" className={({ isActive }) => itemCls(isActive)}>
