@@ -29,6 +29,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"sync/atomic"
 
 	"lumen/internal/uiconsole"
@@ -74,6 +75,49 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 		return runBrowserConsole(ctx, opts)
 	}
 
+	// 先声明退出回调与托盘的并发安全句柄，让它们能在 ui.Start 之前注入 Opts：
+	// 1) QuitForUpdate 必须触发 quitting.Store(true) + app.Quit()，避免被 WindowClosing 拦截；
+	// 2) OnUpdateReady 在 tray 初始化完成前可能先触发，先记 pendingTip，待 tray 就绪后写入。
+	var (
+		uiMu        sync.Mutex
+		quitFn      func()
+		quitPending bool
+		trayRef     *application.SystemTray
+		pendingTip  string
+	)
+	if opts.QuitForUpdate == nil {
+		opts.QuitForUpdate = func() {
+			uiMu.Lock()
+			fn := quitFn
+			if fn == nil {
+				quitPending = true
+			}
+			uiMu.Unlock()
+			if fn != nil {
+				fn()
+			}
+		}
+	}
+	if opts.OnUpdateReady == nil {
+		opts.OnUpdateReady = func(ver string) {
+			tip := "lumen（新版本已就绪）"
+			if v := strings.TrimPrefix(strings.TrimSpace(ver), "v"); v != "" {
+				tip = fmt.Sprintf("lumen（新版本 v%s 已就绪）", v)
+			}
+			uiMu.Lock()
+			t := trayRef
+			if t == nil {
+				pendingTip = tip
+				uiMu.Unlock()
+				return
+			}
+			uiMu.Unlock()
+			application.InvokeSync(func() {
+				t.SetTooltip(tip)
+			})
+		}
+	}
+
 	// 先把本机界面服务拉起来：窗口的初始地址就是它的入口 URL（带一次性令牌）。
 	// 桌面窗口模式下 OnReady 用不上（没有浏览器要开）。
 	opts.OnReady = nil
@@ -106,12 +150,16 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 		Height: 820,
 		URL:    url,
 	})
-	// 点击关闭按钮时隐藏到系统托盘，不退出进程；仅托盘「退出」或 Ctrl+C 才真正退出。
+	// 点击关闭按钮时隐藏到系统托盘，不退出进程；仅托盘「退出」、更新重启或 Ctrl+C 才真正退出。
 	var quitting atomic.Bool
 	quit := func() {
 		quitting.Store(true)
 		app.Quit()
 	}
+	uiMu.Lock()
+	quitFn = quit
+	shouldQuitBeforeRun := quitPending
+	uiMu.Unlock()
 	win.RegisterHook(events.Common.WindowClosing, func(e *application.WindowEvent) {
 		if quitting.Load() {
 			return
@@ -138,9 +186,26 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 
 	tray := app.SystemTray.New()
 	tray.SetIcon(uiTrayIcon)
-	tray.SetTooltip("lumen")
+	uiMu.Lock()
+	initTip := "lumen"
+	if pendingTip != "" {
+		initTip = pendingTip
+	}
+	trayRef = tray
+	uiMu.Unlock()
+	tray.SetTooltip(initTip)
 	tray.SetMenu(menu)
 	tray.OnClick(func() { showMain() })
+
+	if shouldQuitBeforeRun {
+		uiMu.Lock()
+		trayRef = nil
+		uiMu.Unlock()
+		cancel()
+		<-ui.Done()
+		ui.InstallUpdateOnQuit()
+		return nil
+	}
 
 	// 终端里跑时 Ctrl+C 也要能退出窗口进程（app.Quit 从别的 goroutine 调用
 	// 是 magpie 验证过的用法）。
@@ -150,8 +215,12 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 	}()
 
 	err = app.Run()
-	// 窗口关了：停掉本机界面服务并等端口释放，再退出。
+	// 窗口关了：停掉本机界面服务并等端口释放，再顺手替换已就绪的新版本。
+	uiMu.Lock()
+	trayRef = nil
+	uiMu.Unlock()
 	cancel()
 	<-ui.Done()
+	ui.InstallUpdateOnQuit()
 	return err
 }

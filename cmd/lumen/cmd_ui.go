@@ -38,6 +38,8 @@ import (
 	"lumen/internal/library"
 	"lumen/internal/pull"
 	"lumen/internal/uiconsole"
+	"lumen/internal/update"
+	"lumen/internal/version"
 	"lumen/internal/watcher"
 )
 
@@ -48,7 +50,8 @@ const uiDefaultHostEnv = "LUMEN_UI_DEFAULT_HOST"
 
 func cmdUi(args []string) error {
 	fs := flag.NewFlagSet("ui", flag.ContinueOnError)
-	addr := fs.String("addr", envDefault("LUMEN_UI_ADDR", "127.0.0.1:0"), "监听地址（只允许回环地址；浏览器模式）")
+	defaultAddr := envDefault("LUMEN_UI_ADDR", "127.0.0.1:0")
+	addr := fs.String("addr", defaultAddr, "监听地址（只允许回环地址；浏览器模式）")
 	noOpen := fs.Bool("no-open", os.Getenv("LUMEN_UI_NO_OPEN") != "", "不自动打开浏览器（URL 仍打印；浏览器模式）")
 	browser := fs.Bool("browser", false, "强制浏览器模式（-tags wails 构建里绕过桌面窗口）")
 	detach := fs.Bool("detach", false, "后台分离启动：派生独立子进程后本终端立即释放（wails 构建默认建议）")
@@ -94,6 +97,7 @@ func cmdUi(args []string) error {
 		defer ledger.Close()
 	}
 
+	relaunchArgs := buildUIRelaunchArgs(*browser, *noOpen, *addr, defaultAddr)
 	opts := uiconsole.Opts{
 		Addr:         *addr,
 		UserHome:     home,
@@ -108,6 +112,11 @@ func cmdUi(args []string) error {
 		Me:           client.Me,
 		PullPreview:  pullDeps.Preview,
 		PullCodex:    pullDeps.Codex,
+		Version:      version.Version,
+		Commit:       version.Commit,
+		UpdateRelaunch: func(exePath, old string) error {
+			return update.RelaunchBinary(exePath, old, relaunchArgs)
+		},
 		// 壳内登录 / 注销：与 `lumen login` / `lumen logout` 同一组函数。
 		DefaultHost: func() string {
 			if v := strings.TrimSpace(os.Getenv(uiDefaultHostEnv)); v != "" {
@@ -144,7 +153,7 @@ func cmdUi(args []string) error {
 			return err
 		}
 		childArgs := []string{"ui", "--detach-child"}
-		if *addr != envDefault("LUMEN_UI_ADDR", "127.0.0.1:0") {
+		if *addr != defaultAddr {
 			childArgs = append(childArgs, "--addr", *addr)
 		}
 		if *noOpen {
@@ -176,11 +185,40 @@ func cmdUi(args []string) error {
 	return presentUI(ctx, opts, *browser, *detachChild)
 }
 
+// buildUIRelaunchArgs 构造更新重启时拉起新版客户端的命令行参数，保留当前启动形态与非默认标志。
+func buildUIRelaunchArgs(browser, noOpen bool, addr, defaultAddr string) []string {
+	if browser {
+		args := []string{"ui", "--browser"}
+		if addr != "" && addr != defaultAddr {
+			args = append(args, "--addr", addr)
+		}
+		if noOpen {
+			args = append(args, "--no-open")
+		}
+		return args
+	}
+	args := []string{"ui", "--detach-child"}
+	if addr != "" && addr != defaultAddr {
+		args = append(args, "--addr", addr)
+	}
+	return args
+}
+
 // runBrowserConsole 是浏览器模式的共同路径（默认构建的唯一形态、wails 构建
 // 的 --browser 降级口）：回环 + 随机令牌 + OnReady 钩子，阻塞到 ctx 取消
-// （Ctrl+C）。
+// （Ctrl+C）或更新重启请求取消；正常退出时顺手安装已就绪的新版本。
 func runBrowserConsole(ctx context.Context, opts uiconsole.Opts) error {
-	_, err := uiconsole.New(opts).Run(ctx)
+	runCtx, cancelRun := context.WithCancel(ctx)
+	defer cancelRun()
+	if opts.QuitForUpdate == nil {
+		opts.QuitForUpdate = cancelRun
+	}
+	ui := uiconsole.New(opts)
+	if _, err := ui.Start(runCtx); err != nil {
+		return err
+	}
+	err := <-ui.Done()
+	ui.InstallUpdateOnQuit()
 	if errors.Is(err, context.Canceled) {
 		return nil
 	}

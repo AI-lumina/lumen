@@ -13,7 +13,7 @@ import (
 )
 
 // presentUI 按构建标签二选一的呈现口；浏览器构建忽略 browser flag（本来就
-// 是浏览器）。
+// 是浏览器），退出顺手更新与更新重启退出均在 runBrowserConsole 中统一接入。
 func presentUI(ctx context.Context, opts uiconsole.Opts, _, _ bool) error {
 	return runBrowserConsole(ctx, opts)
 }

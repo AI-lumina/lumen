@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"lumen/internal/client"
+	"lumen/internal/update"
 	"lumen/internal/version"
 	"lumen/internal/watcher"
 )
@@ -47,10 +48,18 @@ var commands = map[string]func([]string) error{
 	"expert":      cmdExpert,
 	"sync":        cmdSync,
 	"ui":          cmdUi,
+	"update":      cmdUpdate,
 	"prune-codex": cmdPruneCodex,
 }
 
 func main() {
+	// 若由上一版本重启拉起，先报活并等待旧进程及其 WebView2 子进程彻底退出。
+	update.AwaitPredecessor()
+	if exe, err := update.Executable(); err == nil {
+		update.RemoveOld(exe)
+		update.RemoveStaleStage(exe)
+	}
+
 	args := os.Args[1:]
 
 	// 全局 --host：为无参数引导模式提供默认服务器地址
@@ -78,7 +87,7 @@ func main() {
 
 	fn, ok := commands[args[0]]
 	if !ok {
-		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|pull|allow|deny|share|library|hooks|sync|mcp|ui|prune-codex|logout>\n", args[0])
+		fmt.Fprintf(os.Stderr, "未知命令 %q\n\n用法：lumen <login|status|watch|install|upload|pull|allow|deny|share|library|hooks|sync|mcp|ui|update|prune-codex|logout>\n", args[0])
 		fmt.Fprintln(os.Stderr, "  login <host>   设备码登录（浏览器授权）")
 		fmt.Fprintln(os.Stderr, "  status         登录态 + watcher 运行状态")
 		fmt.Fprintln(os.Stderr, "  watch          启动会话采集循环 [--once|--backfill|--interval 10s|--quiet]")
@@ -102,6 +111,8 @@ func main() {
 		fmt.Fprintln(os.Stderr, "  ui             lumen 图形界面：登录与登录后的全部业务（默认构建=浏览器窗口；")
 		fmt.Fprintln(os.Stderr, "                 -tags wails 构建=桌面窗口+托盘，双击 exe 直接进；已登录时自动拉起后台采集）")
 		fmt.Fprintln(os.Stderr, "                 [--addr 127.0.0.1:0] [--no-open] [--browser] [--detach 后台分离启动]")
+		fmt.Fprintln(os.Stderr, "  update [check] [--mirror <前缀|off>] [--proxy <地址|direct|off>]")
+		fmt.Fprintln(os.Stderr, "                 检查或更新客户端；auto / mirror / proxy 管理自动更新与网络设置")
 		fmt.Fprintln(os.Stderr, "  logout         退出登录（吊销服务端会话，清除本机凭据与采集指纹）")
 		os.Exit(2)
 	}
