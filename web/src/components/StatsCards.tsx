@@ -4,7 +4,7 @@
 
 import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
-import { api } from "../api";
+import { api, isLoginRequiredError, isServerNotConfiguredError } from "../api";
 import { formatCost, formatTokens } from "../lib/format";
 
 // 与 internal/api/stats_handlers.go 的 wire 类型一一对应
@@ -137,6 +137,8 @@ export default function StatsCards({ folder }: { folder: string | null }) {
       if (folder !== null) qs.set("folder", folder);
       return api<StatsOverview>(`/api/stats/overview?${qs.toString()}`);
     },
+    retry: (count, err) =>
+      !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2,
   });
 
   if (q.isLoading) {

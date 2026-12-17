@@ -5,7 +5,7 @@ import type { ReactNode } from "react";
 import { Link } from "react-router-dom";
 import type { UsageSession } from "../../types";
 import { folderName } from "../../lib/folder";
-import { formatDateTime } from "../../lib/format";
+import { formatDateTime, transcriptAuthorLabel } from "../../lib/format";
 import SourceBadge from "../SourceBadge";
 
 export default function SessionRow({
@@ -24,7 +24,13 @@ export default function SessionRow({
     >
       <SourceBadge source={s.source} />
       <span className="min-w-0 flex-1 truncate text-zinc-200">{s.model ?? "未知模型"}</span>
-      {showUser && s.username && <span className="shrink-0 text-zinc-500">@{s.username}</span>}
+      {showUser && (s.username || s.deviceName) && (
+        <span className="shrink-0 text-zinc-500">
+          {s.username?.trim()
+            ? `@${s.username}`
+            : transcriptAuthorLabel(s.username, s.deviceName)}
+        </span>
+      )}
       <span className="hidden min-w-0 max-w-48 shrink-0 truncate text-zinc-600 md:inline" title={s.cwd ?? ""}>
         📁 {folderName(s.cwd ?? "")}
       </span>

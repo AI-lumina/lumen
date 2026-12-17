@@ -5,14 +5,23 @@
 import { Suspense, lazy, useEffect, useMemo, useRef, useState } from "react";
 import { useInfiniteQuery, useQuery } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, fetchMe } from "../api";
+import { api, fetchMeOptional, isLoginRequiredError, isServerNotConfiguredError } from "../api";
 import type { FolderGroup, RepoRow, TranscriptRow } from "../types";
-import { formatCost, formatDateTime, formatRelativeTime, formatTokens } from "../lib/format";
+import {
+  formatCost,
+  formatDateTime,
+  formatRelativeTime,
+  formatTokens,
+  transcriptAuthorLabel,
+} from "../lib/format";
 import { folderName } from "../lib/folder";
 import StatsCards from "../components/StatsCards";
 import TopNav from "../components/TopNav";
 import FolderSidebar from "../components/FolderSidebar";
 import SourceBadge from "../components/SourceBadge";
+import LoginPrompt from "../components/LoginPrompt";
+import { useLoginModal } from "../components/LoginModal";
+import { inShell } from "../shell";
 import type { ShareTarget } from "../components/ShareDialog";
 
 const ShareDialog = lazy(() => import("../components/ShareDialog"));
@@ -28,7 +37,7 @@ function DebouncedSearchInput({ onDebouncedChange }: { onDebouncedChange: (v: st
   return (
     <input
       type="search"
-      placeholder="搜索模型 / 用户 / 目录…"
+      placeholder="搜索模型 / 用户 / 设备 / 目录…"
       value={val}
       onChange={(e) => setVal(e.target.value)}
       className="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm outline-none focus:border-zinc-500"
@@ -51,10 +60,13 @@ export default function List() {
   const [searchResetKey, setSearchResetKey] = useState(0);
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [linkTarget, setLinkTarget] = useState<{ id: string; label: string } | null>(null);
+  const { openLoginModal } = useLoginModal();
   // 分享入口只对本人会话显示；wire 上没有 userId（Go json:"-"），按唯一的用户名判断。
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
   const meName = meQ.data?.user.username ?? "";
   const visibilitySince = meQ.data?.visibilitySince ?? null;
+  const shouldRetry = (count: number, err: Error) =>
+    !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2;
 
   function selectFolder(key: string | null) {
     setSearchParams(
@@ -71,6 +83,7 @@ export default function List() {
   const foldersQ = useQuery({
     queryKey: ["folders"],
     queryFn: ({ signal }) => api<{ folders: FolderGroup[] }>("/api/transcripts/folders", { signal }),
+    retry: shouldRetry,
   });
   const folders = useMemo(() => foldersQ.data?.folders ?? [], [foldersQ.data]);
   const totalSessions = useMemo(
@@ -89,6 +102,7 @@ export default function List() {
   const rq = useQuery({
     queryKey: ["repos"],
     queryFn: () => api<{ repos: RepoRow[] }>("/api/repos"),
+    retry: shouldRetry,
   });
 
   const tq = useInfiniteQuery({
@@ -102,6 +116,7 @@ export default function List() {
     },
     initialPageParam: "",
     getNextPageParam: (last) => last.nextCursor || undefined,
+    retry: shouldRetry,
   });
 
   // repoId → repo 名（列表行里只有 repoId）
@@ -124,6 +139,7 @@ export default function List() {
       return (
         (t.model ?? "").toLowerCase().includes(search) ||
         t.username.toLowerCase().includes(search) ||
+        (t.deviceName ?? "").toLowerCase().includes(search) ||
         name.toLowerCase().includes(search) ||
         cwd.toLowerCase().includes(search)
       );
@@ -149,6 +165,11 @@ export default function List() {
 
   const initialLoading = tq.isLoading;
   const loadError = tq.error;
+  const serverNotConfigured =
+    isServerNotConfiguredError(tq.error) || isServerNotConfiguredError(foldersQ.error);
+  const loginRequired =
+    !serverNotConfigured &&
+    (isLoginRequiredError(tq.error) || isLoginRequiredError(foldersQ.error));
   const repoFiltered = repo !== "";
   const searchFiltered = search !== "";
 
@@ -200,7 +221,7 @@ export default function List() {
           total={totalSessions}
           active={folder}
           loading={foldersQ.isLoading}
-          error={foldersQ.isError}
+          error={foldersQ.isError && !serverNotConfigured && !loginRequired}
           onSelect={selectFolder}
           onRetry={() => void foldersQ.refetch()}
         />
@@ -231,7 +252,7 @@ export default function List() {
                   {activeFolder.sessions} 会话
                 </span>
               )}
-              {activeFolder && activeFolder.mine > 0 && (
+              {meName !== "" && activeFolder && activeFolder.mine > 0 && (
                 <button
                   type="button"
                   onClick={() =>
@@ -260,12 +281,43 @@ export default function List() {
           )}
 
           {initialLoading && <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>}
-          {!initialLoading && loadError && (
+          {!initialLoading && serverNotConfigured && (
+            <div className="mx-auto my-8 max-w-md rounded-xl border border-zinc-800 bg-zinc-900/60 p-8 text-center">
+              <h2 className="text-base font-semibold text-zinc-100">尚未配置服务器地址</h2>
+              <p className="mt-2 text-sm leading-6 text-zinc-400">
+                尚未配置服务器地址，配置后即可开始采集并查看会话。
+              </p>
+              <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+                {inShell && (
+                  <Link
+                    to="/local"
+                    className="rounded-md border border-zinc-700 px-4 py-2 text-sm text-zinc-200 transition-colors hover:border-zinc-500 hover:text-zinc-100"
+                  >
+                    去本机配置
+                  </Link>
+                )}
+                <button
+                  type="button"
+                  onClick={openLoginModal}
+                  className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 transition-all hover:brightness-110"
+                >
+                  直接登录
+                </button>
+              </div>
+            </div>
+          )}
+          {!initialLoading && loginRequired && (
+            <LoginPrompt
+              title="登录后查看会话"
+              description="当前服务端需要登录账号后才能查看会话；登录后将自动绑定本机设备。"
+            />
+          )}
+          {!initialLoading && !serverNotConfigured && !loginRequired && loadError && (
             <p className="py-16 text-center text-sm text-red-400">
               加载失败：{loadError instanceof Error ? loadError.message : "未知错误"}
             </p>
           )}
-          {!initialLoading && !loadError && filtered.length === 0 && (
+          {!initialLoading && !serverNotConfigured && !loginRequired && !loadError && filtered.length === 0 && (
             <div className="rounded-xl border border-dashed border-zinc-800 py-16 text-center">
               <p className="text-sm text-zinc-400">{emptyTitle}</p>
               {repoFiltered || searchFiltered ? (
@@ -333,7 +385,11 @@ export default function List() {
                     <span>
                       {formatTokens(t.totalTokens)} tok · {formatCost(t.costUsd)}
                     </span>
-                    <span className="ml-auto">@{t.username}</span>
+                    <span className="ml-auto">
+                      {t.username.trim()
+                        ? `@${t.username}`
+                        : transcriptAuthorLabel(t.username, t.deviceName)}
+                    </span>
                   </div>
                 </Link>
                 {meName !== "" && t.username === meName && (

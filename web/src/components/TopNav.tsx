@@ -10,8 +10,9 @@ import { useEffect, useState } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, NavLink, useLocation, useNavigate } from "react-router-dom";
 import type { ReactNode } from "react";
-import { apiPost, ApiError, fetchMe } from "../api";
+import { apiPost, ApiError, fetchMeOptional } from "../api";
 import ConfirmButton from "./ConfirmButton";
+import { useLoginModal } from "./LoginModal";
 import UpdateBanner from "./UpdateBanner";
 import { inShell, SHELL_LOGOUT_PATH } from "../shell";
 import { appliedTheme, loadTheme, setTheme, type Theme } from "../theme";
@@ -29,7 +30,8 @@ const logoutConfirmCls =
   "rounded-md border border-red-700 bg-red-950/40 px-2.5 py-1.5 text-sm text-red-300 transition-colors hover:border-red-500";
 
 export default function TopNav({ children }: { children?: ReactNode }) {
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
+  const { openLoginModal, toast } = useLoginModal();
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const location = useLocation();
@@ -56,9 +58,8 @@ export default function TopNav({ children }: { children?: ReactNode }) {
   const adminClientsActive =
     onAdmin && new URLSearchParams(location.search).get("tab") === "devices";
 
-  // 退出登录：先停后台采集（壳内），再吊销会话 → 清空缓存（避免下一个用户看到
-  // 残留渲染）→ 回登录页。停止采集可能要一两秒（最多 20s 超时），期间按钮禁用并
-  // 就地显示进度；409 只会在停止失败时出现，把原因显示出来、不动任何东西。
+  // 退出登录：桌面壳内解绑设备并清除用户令牌（后台采集继续按设备运行），清空缓存后原地切回
+  // 未登录设备视角；服务器网页版仍吊销会话并跳回 /login。
   async function onLogout() {
     setLogoutErr(null);
     setLoggingOut(true);
@@ -70,103 +71,136 @@ export default function TopNav({ children }: { children?: ReactNode }) {
         setLoggingOut(false);
         return;
       }
-      // 会话已失效（401 会跳登录页）也继续清理本地状态
+      // 会话已失效也继续清理本地状态
+    }
+    if (inShell) {
+      try {
+        queryClient.removeQueries({ type: "inactive" });
+        await queryClient.resetQueries();
+      } finally {
+        setLoggingOut(false);
+      }
+      return;
     }
     setLoggingOut(false);
     queryClient.clear();
-    if (inShell) {
-      // 整页重载：壳的登录页要回到未登录形态（服务器地址、内置默认值的预填都在
-      // 页面加载时决定），模块里的状态一并清零。
-      window.location.replace("/login");
-      return;
-    }
     navigate("/login", { replace: true });
   }
 
   const isAdmin = meQ.data?.user.role === "admin";
 
   return (
-    <div className="mb-4 flex flex-wrap items-center gap-2">
-      <NavLink to="/" className="mr-2 text-xl font-semibold tracking-tight text-zinc-100">
-        lumen
-      </NavLink>
-      <nav className="flex flex-wrap items-center gap-2">
-        <NavLink to="/" end className={({ isActive }) => itemCls(isActive)}>
-          会话
+    <div className="mb-4">
+      <div className="flex flex-wrap items-center gap-2">
+        <NavLink to="/" className="mr-2 text-xl font-semibold tracking-tight text-zinc-100">
+          lumen
         </NavLink>
-        <NavLink to="/projects" className={({ isActive }) => itemCls(isActive)}>
-          项目
-        </NavLink>
-        <NavLink to="/experts" className={({ isActive }) => itemCls(isActive)}>
-          专家
-        </NavLink>
-        <NavLink to="/stats" className={({ isActive }) => itemCls(isActive)}>
-          统计
-        </NavLink>
-        <NavLink to="/shares" className={() => itemCls(onShares && !devicesActive)}>
-          共享
-        </NavLink>
-        <Link to="/shares?tab=devices" className={itemCls(devicesActive)}>
-          设备
-        </Link>
-        {inShell && (
-          <NavLink to="/local" className={({ isActive }) => itemCls(isActive)}>
-            本机
+        <nav className="flex flex-wrap items-center gap-2">
+          <NavLink to="/" end className={({ isActive }) => itemCls(isActive)}>
+            会话
           </NavLink>
-        )}
-        {isAdmin && (
-          <>
-            <Link to="/admin?tab=devices" className={itemCls(adminClientsActive)}>
-              客户端
-            </Link>
-            <NavLink to="/admin" className={() => itemCls(onAdmin && !adminClientsActive)}>
-              管理
+          <NavLink to="/projects" className={({ isActive }) => itemCls(isActive)}>
+            项目
+          </NavLink>
+          <NavLink to="/experts" className={({ isActive }) => itemCls(isActive)}>
+            专家
+          </NavLink>
+          <NavLink to="/stats" className={({ isActive }) => itemCls(isActive)}>
+            统计
+          </NavLink>
+          <NavLink to="/shares" className={() => itemCls(onShares && !devicesActive)}>
+            共享
+          </NavLink>
+          <Link to="/shares?tab=devices" className={itemCls(devicesActive)}>
+            设备
+          </Link>
+          {inShell && (
+            <NavLink to="/local" className={({ isActive }) => itemCls(isActive)}>
+              本机
             </NavLink>
-          </>
-        )}
-      </nav>
-      <div className="ml-auto flex flex-wrap items-center gap-2">
-        {children}
-        {loggingOut && (
-          <span className="text-xs text-zinc-400">正在停止后台采集并退出…</span>
-        )}
-        {logoutErr && (
-          <span title={logoutErr} className="max-w-64 truncate text-xs text-red-400">
-            {logoutErr}
-          </span>
-        )}
-        {inShell && <UpdateBanner />}
-        <button
-          type="button"
-          onClick={toggleTheme}
-          title={theme === "dark" ? "切换到亮色主题" : "切换到深色主题"}
-          className="rounded-md border border-zinc-700 px-2 py-1.5 text-sm leading-none text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
-        >
-          {theme === "dark" ? "☀️" : "🌙"}
-        </button>
-        {meQ.data?.user &&
-          (inShell ? (
-            <ConfirmButton
-              onConfirm={onLogout}
-              confirmLabel="确认退出？"
-              confirmClassName={logoutConfirmCls}
-              className={logoutCls}
-              disabled={loggingOut}
-              title={`退出 ${meQ.data.user.username}（先停后台采集，再清这台设备的登录态与采集指纹）`}
-            >
-              退出
-            </ConfirmButton>
+          )}
+          {isAdmin && (
+            <>
+              <Link to="/admin?tab=devices" className={itemCls(adminClientsActive)}>
+                客户端
+              </Link>
+              <NavLink to="/admin" className={() => itemCls(onAdmin && !adminClientsActive)}>
+                管理
+              </NavLink>
+            </>
+          )}
+        </nav>
+        <div className="ml-auto flex flex-wrap items-center gap-2">
+          {children}
+          {loggingOut && (
+            <span className="text-xs text-zinc-400">正在退出…</span>
+          )}
+          {logoutErr && (
+            <span title={logoutErr} className="max-w-64 truncate text-xs text-red-400">
+              {logoutErr}
+            </span>
+          )}
+          {inShell && <UpdateBanner />}
+          <button
+            type="button"
+            onClick={toggleTheme}
+            title={theme === "dark" ? "切换到亮色主题" : "切换到深色主题"}
+            className="rounded-md border border-zinc-700 px-2 py-1.5 text-sm leading-none text-zinc-300 transition-colors hover:border-zinc-500 hover:text-zinc-100"
+          >
+            {theme === "dark" ? "☀️" : "🌙"}
+          </button>
+          {meQ.data?.user ? (
+            <>
+              <span
+                className="max-w-32 truncate rounded-md border border-zinc-800 bg-zinc-900/60 px-2 py-1 text-xs text-zinc-400"
+                title={meQ.data.user.username}
+              >
+                {meQ.data.user.username}
+              </span>
+              {inShell ? (
+                <ConfirmButton
+                  onConfirm={onLogout}
+                  confirmLabel="确认退出？"
+                  confirmClassName={logoutConfirmCls}
+                  className={logoutCls}
+                  disabled={loggingOut}
+                  title={`退出 ${meQ.data.user.username}（解绑当前设备，后台采集将继续按设备运行）`}
+                >
+                  退出
+                </ConfirmButton>
+              ) : (
+                <button
+                  type="button"
+                  onClick={onLogout}
+                  title={`退出 ${meQ.data.user.username}`}
+                  className={logoutCls}
+                >
+                  退出
+                </button>
+              )}
+            </>
           ) : (
-            <button
-              type="button"
-              onClick={onLogout}
-              title={`退出 ${meQ.data.user.username}`}
-              className={logoutCls}
-            >
-              退出
-            </button>
-          ))}
+            inShell &&
+            !meQ.isLoading && (
+              <button
+                type="button"
+                onClick={openLoginModal}
+                className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 transition-all hover:brightness-110"
+              >
+                登录
+              </button>
+            )
+          )}
+        </div>
       </div>
+      {toast && (
+        <div
+          role="status"
+          className="mt-2 rounded-md border border-emerald-800 bg-emerald-950/50 px-3 py-2 text-xs text-emerald-300"
+        >
+          {toast}
+        </div>
+      )}
     </div>
   );
 }

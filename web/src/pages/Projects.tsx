@@ -5,10 +5,17 @@
 import { useState, type FormEvent, type ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useNavigate } from "react-router-dom";
-import { api, apiPost, ApiError } from "../api";
+import {
+  api,
+  apiPost,
+  ApiError,
+  isLoginRequiredError,
+  isServerNotConfiguredError,
+} from "../api";
 import type { ProjectSummary, TaskSummary, ValidationError } from "../types";
 import { formatRelativeTime } from "../lib/format";
 import TopNav from "../components/TopNav";
+import LoginPrompt from "../components/LoginPrompt";
 import { STATUS_DOT, STATUS_LABEL, TASK_STATUSES, roleLabel } from "../lib/collab";
 
 function describeCreateError(err: unknown): string {
@@ -34,9 +41,13 @@ function RoleBadge({ role }: { role: ProjectSummary["role"] }) {
 }
 
 export default function Projects() {
+  const shouldRetry = (count: number, err: Error) =>
+    !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2;
+
   const pq = useQuery({
     queryKey: ["projects"],
     queryFn: () => api<{ projects: ProjectSummary[] }>("/api/projects"),
+    retry: shouldRetry,
   });
 
   // 我负责的进行中任务（spec §12.1 顶部条）；列表页不轮询。
@@ -44,11 +55,24 @@ export default function Projects() {
     queryKey: ["tasks", "mine-doing"],
     queryFn: () =>
       api<{ tasks: TaskSummary[] }>("/api/tasks?assignee=me&status=doing"),
+    retry: shouldRetry,
   });
 
   const navigate = useNavigate();
   const queryClient = useQueryClient();
   const [createOpen, setCreateOpen] = useState(false);
+
+  if (isLoginRequiredError(pq.error) || isServerNotConfiguredError(pq.error)) {
+    return (
+      <div className="mx-auto max-w-4xl px-4 py-6">
+        <TopNav />
+        <LoginPrompt
+          title="登录后查看团队项目"
+          description="项目与任务协作需要登录账号；登录后将自动绑定本机设备并归属历史会话。"
+        />
+      </div>
+    );
+  }
 
   const projects = pq.data?.projects ?? [];
   const mine = mineQ.data?.tasks ?? [];

@@ -6,7 +6,14 @@
 
 import { Suspense, lazy, useState, type ChangeEvent, type FormEvent } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
-import { api, apiPost, ApiError, fetchMe } from "../api";
+import {
+  api,
+  apiPost,
+  ApiError,
+  fetchMeOptional,
+  isLoginRequiredError,
+  isServerNotConfiguredError,
+} from "../api";
 import type {
   CatalogExpert,
   HubExpertInput,
@@ -15,6 +22,7 @@ import type {
 } from "../types";
 import { inShell } from "../shell";
 import TopNav from "../components/TopNav";
+import LoginPrompt from "../components/LoginPrompt";
 import ExpertCard, { ExpertAvatar, expertSubtitleText } from "../components/ExpertCard";
 import ExpertBundleImportModal from "../components/ExpertBundleImportModal";
 import {
@@ -72,7 +80,8 @@ async function copyText(text: string): Promise<boolean> {
 
 export default function ExpertsPage() {
   const qc = useQueryClient();
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
+  const loggedIn = Boolean(meQ.data?.user);
   const isSiteAdmin = meQ.data?.user.role === "admin";
 
   const [scope, setScope] = useState<ScopeTab>("public");
@@ -159,7 +168,12 @@ export default function ExpertsPage() {
       );
     },
     enabled: scope !== "local",
+    retry: (count, err) =>
+      !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2,
   });
+  const hubLoginRequired =
+    scope !== "local" &&
+    (isLoginRequiredError(listQuery.error) || isServerNotConfiguredError(listQuery.error));
 
   const experts: CatalogExpert[] =
     scope === "local"
@@ -237,13 +251,15 @@ export default function ExpertsPage() {
           >
             导入压缩包 (.tar.gz)
           </button>
-          <button
-            type="button"
-            onClick={() => setEditing("new")}
-            className={primaryBtn}
-          >
-            + 创建专家
-          </button>
+          {(!inShell || loggedIn) && (
+            <button
+              type="button"
+              onClick={() => setEditing("new")}
+              className={primaryBtn}
+            >
+              + 创建专家
+            </button>
+          )}
         </div>
       </div>
 
@@ -403,27 +419,46 @@ export default function ExpertsPage() {
         ))}
       </div>
 
-      {listQuery.isLoading && (
+      {scope !== "local" && listQuery.isLoading && (
         <p className="py-16 text-center text-sm text-zinc-500">加载专家中…</p>
       )}
-      {listQuery.error && (
+      {hubLoginRequired && (
+        <LoginPrompt
+          title={scope === "mine" ? "登录后管理我的专家" : "登录后浏览团队专家"}
+          description={
+            inShell
+              ? "团队专家广场与云端管理需要登录账号；你也可以切换到「本机已装」查看已安装的本机专家。"
+              : "团队专家广场与云端管理需要登录账号。"
+          }
+        />
+      )}
+      {scope !== "local" && !hubLoginRequired && listQuery.error && (
         <p className="rounded-xl border border-red-900 bg-red-950/50 px-4 py-3 text-sm text-red-300">
           专家列表加载失败，请刷新重试。
         </p>
       )}
-      {!listQuery.isLoading && !listQuery.error && experts.length === 0 && (
+      {scope === "local" && localQ.isLoading && (
+        <p className="py-16 text-center text-sm text-zinc-500">加载本机专家中…</p>
+      )}
+      {!hubLoginRequired &&
+        (scope === "local" ? !localQ.isLoading : !listQuery.isLoading && !listQuery.error) &&
+        experts.length === 0 && (
         <div className="rounded-2xl border border-dashed border-zinc-800 py-16 text-center">
           <p className="text-sm text-zinc-400">
-            {scope === "mine"
-              ? "你还没有创建专家"
-              : scope === "pending"
-                ? "目前没有待审核的专家"
-                : "当前条件下没有找到专家"}
+            {scope === "local"
+              ? "本机还没有安装专家"
+              : scope === "mine"
+                ? "你还没有创建专家"
+                : scope === "pending"
+                  ? "目前没有待审核的专家"
+                  : "当前条件下没有找到专家"}
           </p>
           <p className="mt-1.5 text-xs text-zinc-500">
-            {scope === "mine"
-              ? "点击右上角「+ 创建专家」或导入 .md 文件，提交审核通过后即可分享给全团队使用。"
-              : "试试切换分类或清空搜索词。"}
+            {scope === "local"
+              ? "可以导入本地 .tar.gz 专家压缩包，或登录后从团队专家广场一键安装。"
+              : scope === "mine"
+                ? "点击右上角「+ 创建专家」或导入 .md 文件，提交审核通过后即可分享给全团队使用。"
+                : "试试切换分类或清空搜索词。"}
           </p>
         </div>
       )}
@@ -659,6 +694,7 @@ export default function ExpertsPage() {
       {active && (
         <ExpertDetailModal
           expert={active}
+          loggedIn={!inShell || loggedIn}
           isSiteAdmin={isSiteAdmin}
           localInstall={inShell ? localBySlug.get(active.slug.toLowerCase()) : undefined}
           busy={busy}
@@ -769,6 +805,7 @@ export default function ExpertsPage() {
 
 function ExpertDetailModal({
   expert,
+  loggedIn,
   isSiteAdmin,
   localInstall,
   busy,
@@ -779,6 +816,7 @@ function ExpertDetailModal({
   onReject,
 }: {
   expert: CatalogExpert;
+  loggedIn: boolean;
   isSiteAdmin: boolean;
   localInstall?: LocalInstalledExpert;
   busy: boolean;
@@ -800,7 +838,8 @@ function ExpertDetailModal({
   const detailQ = useQuery({
     queryKey: ["catalog-expert-detail", refKey, expert.projectId ?? ""],
     queryFn: ({ signal }) => api<CatalogExpert>(path, { signal }),
-    enabled: !localInstall || !!expert.id || expert.source === "builtin",
+    enabled: loggedIn && (!localInstall || !!expert.id || expert.source === "builtin"),
+    retry: false,
   });
 
   const item = detailQ.data ?? localInstall?.expert ?? expert;
@@ -813,7 +852,8 @@ function ExpertDetailModal({
         `/api/experts/${encodeURIComponent(item.id || item.slug)}/files?path=${encodeURIComponent(previewPath!)}`,
         { signal },
       ),
-    enabled: !!previewPath && !!item.bundleSha256,
+    enabled: loggedIn && !!previewPath && !!item.bundleSha256,
+    retry: false,
   });
 
   async function doCopy(kind: string, content: string) {

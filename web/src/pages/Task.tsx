@@ -9,7 +9,15 @@
 import { useRef, useState, type FormEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams } from "react-router-dom";
-import { api, apiPost, ApiError, fetchMe, type SessionUser } from "../api";
+import {
+  api,
+  apiPost,
+  ApiError,
+  fetchMeOptional,
+  isLoginRequiredError,
+  isServerNotConfiguredError,
+  type SessionUser,
+} from "../api";
 import type {
   AttachmentRejection,
   CollabEvent,
@@ -22,6 +30,7 @@ import type {
 } from "../types";
 import { formatDateTime, formatRelativeTime } from "../lib/format";
 import TopNav from "../components/TopNav";
+import LoginPrompt from "../components/LoginPrompt";
 import TaskForm from "../components/TaskForm";
 import TaskCollaborators from "../components/TaskCollaborators";
 import MessageFlow from "../components/MessageFlow";
@@ -93,13 +102,20 @@ export default function TaskPage() {
   const [linkOpen, setLinkOpen] = useState(false);
   const [expanded, setExpanded] = useState<string | null>(null); // 展开的会话 transcriptId
 
+  const shouldRetry = (count: number, err: Error) =>
+    !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2;
+
   const q = useQuery({
     queryKey: ["task", id],
     queryFn: () => api<TaskDetail>(`/api/tasks/${id}`),
     enabled: !!id,
-    refetchInterval: 15000,
+    retry: shouldRetry,
+    refetchInterval: (query) =>
+      isLoginRequiredError(query.state.error) || isServerNotConfiguredError(query.state.error)
+        ? false
+        : 15000,
   });
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
   const me: SessionUser | undefined = meQ.data?.user;
 
   // 项目（成员/仓库给编辑表单用；role 给权限判断用）
@@ -151,6 +167,17 @@ export default function TaskPage() {
     );
   }
   if (q.error || !q.data) {
+    if (isLoginRequiredError(q.error) || isServerNotConfiguredError(q.error)) {
+      return (
+        <div className="mx-auto max-w-3xl px-4 py-6">
+          <TopNav />
+          <LoginPrompt
+            title="登录后查看任务详情"
+            description="任务详情、评论与协作记录需要登录账号后查看；登录后将自动绑定本机设备。"
+          />
+        </div>
+      );
+    }
     const notFound = q.error instanceof ApiError && q.error.status === 404;
     return (
       <div className="mx-auto max-w-3xl px-4 py-6">

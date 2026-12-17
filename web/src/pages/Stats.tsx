@@ -5,8 +5,17 @@
 
 import { useCallback, useMemo, useState, type ReactNode } from "react";
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
-import { useSearchParams } from "react-router-dom";
-import { api, ApiError, fetchMe } from "../api";
+import { Link, useSearchParams } from "react-router-dom";
+import {
+  api,
+  ApiError,
+  fetchMeOptional,
+  isLoginRequiredError,
+  isServerNotConfiguredError,
+} from "../api";
+import { inShell } from "../shell";
+import LoginPrompt from "../components/LoginPrompt";
+import { useLoginModal } from "../components/LoginModal";
 import type { ProjectSummary, UsageOverview } from "../types";
 import {
   USAGE_DAYS,
@@ -41,36 +50,45 @@ function Section({ title, children }: { title: string; children: ReactNode }) {
 }
 
 export default function Stats() {
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
+  const { openLoginModal } = useLoginModal();
   const [searchParams, setSearchParams] = useSearchParams();
   const rawSearch = searchParams.toString();
+  const loggedIn = Boolean(meQ.data?.user);
+  const deviceOnly = inShell && !loggedIn;
   const isAdmin = meQ.data?.user.role === "admin";
   // 网址已明确指定不依赖角色的范围（me 或带 project 的 project）时无需等待 /api/me 即可并发取数，
-  // 打破 /api/me → /api/stats/usage 的串行瀑布流。
+  // 打破 /api/me → /api/stats/usage 的串行瀑布流。桌面壳内仅对 me 提前放行，避免未登录发 project 401。
   const explicitScopeReady = useMemo(() => {
     const q = new URLSearchParams(rawSearch);
     const sc = q.get("scope");
-    return sc === "me" || (sc === "project" && !!q.get("project"));
+    if (sc === "me") return true;
+    return !inShell && sc === "project" && !!q.get("project");
   }, [rawSearch]);
-  // 范围缺省随角色：站点管理员进「全站」，其他人进「我的」。网址里没写时不回写网址。
-  const params = useMemo(
-    () => parseUsageParams(rawSearch, isAdmin),
-    [rawSearch, isAdmin],
-  );
+  // 范围缺省随角色：站点管理员进「全站」，其他人进「我的」；桌面壳未登录锁定 scope = "me"。
+  const params = useMemo(() => {
+    const parsed = parseUsageParams(rawSearch, isAdmin);
+    if (deviceOnly) {
+      return { scope: "me" as const, days: parsed.days };
+    }
+    return parsed;
+  }, [rawSearch, isAdmin, deviceOnly]);
   const [sortKey, setSortKey] = useState<MemberSortKey>("activeDays");
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [picked, setPicked] = useState<DrillTarget | null>(null);
 
-  // 范围下拉的候选与 /api/me 并发加载，不串行阻塞。
+  // 范围下拉的候选：仅在已登录时拉取项目列表，未登录设备态跳过 /api/projects。
   const projectsQ = useQuery({
     queryKey: ["projects"],
     queryFn: ({ signal }) => api<{ projects: ProjectSummary[] }>("/api/projects", { signal }),
+    enabled: loggedIn,
+    retry: false,
   });
   const manageable = useMemo(
     () => (projectsQ.data?.projects ?? []).filter((p) => isAdmin || p.role === "admin"),
     [projectsQ.data, isAdmin],
   );
-  const showScope = isAdmin || manageable.length > 0;
+  const showScope = loggedIn && (isAdmin || manageable.length > 0);
   const isMe = params.scope === "me";
   // 按人筛选：管理范围里只看一个成员。只看一个人时（「我的」或按人筛选），趋势的活跃数是活跃天数。
   const filtering = !isMe && !!params.user;
@@ -92,6 +110,8 @@ export default function Stats() {
     queryKey: ["usage", query],
     queryFn: ({ signal }) => api<UsageOverview>(`/api/stats/usage?${query}`, { signal }),
     enabled: meQ.isSuccess || explicitScopeReady,
+    retry: (count, err) =>
+      !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2,
     // 切换 7/30/90 天或成员筛选时保留上一份数据，避免整棵 DOM 树瞬间卸载闪白与 TaskPanel 状态丢失。
     placeholderData: keepPreviousData,
   });
@@ -217,7 +237,38 @@ export default function Stats() {
       {!data && (meQ.isLoading || q.isLoading) && (
         <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>
       )}
-      {q.error && (
+      {q.error && isServerNotConfiguredError(q.error) && (
+        <div className="mx-auto my-8 max-w-md rounded-xl border border-zinc-800 bg-zinc-900/60 p-8 text-center">
+          <h2 className="text-base font-semibold text-zinc-100">尚未配置服务器地址</h2>
+          <p className="mt-2 text-sm leading-6 text-zinc-400">
+            配置服务器地址后即可开始采集并查看本机使用统计。
+          </p>
+          <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+            {inShell && (
+              <Link
+                to="/local"
+                className="rounded-md border border-zinc-700 px-4 py-2 text-sm text-zinc-200 transition-colors hover:border-zinc-500 hover:text-zinc-100"
+              >
+                去本机配置
+              </Link>
+            )}
+            <button
+              type="button"
+              onClick={openLoginModal}
+              className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 transition-all hover:brightness-110"
+            >
+              直接登录
+            </button>
+          </div>
+        </div>
+      )}
+      {q.error && isLoginRequiredError(q.error) && (
+        <LoginPrompt
+          title="登录后查看统计"
+          description="当前统计视图需要登录账号后才能查看；登录后将自动绑定本机设备。"
+        />
+      )}
+      {q.error && !isServerNotConfiguredError(q.error) && !isLoginRequiredError(q.error) && (
         <div className="rounded-xl border border-red-900 bg-red-950/50 p-6 text-center">
           <p className="text-sm text-red-300">
             {denied ? "没有权限查看这个范围" : describeUsageError(q.error, "统计")}

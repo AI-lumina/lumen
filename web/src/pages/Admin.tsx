@@ -8,13 +8,21 @@ import { useEffect, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
-import { api, ApiError, fetchMe } from "../api";
+import {
+  api,
+  ApiError,
+  fetchMeOptional,
+  isLoginRequiredError,
+  isServerNotConfiguredError,
+} from "../api";
 import type { AdminUserRow, VisibilityWindowInfo } from "../types";
 import { parseAdminTab, type AdminTab } from "../lib/devices";
 import { formatDateTime } from "../lib/format";
+import { inShell } from "../shell";
 import AclMatrix from "../components/AclMatrix";
 import AdminDevicesTab from "../components/AdminDevicesTab";
 import TopNav from "../components/TopNav";
+import LoginPrompt from "../components/LoginPrompt";
 
 export default function Admin() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -22,25 +30,51 @@ export default function Admin() {
   const setTab = (next: AdminTab) => {
     setSearchParams(next === "users" ? {} : { tab: next }, { replace: true });
   };
-  const me = useQuery({ queryKey: ["me"], queryFn: fetchMe });
+  const me = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
 
   if (me.isLoading) {
-    return <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>;
+    return (
+      <div className="mx-auto max-w-5xl px-4 py-6">
+        <TopNav />
+        <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>
+      </div>
+    );
+  }
+  if (
+    isLoginRequiredError(me.error) ||
+    isServerNotConfiguredError(me.error) ||
+    (inShell && !me.error && !me.data?.user)
+  ) {
+    return (
+      <div className="mx-auto max-w-5xl px-4 py-6">
+        <TopNav />
+        <LoginPrompt
+          title="登录后访问管理后台"
+          description="用户管理、客户端监控与权限矩阵需要管理员账号登录后查看。"
+        />
+      </div>
+    );
   }
   if (me.error) {
     return (
-      <p className="py-16 text-center text-sm text-red-400">
-        加载失败：{me.error instanceof Error ? me.error.message : "未知错误"}
-      </p>
+      <div className="mx-auto max-w-5xl px-4 py-6">
+        <TopNav />
+        <p className="py-16 text-center text-sm text-red-400">
+          加载失败：{me.error instanceof Error ? me.error.message : "未知错误"}
+        </p>
+      </div>
     );
   }
   if (me.data?.user.role !== "admin") {
     return (
-      <div className="py-24 text-center">
-        <p className="text-sm text-red-400">无权访问：此页面仅管理员可见</p>
-        <Link to="/" className="mt-3 inline-block text-xs text-sky-400 hover:underline">
-          ← 返回列表
-        </Link>
+      <div className="mx-auto max-w-5xl px-4 py-6">
+        <TopNav />
+        <div className="py-24 text-center">
+          <p className="text-sm text-red-400">无权访问：此页面仅管理员可见</p>
+          <Link to="/" className="mt-3 inline-block text-xs text-sky-400 hover:underline">
+            ← 返回列表
+          </Link>
+        </div>
       </div>
     );
   }

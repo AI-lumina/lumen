@@ -6,14 +6,23 @@ import { useQuery } from "@tanstack/react-query";
 import { useState } from "react";
 import type { ReactNode } from "react";
 import { Link, useParams } from "react-router-dom";
-import { api, ApiError, fetchMe } from "../api";
+import {
+  api,
+  ApiError,
+  fetchMeOptional,
+  isLoginRequiredError,
+  isServerNotConfiguredError,
+} from "../api";
 import type { TranscriptDetail, TranscriptTasks } from "../types";
 import MessageFlow from "../components/MessageFlow";
 import ShareDialog, { type ShareTarget } from "../components/ShareDialog";
 import LinkTaskDialog from "../components/LinkTaskDialog";
 import PullDialog from "../components/PullDialog";
+import TopNav from "../components/TopNav";
+import LoginPrompt from "../components/LoginPrompt";
+import { useLoginModal } from "../components/LoginModal";
 import { inShell } from "../shell";
-import { formatCost, formatDateTime, formatTokens } from "../lib/format";
+import { formatCost, formatDateTime, formatTokens, transcriptAuthorLabel } from "../lib/format";
 
 function HeaderMeta({ label, children }: { label: string; children: ReactNode }) {
   return (
@@ -26,15 +35,19 @@ function HeaderMeta({ label, children }: { label: string; children: ReactNode })
 
 export default function Detail() {
   const { id } = useParams<{ id: string }>();
+  const { openLoginModal } = useLoginModal();
   const [shareTarget, setShareTarget] = useState<ShareTarget | null>(null);
   const [linkOpen, setLinkOpen] = useState(false);
   const [pullOpen, setPullOpen] = useState(false);
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
+  const loggedIn = Boolean(meQ.data?.user);
   const meName = meQ.data?.user.username ?? "";
   const q = useQuery({
     queryKey: ["transcript", id],
     queryFn: ({ signal }) => api<TranscriptDetail>(`/api/transcripts/${id}`, { signal }),
     enabled: !!id,
+    retry: (count, err) =>
+      !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2,
     // 全站最重的查询（整条会话，可达数 MB）：比全局 staleTime 更宽，来回切页不重复拉取。
     staleTime: 60_000,
   });
@@ -42,12 +55,54 @@ export default function Detail() {
   const tasksQ = useQuery({
     queryKey: ["transcript-tasks", id],
     queryFn: ({ signal }) => api<TranscriptTasks>(`/api/transcripts/${id}/tasks`, { signal }),
-    enabled: !!id,
+    enabled: !!id && loggedIn,
+    retry: false,
   });
 
   if (!id) return <p className="py-16 text-center text-sm text-zinc-500">缺少会话 id</p>;
   if (q.isLoading) return <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>;
   if (q.error) {
+    if (isServerNotConfiguredError(q.error)) {
+      return (
+        <div className="mx-auto max-w-6xl px-4 py-6">
+          <TopNav />
+          <div className="mx-auto my-8 max-w-md rounded-xl border border-zinc-800 bg-zinc-900/60 p-8 text-center">
+            <h2 className="text-base font-semibold text-zinc-100">尚未配置服务器地址</h2>
+            <p className="mt-2 text-sm leading-6 text-zinc-400">
+              尚未配置服务器地址，配置后即可开始采集并查看会话详情。
+            </p>
+            <div className="mt-5 flex flex-wrap items-center justify-center gap-2">
+              {inShell && (
+                <Link
+                  to="/local"
+                  className="rounded-md border border-zinc-700 px-4 py-2 text-sm text-zinc-200 transition-colors hover:border-zinc-500 hover:text-zinc-100"
+                >
+                  去本机配置
+                </Link>
+              )}
+              <button
+                type="button"
+                onClick={openLoginModal}
+                className="rounded-md bg-zinc-100 px-4 py-2 text-sm font-medium text-zinc-900 transition-all hover:brightness-110"
+              >
+                直接登录
+              </button>
+            </div>
+          </div>
+        </div>
+      );
+    }
+    if (isLoginRequiredError(q.error)) {
+      return (
+        <div className="mx-auto max-w-6xl px-4 py-6">
+          <TopNav />
+          <LoginPrompt
+            title="登录后查看会话详情"
+            description="该会话需要登录账号后才能查看；登录后将自动绑定本机设备。"
+          />
+        </div>
+      );
+    }
     const notFound = q.error instanceof ApiError && q.error.status === 404;
     return (
       <div className="py-16 text-center">
@@ -92,7 +147,11 @@ export default function Detail() {
             {d.model ?? "未知模型"}
           </h1>
           <span className="text-xs text-zinc-600">by</span>
-          <span className="text-xs text-zinc-400">@{d.username}</span>
+          <span className="text-xs text-zinc-400">
+            {d.username.trim()
+              ? `@${d.username}`
+              : transcriptAuthorLabel(d.username, d.deviceName)}
+          </span>
           {meName !== "" && d.username === meName && (
             <button
               type="button"
@@ -148,35 +207,37 @@ export default function Detail() {
           <HeaderMeta label="最后活动">{formatDateTime(d.updatedAt)}</HeaderMeta>
         </div>
 
-        {/* 关联任务：这条会话挂到了哪些任务；本人上传的会话在这里改 */}
-        <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-zinc-800 pt-2 text-xs">
-          <span className="shrink-0 text-zinc-600">关联任务</span>
-          {tasksQ.isLoading && <span className="text-zinc-600">加载中…</span>}
-          {tasksQ.error && <span className="text-zinc-600">加载失败</span>}
-          {tasksQ.data && tasksQ.data.tasks.length === 0 && (
-            <span className="text-zinc-600">暂无</span>
-          )}
-          {tasksQ.data?.tasks.map((t) => (
-            <Link
-              key={t.id}
-              to={`/tasks/${t.id}`}
-              title={`${t.projectName} · ${t.title}`}
-              className="max-w-[18rem] truncate rounded border border-emerald-800 bg-emerald-950/40 px-1.5 py-0.5 text-[11px] text-emerald-300 hover:border-emerald-600"
-            >
-              <span className="font-mono">{t.id}</span> {t.title}
-            </Link>
-          ))}
-          {meName !== "" && d.username === meName && (
-            <button
-              type="button"
-              onClick={() => setLinkOpen(true)}
-              title="把这条会话挂到任务上（或从任务上摘下来）"
-              className="ml-auto shrink-0 rounded-md border border-zinc-700 px-2 py-1 text-xs text-emerald-400 transition-colors hover:border-emerald-700 hover:text-emerald-300"
-            >
-              关联任务
-            </button>
-          )}
-        </div>
+        {/* 关联任务：仅登录后展示，避免未登录设备态触发无意义的 /tasks 查询 */}
+        {loggedIn && (
+          <div className="mt-3 flex flex-wrap items-center gap-1.5 border-t border-zinc-800 pt-2 text-xs">
+            <span className="shrink-0 text-zinc-600">关联任务</span>
+            {tasksQ.isLoading && <span className="text-zinc-600">加载中…</span>}
+            {tasksQ.error && <span className="text-zinc-600">加载失败</span>}
+            {tasksQ.data && tasksQ.data.tasks.length === 0 && (
+              <span className="text-zinc-600">暂无</span>
+            )}
+            {tasksQ.data?.tasks.map((t) => (
+              <Link
+                key={t.id}
+                to={`/tasks/${t.id}`}
+                title={`${t.projectName} · ${t.title}`}
+                className="max-w-[18rem] truncate rounded border border-emerald-800 bg-emerald-950/40 px-1.5 py-0.5 text-[11px] text-emerald-300 hover:border-emerald-600"
+              >
+                <span className="font-mono">{t.id}</span> {t.title}
+              </Link>
+            ))}
+            {meName !== "" && d.username === meName && (
+              <button
+                type="button"
+                onClick={() => setLinkOpen(true)}
+                title="把这条会话挂到任务上（或从任务上摘下来）"
+                className="ml-auto shrink-0 rounded-md border border-zinc-700 px-2 py-1 text-xs text-emerald-400 transition-colors hover:border-emerald-700 hover:text-emerald-300"
+              >
+                关联任务
+              </button>
+            )}
+          </div>
+        )}
       </div>
 
       {/* 消息流 + commits 侧栏 */}

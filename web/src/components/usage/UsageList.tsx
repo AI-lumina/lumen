@@ -3,7 +3,7 @@
 
 import type { ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { api, ApiError } from "../../api";
+import { api, ApiError, isLoginRequiredError, isServerNotConfiguredError } from "../../api";
 import type { UsageSessionPage, UsageTaskPage } from "../../types";
 
 export type UsagePage = UsageSessionPage | UsageTaskPage;
@@ -27,6 +27,8 @@ function useUsagePages(path: string) {
     initialPageParam: 0,
     getNextPageParam: (last, all) =>
       all.reduce((n, p) => n + rowCount(p), 0) < last.total ? all.length : undefined,
+    retry: (count, err) =>
+      !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2,
   });
 }
 

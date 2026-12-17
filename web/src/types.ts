@@ -95,7 +95,8 @@ export interface TranscriptRow {
   totalTokens: number;
   createdAt: number; // unix 毫秒
   updatedAt: number;
-  username: string; // owner 用户名（JOIN 填充）
+  username: string; // owner 用户名（JOIN 填充；未绑定设备采集的会话为空串）
+  deviceName?: string; // 来源设备名（未绑定会话时用于兜底展示）
   // 只有按项目过滤的列表（?project=）才带：这条会话在本项目里已挂到的任务。
   // 没挂任务的行没有这个键（服务端 omitempty）。
   tasks?: TaskRef[];
@@ -785,6 +786,7 @@ export interface UsageSession {
   model: string | null;
   cwd?: string;
   username?: string; // 管理范围才有
+  deviceName?: string; // 来源设备名（未绑定会话时用于兜底展示）
   createdAt: number;
   updatedAt: number;
   messageCount: number;

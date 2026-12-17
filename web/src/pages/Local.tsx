@@ -10,6 +10,7 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, apiPost, ApiError } from "../api";
 import TopNav from "../components/TopNav";
 import ConfirmButton from "../components/ConfirmButton";
+import { useLoginModal } from "../components/LoginModal";
 import {
   AvailableHint,
   ReleaseNotesMarkdown,
@@ -30,7 +31,13 @@ import {
   type UpdateSettings,
   type UpdateSnapshot,
 } from "../lib/update";
-import { inShell } from "../shell";
+import {
+  inShell,
+  rememberServer,
+  SHELL_INFO_PATH,
+  SHELL_SERVER_PATH,
+  type ShellInfo,
+} from "../shell";
 
 // ─── 壳的本机端点的应答形状（与 internal/uiconsole 的 JSON 一一对应）──────────
 
@@ -45,12 +52,28 @@ interface SyncResult {
   at?: number;
 }
 
+interface DeviceStatusInfo {
+  ready: boolean;
+  id?: string;
+  bound: boolean;
+  host?: string;
+}
+
 interface StatusResponse {
   login: { loggedIn: boolean; username?: string; host?: string };
   watch: { running: boolean };
   sync: { configured: boolean; repo?: string; ref?: string; lastResult: SyncResult | null; ledgerOK: boolean };
   hooks: { installedCount: number };
   teamWebURL: string;
+  device?: DeviceStatusInfo;
+}
+
+interface ShellServerResponse {
+  ok: boolean;
+  host: string;
+  deviceReady: boolean;
+  deviceId?: string;
+  message?: string;
 }
 
 interface InstallEntry {
@@ -98,9 +121,16 @@ const btnDangerConfirm = "rounded-md border border-red-700 bg-red-950/40 px-2.5 
 const inputCls =
   "w-full rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-500";
 
+const LOCAL_ERROR_CODES: Record<string, string> = {
+  already_logged_in: "请先退出当前账号后再修改服务器地址",
+  bad_server_address: "服务器地址格式不正确",
+};
+
 /** 给人看的失败原因：壳的本机端点在错误码外都附一句人话。 */
 function describe(err: unknown): string {
-  if (err instanceof ApiError) return err.humanMessage || err.describe();
+  if (err instanceof ApiError) {
+    return err.humanMessage || LOCAL_ERROR_CODES[err.code] || err.describe();
+  }
   return err instanceof Error ? err.message : "请求失败";
 }
 
@@ -192,21 +222,80 @@ function NotInShell() {
 // ─── 状态总览 ───────────────────────────────────────────────────────────────
 
 function StatusSection() {
+  const queryClient = useQueryClient();
+  const { openLoginModal } = useLoginModal();
   const [err, setErr] = useState<string | null>(null);
+  const [serverInput, setServerInput] = useState("");
+  const [serverDirty, setServerDirty] = useState(false);
+  const [serverErr, setServerErr] = useState<string | null>(null);
+  const [serverNotice, setServerNotice] = useState<string | null>(null);
+
   const q = useQuery({
     queryKey: ["local", "status"],
     queryFn: () => api<StatusResponse>("/api/status"),
     refetchInterval: 10_000, // watcher 起停、登录态变化不必手动刷新
     retry: false,
   });
+  const shellQ = useQuery({
+    queryKey: ["shell"],
+    queryFn: () => api<ShellInfo>(SHELL_INFO_PATH),
+    retry: false,
+    staleTime: 30_000,
+  });
   const s = q.data;
+  const currentHost =
+    s?.login.host || s?.device?.host || s?.teamWebURL || shellQ.data?.host || "";
+
+  useEffect(() => {
+    if (serverDirty) return;
+    const nextHost = currentHost || shellQ.data?.defaultHost || "";
+    if (nextHost) setServerInput(nextHost);
+  }, [currentHost, shellQ.data?.defaultHost, serverDirty]);
+
+  const saveServerMut = useMutation({
+    mutationFn: (host: string) =>
+      apiPost<ShellServerResponse>(SHELL_SERVER_PATH, { host }),
+    onMutate: () => {
+      setServerErr(null);
+      setServerNotice(null);
+    },
+    onSuccess: (res) => {
+      rememberServer(res.host);
+      setServerInput(res.host);
+      setServerDirty(false);
+      setServerNotice(
+        res.message ||
+          (res.deviceReady
+            ? "服务器地址已保存，本机设备已就绪并开始采集"
+            : "服务器地址已保存，后台将持续尝试连接注册"),
+      );
+      void queryClient.invalidateQueries();
+    },
+    onError: (e) => {
+      setServerErr(describe(e));
+      if (e instanceof ApiError && e.code === "already_logged_in") {
+        void queryClient.invalidateQueries({ queryKey: ["local", "status"] });
+        void queryClient.invalidateQueries({ queryKey: ["me"] });
+      }
+    },
+  });
+
+  function onSaveServer(e: FormEvent) {
+    e.preventDefault();
+    const host = serverInput.trim();
+    if (!host) {
+      setServerErr("请填写服务器地址");
+      return;
+    }
+    saveServerMut.mutate(host);
+  }
 
   async function openTeamWeb() {
     setErr(null);
     try {
       const res = await api<{ url?: string }>("/api/open-team-web");
       if (!res.url) {
-        setErr("尚未登录：没有可打开的团队网页");
+        setErr("尚未配置服务器地址：没有可打开的团队网页");
         return;
       }
       // 同一台服务器的网页版：需要复制链接、在浏览器里看时用的出口。
@@ -216,11 +305,19 @@ function StatusSection() {
     }
   }
 
+  const loggedIn = !!s?.login.loggedIn;
+  const dev = s?.device;
+
   return (
     <Card
       title="状态总览"
       actions={
         <>
+          {s && !loggedIn && (
+            <button type="button" className={btnPrimary} onClick={openLoginModal}>
+              登录绑定账号
+            </button>
+          )}
           <button type="button" className={btn} onClick={() => void q.refetch()}>
             刷新
           </button>
@@ -233,29 +330,58 @@ function StatusSection() {
       <ErrorLine msg={err ?? (q.isError ? describe(q.error) : null)} />
       <div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
         <Tile
-          label="登录"
-          ok={!!s?.login.loggedIn}
+          label="账号绑定"
+          ok={loggedIn}
           main={
-            s?.login.loggedIn ? (
-              <span title={s.login.host}>
-                {s.login.username}
-                <span className="ml-2 text-xs font-normal text-zinc-500">{s.login.host}</span>
+            loggedIn ? (
+              <span title={s?.login.host}>
+                {s?.login.username}
+                {s?.login.host && (
+                  <span className="ml-2 text-xs font-normal text-zinc-500">{s.login.host}</span>
+                )}
               </span>
             ) : (
-              "未登录"
+              "未登录（设备独立采集）"
             )
           }
           sub={
-            s?.login.loggedIn
-              ? "登录态就是这台设备的登录态（等同 lumen login），后台采集用的也是它"
-              : "未登录时打开任何页面都会先跳到登录页"
+            loggedIn
+              ? "已绑定本机设备，后台采集的会话自动归属到你的账号"
+              : "登录账号后将绑定本机设备，并把未绑定期间采集的会话归属到你的账号"
+          }
+        />
+        <Tile
+          label="本机设备"
+          ok={!!dev?.ready}
+          main={
+            dev?.ready
+              ? dev.bound
+                ? "已注册 · 已绑定用户"
+                : "已注册 · 未绑定用户"
+              : currentHost
+                ? "等待连接服务器"
+                : "尚未配置服务器地址"
+          }
+          sub={
+            <>
+              {dev?.id ? (
+                <span className="font-mono">ID: {dev.id}</span>
+              ) : (
+                <span>{currentHost ? "后台采集会自动完成设备注册" : "请先在下方配置服务器地址"}</span>
+              )}
+              {currentHost && <span className="ml-2">· {currentHost}</span>}
+            </>
           }
         />
         <Tile
           label="会话采集"
           ok={!!s?.watch.running}
           main={s?.watch.running ? "watcher 运行中" : "watcher 未运行"}
-          sub={s?.watch.running ? "后台采集本机的 agent 会话并上传" : "lumen watch 或 lumen install（开机自启）"}
+          sub={
+            s?.watch.running
+              ? "后台持续采集本机 agent 会话并上传（无需登录即可采集）"
+              : "lumen watch 或 lumen install（开机自启）"
+          }
         />
         <Tile
           label="团队仓库对账"
@@ -283,6 +409,55 @@ function StatusSection() {
           }
           sub="watcher 之上的加法来源；在下方逐个安装 / 卸载"
         />
+      </div>
+
+      {/* 服务器地址设置：未登录时可直接保存并立即开始设备采集；已登录时提示先退出 */}
+      <div className="mt-4 rounded-lg border border-zinc-800 bg-zinc-950/60 p-4">
+        <div className="mb-2 flex flex-wrap items-center justify-between gap-2">
+          <label htmlFor="local-server-host" className="text-xs font-medium text-zinc-300">
+            服务器地址
+          </label>
+          {loggedIn && (
+            <span className="text-xs text-amber-400">
+              如需修改服务器地址请先退出当前账号
+            </span>
+          )}
+        </div>
+        <form onSubmit={onSaveServer} className="flex flex-wrap items-center gap-2">
+          <input
+            id="local-server-host"
+            type="text"
+            inputMode="url"
+            spellCheck={false}
+            disabled={loggedIn || saveServerMut.isPending}
+            value={serverInput}
+            onChange={(e) => {
+              setServerDirty(true);
+              setServerErr(null);
+              setServerNotice(null);
+              setServerInput(e.target.value);
+            }}
+            placeholder={shellQ.data?.defaultHost || "https://lumen.example.com"}
+            className="min-w-56 flex-1 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-1.5 text-sm text-zinc-100 outline-none focus:border-zinc-500 disabled:cursor-not-allowed disabled:opacity-60"
+          />
+          <button
+            type="submit"
+            disabled={loggedIn || saveServerMut.isPending}
+            className={btnPrimary}
+          >
+            {saveServerMut.isPending ? "保存中…" : "保存服务器地址"}
+          </button>
+        </form>
+        {serverErr && (
+          <p className="mt-2 rounded-md border border-red-900 bg-red-950/50 px-3 py-1.5 text-xs text-red-300">
+            {serverErr}
+          </p>
+        )}
+        {serverNotice && (
+          <p className="mt-2 rounded-md border border-emerald-800 bg-emerald-950/40 px-3 py-1.5 text-xs text-emerald-300">
+            {serverNotice}
+          </p>
+        )}
       </div>
     </Card>
   );

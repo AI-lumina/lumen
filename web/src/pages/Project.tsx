@@ -15,7 +15,14 @@
 import { Suspense, lazy, useDeferredValue, useMemo, useState, type DragEvent, type ReactNode } from "react";
 import { useInfiniteQuery, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useParams, useSearchParams } from "react-router-dom";
-import { api, apiPost, ApiError, fetchMe } from "../api";
+import {
+  api,
+  apiPost,
+  ApiError,
+  fetchMe,
+  isLoginRequiredError,
+  isServerNotConfiguredError,
+} from "../api";
 import type {
   CollabEvent,
   Project,
@@ -27,6 +34,7 @@ import type {
 } from "../types";
 import { formatDateTime, formatRelativeTime, formatDate } from "../lib/format";
 import TopNav from "../components/TopNav";
+import LoginPrompt from "../components/LoginPrompt";
 import { Avatar, LabelPill, PriorityPill, StatusIcon, StatusPill } from "../components/Pill";
 
 // 重型 Tab / 抽屉 / Markdown 组件按需懒加载，避免进入项目页首屏强拉 270KB+ JS。
@@ -143,17 +151,27 @@ export default function ProjectPage() {
   const [filters, setFilters] = useState<TaskFilter>(EMPTY_FILTER);
   const [drawerTaskId, setDrawerTaskId] = useState<string | null>(null);
 
+  const shouldRetry = (count: number, err: Error) =>
+    !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2;
+
   const pq = useQuery({
     queryKey: ["project", id],
     queryFn: ({ signal }) => api<Project>(`/api/projects/${id}`, { signal }),
     enabled: !!id,
+    retry: shouldRetry,
   });
   // 看板 / 表格共用一份任务列表：仅在「任务」Tab 或打开任务抽屉时拉取与轮询，消除跨 Tab 幽灵轮询。
   const tasksQ = useQuery({
     queryKey: ["tasks", id],
     queryFn: ({ signal }) => api<{ tasks: TaskSummary[] }>(`/api/tasks?project=${id}`, { signal }),
     enabled: !!id && (tab === "tasks" || drawerTaskId !== null),
-    refetchInterval: tab === "tasks" ? 15000 : false,
+    retry: shouldRetry,
+    refetchInterval: (query) =>
+      tab === "tasks" &&
+      !isLoginRequiredError(query.state.error) &&
+      !isServerNotConfiguredError(query.state.error)
+        ? 15000
+        : false,
   });
   const tasks = tasksQ.data?.tasks ?? [];
   const activeTasks = useMemo(() => tasks.filter((t) => !t.deletedAt), [tasksQ.data]);
@@ -236,6 +254,17 @@ export default function ProjectPage() {
     );
   }
   if (pq.error || !pq.data) {
+    if (isLoginRequiredError(pq.error) || isServerNotConfiguredError(pq.error)) {
+      return (
+        <div className="mx-auto max-w-6xl px-4 py-6">
+          <TopNav />
+          <LoginPrompt
+            title="登录后查看项目工作台"
+            description="项目任务、资产与协作动态需要登录账号后查看；登录后将自动绑定本机设备。"
+          />
+        </div>
+      );
+    }
     const notFound = pq.error instanceof ApiError && pq.error.status === 404;
     return (
       <div className="mx-auto max-w-6xl px-4 py-6">

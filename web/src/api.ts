@@ -43,7 +43,7 @@ export async function api<T>(path: string, init?: RequestInit): Promise<T> {
       ...init?.headers,
     },
   });
-  if (resp.status === 401 && !EXEMPT_401.test(window.location.pathname)) {
+  if (!inShell && resp.status === 401 && !EXEMPT_401.test(window.location.pathname)) {
     const next = encodeURIComponent(
       window.location.pathname + window.location.search,
     );
@@ -98,6 +98,32 @@ export interface MeResponse {
   visibilitySince: number | null;
 }
 
+export function isLoginRequiredError(err: unknown): boolean {
+  return (
+    err instanceof ApiError &&
+    err.status === 401 &&
+    (err.code === "user_login_required" ||
+      err.code === "unauthorized" ||
+      err.code === "not_logged_in")
+  );
+}
+
+export function isServerNotConfiguredError(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 400 && err.code === "server_not_configured";
+}
+
 export function fetchMe(): Promise<MeResponse> {
   return api<MeResponse>("/api/me");
+}
+
+/** 桌面壳内未登录（401）或未配服务器（400）时静默返回 null，避免页面报红或重试；非壳形态保持原行为。 */
+export async function fetchMeOptional(): Promise<MeResponse | null> {
+  try {
+    return await fetchMe();
+  } catch (err) {
+    if (inShell && (isLoginRequiredError(err) || isServerNotConfiguredError(err))) {
+      return null;
+    }
+    throw err;
+  }
 }

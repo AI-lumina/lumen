@@ -13,7 +13,15 @@
 import { useEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { useQuery, useQueryClient } from "@tanstack/react-query";
 import { useSearchParams } from "react-router-dom";
-import { api, apiPost, ApiError, fetchMe } from "../api";
+import {
+  api,
+  apiPost,
+  ApiError,
+  fetchMeOptional,
+  isLoginRequiredError,
+  isServerNotConfiguredError,
+} from "../api";
+import { inShell } from "../shell";
 import { formatRelativeTime } from "../lib/format";
 import {
   AGENT_LABEL,
@@ -34,6 +42,7 @@ import type {
 } from "../types";
 import TopNav from "../components/TopNav";
 import ConfirmButton from "../components/ConfirmButton";
+import LoginPrompt from "../components/LoginPrompt";
 
 type Tab = "mine" | "shared" | "devices";
 
@@ -209,8 +218,11 @@ export default function Shares() {
 
   const qc = useQueryClient();
 
-  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMe, retry: false });
+  const meQ = useQuery({ queryKey: ["me"], queryFn: fetchMeOptional, retry: false });
   const me = meQ.data?.user ?? null;
+  const authedReady = !inShell || Boolean(me);
+  const shouldRetry = (count: number, err: Error) =>
+    !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2;
 
   const agentsQ = useQuery({
     queryKey: ["agents"],
@@ -218,6 +230,8 @@ export default function Shares() {
       api<{ agents: { id: string; skillsTier: string }[] }>("/api/agents", {
         signal,
       }),
+    enabled: authedReady,
+    retry: shouldRetry,
     staleTime: Infinity,
   });
   // agent id → 证据级别（/api/agents 的 skillsTier）：assumed 的通道在
@@ -235,6 +249,8 @@ export default function Shares() {
   const draftsQ = useQuery({
     queryKey: ["shares-drafts"],
     queryFn: ({ signal }) => api<{ drafts: DraftRow[] }>("/api/shares/drafts", { signal }),
+    enabled: authedReady,
+    retry: shouldRetry,
     refetchInterval: (q) =>
       (q.state.data?.drafts ?? []).some((d) => d.state === "pending") ? 4000 : false,
   });
@@ -252,10 +268,14 @@ export default function Shares() {
   const catalogQ = useQuery({
     queryKey: ["shares-catalog"],
     queryFn: ({ signal }) => api<CatalogView>("/api/shares/catalog", { signal }),
+    enabled: authedReady,
+    retry: shouldRetry,
   });
   const devicesQ = useQuery({
     queryKey: ["shares-devices"],
     queryFn: ({ signal }) => api<{ devices: Device[] }>("/api/devices", { signal }),
+    enabled: authedReady,
+    retry: shouldRetry,
   });
   const sharesQ = useQuery({
     queryKey: ["shares"],
@@ -263,6 +283,8 @@ export default function Shares() {
       api<{ shares: ShareRow[]; installs?: Record<string, InstallStatus[]> }>("/api/shares", {
         signal,
       }),
+    enabled: authedReady,
+    retry: shouldRetry,
   });
 
   const view = catalogQ.data ?? null;
@@ -455,6 +477,23 @@ export default function Shares() {
       <div className="mx-auto max-w-4xl px-4 py-6">
         <TopNav />
         <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>
+      </div>
+    );
+  }
+
+  const loginRequired =
+    (inShell && !me) ||
+    [catalogQ.error, devicesQ.error, sharesQ.error, draftsQ.error].some(
+      (e) => isLoginRequiredError(e) || isServerNotConfiguredError(e),
+    );
+  if (loginRequired) {
+    return (
+      <div className="mx-auto max-w-4xl px-4 py-6">
+        <TopNav />
+        <LoginPrompt
+          title="登录后管理资源库与设备"
+          description="Skill 共享、多设备清单与设备登记管理需要登录账号；登录后将自动绑定本机设备。"
+        />
       </div>
     );
   }

@@ -59,3 +59,13 @@ export function clampOutput(
   if (s.length <= max) return { text: s, truncated: false };
   return { text: s.slice(0, max), truncated: true };
 }
+
+/** 会话作者展示标签：优先用户名，未绑定时回退到设备名。 */
+export function transcriptAuthorLabel(
+  username?: string | null,
+  deviceName?: string | null,
+): string {
+  if (username && username.trim()) return username;
+  if (deviceName && deviceName.trim()) return `未绑定 · ${deviceName.trim()}`;
+  return "未绑定设备";
+}
