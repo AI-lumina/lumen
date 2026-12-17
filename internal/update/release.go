@@ -44,7 +44,7 @@ type Asset struct {
 
 // Repo 返回当前生效的 GitHub 仓库（优先读取 LUMEN_UPDATE_REPO）。
 func Repo() string {
-	if r := strings.TrimSpace(os.Getenv("LUMEN_UPDATE_REPO")); r != "" {
+	if r := strings.Trim(strings.TrimSpace(os.Getenv("LUMEN_UPDATE_REPO")), "/"); r != "" {
 		return r
 	}
 	return DefaultRepo
@@ -63,9 +63,11 @@ func (r *Release) SelectAsset(goos, goarch string) (Asset, bool) {
 	if r == nil {
 		return Asset{}, false
 	}
-	tag := r.Tag
-	if tag == "" && r.Version != "" {
-		tag = "v" + NormalizeVersion(r.Version)
+	tag := strings.TrimSpace(r.Tag)
+	if tag == "" {
+		if v := NormalizeVersion(r.Version); v != "" {
+			tag = "v" + v
+		}
 	}
 	for _, name := range assetCandidates(tag, goos, goarch) {
 		if a, ok := r.Assets[name]; ok {
@@ -121,15 +123,22 @@ func (r *Release) verify() error {
 		return errors.New("发布清单中没有可用资产")
 	}
 	for name, a := range r.Assets {
-		a.SHA256 = strings.ToLower(strings.TrimSpace(a.SHA256))
+		if !isSafeAssetName(name) {
+			return fmt.Errorf("资产名 %q 非法", name)
+		}
 		if a.Name == "" {
 			a.Name = name
+		} else if !isSafeAssetName(a.Name) {
+			return fmt.Errorf("资产 %s 的名称 %q 非法", name, a.Name)
 		}
+		a.SHA256 = strings.ToLower(strings.TrimSpace(a.SHA256))
 		if !validSHA256(a.SHA256) {
 			return fmt.Errorf("资产 %s 缺少合法 SHA-256 校验值", name)
 		}
-		if strings.TrimSpace(a.URL) == "" {
-			return fmt.Errorf("资产 %s 缺少下载地址", name)
+		a.URL = strings.TrimSpace(a.URL)
+		u, err := url.Parse(a.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" {
+			return fmt.Errorf("资产 %s 的下载地址 %q 非法", name, a.URL)
 		}
 		r.Assets[name] = a
 	}
@@ -244,6 +253,7 @@ func fetchGitHubTag(ctx context.Context, repo string) (tag, notes, page string, 
 			}
 			derr := json.NewDecoder(io.LimitReader(res.Body, 8<<20)).Decode(&gh)
 			res.Body.Close()
+			gh.Tag = strings.TrimSpace(gh.Tag)
 			if derr != nil {
 				aerr = fmt.Errorf("解析 GitHub API 响应失败：%w", derr)
 			} else if gh.Draft || gh.Prerelease {
@@ -264,7 +274,11 @@ func fetchGitHubTag(ctx context.Context, repo string) (tag, notes, page string, 
 	}
 
 	if ctx.Err() != nil {
-		err = fmt.Errorf("检查 GitHub 更新失败：%w", aerr)
+		if errors.Is(aerr, ctx.Err()) {
+			err = fmt.Errorf("检查 GitHub 更新失败：%w", aerr)
+		} else {
+			err = fmt.Errorf("检查 GitHub 更新失败：%w", errors.Join(aerr, ctx.Err()))
+		}
 		return
 	}
 
@@ -304,19 +318,21 @@ func fetchChecksums(ctx context.Context, base, tag string, files map[string]ghAs
 	var errs []error
 	for _, name := range candidates {
 		if ctx.Err() != nil {
-			errs = append(errs, ctx.Err())
-			break
+			return "", ctx.Err()
 		}
 		meta := files[name]
 		raw := meta.url
 		if raw == "" {
 			raw = base + url.PathEscape(name)
 		}
-		if text, err := fetchSmallText(ctx, raw, meta.api); err == nil {
+		text, err := fetchSmallText(ctx, raw, meta.api)
+		if err == nil {
 			return text, nil
-		} else {
-			errs = append(errs, fmt.Errorf("%s: %w", name, err))
 		}
+		if ctx.Err() != nil {
+			return "", ctx.Err()
+		}
+		errs = append(errs, fmt.Errorf("%s: %w", name, err))
 	}
 	return "", fmt.Errorf("版本 %s 缺少 SHA-256 校验清单（%w）", tag, errors.Join(errs...))
 }
@@ -333,12 +349,12 @@ func fetchSmallText(ctx context.Context, raw, api string) (string, error) {
 			continue
 		}
 		if ctx.Err() != nil {
-			errs = append(errs, ctx.Err())
-			break
+			return "", ctx.Err()
 		}
 		req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.u, nil)
 		if err != nil {
-			return "", err
+			errs = append(errs, err)
+			continue
 		}
 		req.Header.Set("User-Agent", "lumen-updater")
 		if t.api {
@@ -346,21 +362,34 @@ func fetchSmallText(ctx context.Context, raw, api string) (string, error) {
 		}
 		res, err := metaClient.Do(req)
 		if err != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			errs = append(errs, err)
+			continue
+		}
+		if res.StatusCode != http.StatusOK {
+			res.Body.Close()
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
+			errs = append(errs, fmt.Errorf("%s", res.Status))
 			continue
 		}
 		b, rerr := io.ReadAll(io.LimitReader(res.Body, maxChecksumLen+1))
 		res.Body.Close()
-		switch {
-		case res.StatusCode != http.StatusOK:
-			errs = append(errs, fmt.Errorf("%s", res.Status))
-		case rerr != nil:
+		if rerr != nil {
+			if ctx.Err() != nil {
+				return "", ctx.Err()
+			}
 			errs = append(errs, rerr)
-		case len(b) > maxChecksumLen:
-			errs = append(errs, errors.New("校验文件过大"))
-		default:
-			return string(b), nil
+			continue
 		}
+		if len(b) > maxChecksumLen {
+			errs = append(errs, errors.New("校验文件过大"))
+			continue
+		}
+		return string(b), nil
 	}
 	return "", errors.Join(errs...)
 }
@@ -375,12 +404,16 @@ func parseChecksums(text string) map[string]string {
 		}
 		hash := strings.ToLower(fields[0])
 		name := strings.TrimPrefix(fields[1], "*")
-		if !validSHA256(hash) || name == "" || name == "." || strings.ContainsAny(name, `/\`) || strings.Contains(name, "..") {
+		if !validSHA256(hash) || !isSafeAssetName(name) {
 			continue
 		}
 		out[name] = hash
 	}
 	return out
+}
+
+func isSafeAssetName(name string) bool {
+	return name != "" && name != "." && !strings.ContainsAny(name, `/\`) && !strings.Contains(name, "..")
 }
 
 func validSHA256(s string) bool {
