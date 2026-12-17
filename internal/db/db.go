@@ -2,6 +2,7 @@
 package db
 
 import (
+	"context"
 	"database/sql"
 	"embed"
 	"fmt"
@@ -109,6 +110,7 @@ func (d *DB) Migrate() error {
 		return err
 	}
 	sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+	ctx := context.Background()
 	for _, e := range entries {
 		var version int
 		if _, err := fmt.Sscanf(e.Name(), "%d_", &version); err != nil {
@@ -121,22 +123,67 @@ func (d *DB) Migrate() error {
 		if err != nil {
 			return err
 		}
-		tx, err := d.Begin()
-		if err != nil {
-			return err
-		}
-		if _, err := tx.Exec(string(body)); err != nil {
-			tx.Rollback()
-			return fmt.Errorf("migration %d: %w", version, err)
-		}
-		if _, err := tx.Exec(`INSERT INTO schema_migrations(version, applied_at)
-			VALUES (?, unixepoch())`, version); err != nil {
-			tx.Rollback()
-			return err
-		}
-		if err := tx.Commit(); err != nil {
+		if err := d.applyMigration(ctx, version, string(body)); err != nil {
 			return err
 		}
 	}
 	return nil
+}
+
+// applyMigration 在单条物理连接上执行单个迁移：
+// 事务外关闭外键约束以支持父表重建而不触发 ON DELETE CASCADE 清空子表，
+// 事务提交前执行 PRAGMA foreign_key_check 校验外键完整性，最后恢复外键约束。
+func (d *DB) applyMigration(ctx context.Context, version int, body string) error {
+	conn, err := d.Conn(ctx)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+
+	if _, err := conn.ExecContext(ctx, `PRAGMA foreign_keys = OFF`); err != nil {
+		return fmt.Errorf("migration %d disable foreign_keys: %w", version, err)
+	}
+	defer func() {
+		_, _ = conn.ExecContext(context.Background(), `PRAGMA foreign_keys = ON`)
+	}()
+
+	tx, err := conn.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, body); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("migration %d: %w", version, err)
+	}
+
+	rows, err := tx.QueryContext(ctx, `PRAGMA foreign_key_check`)
+	if err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("migration %d foreign_key_check: %w", version, err)
+	}
+	if rows.Next() {
+		var tbl, parent string
+		var rowid, fkid sql.NullInt64
+		_ = rows.Scan(&tbl, &rowid, &parent, &fkid)
+		_ = rows.Close()
+		_ = tx.Rollback()
+		return fmt.Errorf("migration %d foreign key violation: table=%s rowid=%v parent=%s fkid=%v",
+			version, tbl, rowid.Int64, parent, fkid.Int64)
+	}
+	if err := rows.Err(); err != nil {
+		_ = rows.Close()
+		_ = tx.Rollback()
+		return fmt.Errorf("migration %d foreign_key_check: %w", version, err)
+	}
+	if err := rows.Close(); err != nil {
+		_ = tx.Rollback()
+		return fmt.Errorf("migration %d foreign_key_check close: %w", version, err)
+	}
+
+	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations(version, applied_at)
+		VALUES (?, unixepoch())`, version); err != nil {
+		_ = tx.Rollback()
+		return err
+	}
+	return tx.Commit()
 }
