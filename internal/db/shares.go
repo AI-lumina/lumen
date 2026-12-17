@@ -61,8 +61,9 @@ const deviceColumns = `id, user_id, name, platform, version, agents, catalog_ena
 
 func scanDevice(sc func(...any) error) (*Device, error) {
 	var d Device
+	var userID sql.NullString
 	var agents string
-	err := sc(&d.ID, &d.UserID, &d.Name, &d.Platform, &d.Version, &agents, &d.CatalogEnabled,
+	err := sc(&d.ID, &userID, &d.Name, &d.Platform, &d.Version, &agents, &d.CatalogEnabled,
 		&d.AutoSyncOwn, &d.LastSeenAt, &d.CreatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -70,6 +71,7 @@ func scanDevice(sc func(...any) error) (*Device, error) {
 	if err != nil {
 		return nil, err
 	}
+	d.UserID = userID.String
 	d.Agents = []string{}
 	if err := json.Unmarshal([]byte(agents), &d.Agents); err != nil {
 		return nil, err
