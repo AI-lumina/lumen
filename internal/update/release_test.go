@@ -3,8 +3,10 @@ package update
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -401,5 +403,244 @@ func TestLatestChecksumsFallbackToAPIAsset(t *testing.T) {
 	}
 	if a, ok := rel.SelectAsset("windows", "amd64"); !ok || a.SHA256 != wantHash {
 		t.Fatalf("asset = %+v, ok=%v", a, ok)
+	}
+}
+
+func TestRepoAndEnvOverride(t *testing.T) {
+	t.Setenv("LUMEN_UPDATE_FEED", "")
+	t.Setenv("LUMEN_UPDATE_REPO", "")
+	if got := Repo(); got != DefaultRepo {
+		t.Fatalf("default Repo() = %q, want %q", got, DefaultRepo)
+	}
+
+	t.Setenv("LUMEN_UPDATE_REPO", "  acme/custom-lumen \t ")
+	if got := Repo(); got != "acme/custom-lumen" {
+		t.Fatalf("overridden Repo() = %q, want acme/custom-lumen", got)
+	}
+
+	wantHash := strings.Repeat("9", 64)
+	var requestedPath string
+	var srv *httptest.Server
+	srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/repos/acme/custom-lumen/releases/latest":
+			requestedPath = r.URL.Path
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"tag_name": "v1.2.3",
+				"html_url": srv.URL + "/acme/custom-lumen/releases/tag/v1.2.3",
+				"assets": []map[string]any{
+					{
+						"name":                 "lumen-v1.2.3-win64.zip",
+						"browser_download_url": srv.URL + "/acme/custom-lumen/releases/download/v1.2.3/lumen-v1.2.3-win64.zip",
+					},
+					{
+						"name":                 "lumen-v1.2.3.sha256",
+						"browser_download_url": srv.URL + "/acme/custom-lumen/releases/download/v1.2.3/lumen-v1.2.3.sha256",
+					},
+				},
+			})
+		case "/acme/custom-lumen/releases/download/v1.2.3/lumen-v1.2.3.sha256":
+			_, _ = w.Write([]byte(wantHash + "  lumen-v1.2.3-win64.zip\n"))
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+
+	oldAPI, oldWeb := githubAPIBase, githubWebBase
+	githubAPIBase, githubWebBase = srv.URL, srv.URL
+	defer func() { githubAPIBase, githubWebBase = oldAPI, oldWeb }()
+
+	rel, err := Latest(context.Background())
+	if err != nil {
+		t.Fatalf("Latest with custom repo: %v", err)
+	}
+	if requestedPath != "/repos/acme/custom-lumen/releases/latest" {
+		t.Fatalf("requestedPath = %q", requestedPath)
+	}
+	if rel.Version != "1.2.3" {
+		t.Fatalf("version = %q, want 1.2.3", rel.Version)
+	}
+}
+
+func TestLatestRejectsEmptyOrInvalidChecksum(t *testing.T) {
+	t.Setenv("LUMEN_UPDATE_FEED", "")
+	t.Setenv("LUMEN_UPDATE_REPO", "")
+
+	badHash := strings.Repeat("a", 64)
+	cases := []struct {
+		name string
+		body string
+	}{
+		{name: "empty body", body: "   \n\t\n"},
+		{name: "all invalid lines", body: strings.Join([]string{
+			"# comment line",
+			"not-a-hash  lumen-v0.5.0-win64.zip",
+			badHash + "  ../escape.zip",
+			badHash + "  dir/file.zip",
+			badHash + `  dir\file.zip`,
+		}, "\n")},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			var srv *httptest.Server
+			srv = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				switch r.URL.Path {
+				case "/repos/AI-lumina/lumen/releases/latest":
+					_ = json.NewEncoder(w).Encode(map[string]any{
+						"tag_name": "v0.5.0",
+						"assets": []map[string]any{
+							{
+								"name":                 "lumen-v0.5.0.sha256",
+								"browser_download_url": srv.URL + "/lumen-v0.5.0.sha256",
+							},
+						},
+					})
+				case "/lumen-v0.5.0.sha256":
+					_, _ = w.Write([]byte(tc.body))
+				default:
+					http.NotFound(w, r)
+				}
+			}))
+			defer srv.Close()
+
+			oldAPI, oldWeb := githubAPIBase, githubWebBase
+			githubAPIBase, githubWebBase = srv.URL, srv.URL
+			defer func() { githubAPIBase, githubWebBase = oldAPI, oldWeb }()
+
+			if _, err := Latest(context.Background()); err == nil {
+				t.Fatalf("expected error for %s checksum response", tc.name)
+			}
+		})
+	}
+}
+
+func TestSelectAssetPriorityAndCurrentAsset(t *testing.T) {
+	hZip := strings.Repeat("1", 64)
+	hExe := strings.Repeat("2", 64)
+	hCur := strings.Repeat("3", 64)
+
+	currentName := fmt.Sprintf("lumen-v0.7.0-%s-%s.zip", runtime.GOOS, runtime.GOARCH)
+	rel := &Release{
+		Version: "0.7.0",
+		Tag:     "v0.7.0",
+		Assets: map[string]Asset{
+			"lumen-v0.7.0-win64.zip": {
+				URL:    "https://example.test/lumen-v0.7.0-win64.zip",
+				SHA256: hZip,
+			},
+			"lumen-windows-amd64.exe": {
+				URL:    "https://example.test/lumen-windows-amd64.exe",
+				SHA256: hExe,
+			},
+			currentName: {
+				URL:    "https://example.test/" + currentName,
+				SHA256: hCur,
+			},
+		},
+	}
+
+	// windows/amd64 并存时优先命中 lumen-<tag>-win64.zip
+	winAsset, ok := rel.SelectAsset("windows", "amd64")
+	if !ok {
+		t.Fatal("SelectAsset(windows, amd64) not found")
+	}
+	if winAsset.Name != "lumen-v0.7.0-win64.zip" || winAsset.SHA256 != hZip {
+		t.Fatalf("expected win64.zip priority, got %+v", winAsset)
+	}
+
+	// CurrentAsset 委托 SelectAsset(runtime.GOOS, runtime.GOARCH)
+	curAsset, ok := rel.CurrentAsset()
+	wantAsset, wantOK := rel.SelectAsset(runtime.GOOS, runtime.GOARCH)
+	if !ok || !wantOK || curAsset != wantAsset || curAsset.Name == "" {
+		t.Fatalf("CurrentAsset() = (%+v, %v), want (%+v, %v)", curAsset, ok, wantAsset, wantOK)
+	}
+
+	var nilRel *Release
+	if _, ok := nilRel.CurrentAsset(); ok {
+		t.Fatal("expected false for nil Release CurrentAsset")
+	}
+}
+
+func TestReleaseVerify(t *testing.T) {
+	validHash := strings.Repeat("a", 64)
+	cases := []struct {
+		name    string
+		rel     *Release
+		wantErr bool
+	}{
+		{
+			name:    "nil release",
+			rel:     nil,
+			wantErr: true,
+		},
+		{
+			name: "invalid version",
+			rel: &Release{
+				Version: "not-a-semver",
+				Assets: map[string]Asset{
+					"lumen-v0.3.0-win64.zip": {URL: "https://example.test/a.zip", SHA256: validHash},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty assets",
+			rel: &Release{
+				Version: "0.3.0",
+				Assets:  map[string]Asset{},
+			},
+			wantErr: true,
+		},
+		{
+			name: "invalid sha256",
+			rel: &Release{
+				Version: "0.3.0",
+				Assets: map[string]Asset{
+					"lumen-v0.3.0-win64.zip": {URL: "https://example.test/a.zip", SHA256: "xyz"},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "empty url",
+			rel: &Release{
+				Version: "0.3.0",
+				Assets: map[string]Asset{
+					"lumen-v0.3.0-win64.zip": {URL: "   ", SHA256: validHash},
+				},
+			},
+			wantErr: true,
+		},
+		{
+			name: "valid release normalizes name and sha256",
+			rel: &Release{
+				Version: "0.3.0",
+				Assets: map[string]Asset{
+					"lumen-v0.3.0-win64.zip": {URL: "https://example.test/a.zip", SHA256: strings.ToUpper(validHash)},
+				},
+			},
+			wantErr: false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			err := tc.rel.verify()
+			if tc.wantErr {
+				if err == nil {
+					t.Fatalf("expected verify error for %s", tc.name)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unexpected verify error: %v", err)
+			}
+			a := tc.rel.Assets["lumen-v0.3.0-win64.zip"]
+			if a.Name != "lumen-v0.3.0-win64.zip" || a.SHA256 != validHash {
+				t.Fatalf("verify did not normalize asset: %+v", a)
+			}
+		})
 	}
 }
