@@ -66,6 +66,9 @@ func StageBinaryFor(ctx context.Context, rel *Release, exe, goos, goarch string)
 	if rel == nil {
 		return "", errors.New("未提供可用的发布信息")
 	}
+	if strings.TrimSpace(exe) == "" {
+		return "", errors.New("可执行文件路径不能为空")
+	}
 	asset, ok := rel.SelectAsset(goos, goarch)
 	if !ok {
 		return "", fmt.Errorf("版本 %s 未提供适用于 %s/%s 的安装包", rel.Version, goos, goarch)
@@ -77,7 +80,11 @@ func StageBinaryFor(ctx context.Context, rel *Release, exe, goos, goarch string)
 	isZip := strings.HasSuffix(strings.ToLower(asset.Name), ".zip")
 	if !isZip {
 		if err := downloadFile(ctx, asset, stagePath); err != nil {
+			_ = os.Remove(stagePath)
 			dropEmptyStage(stagePath)
+			return "", err
+		}
+		if err := verifyStagedFile(stagePath); err != nil {
 			return "", err
 		}
 		_ = os.Chmod(stagePath, 0o755)
@@ -104,11 +111,33 @@ func StageBinaryFor(ctx context.Context, rel *Release, exe, goos, goarch string)
 		dropEmptyStage(stagePath)
 		return "", err
 	}
+	_ = os.Remove(zipPath)
+	if err := verifyStagedFile(stagePath); err != nil {
+		return "", err
+	}
 	_ = os.Chmod(stagePath, 0o755)
 	return stagePath, nil
 }
 
+func verifyStagedFile(stagePath string) error {
+	fi, err := os.Stat(stagePath)
+	if err != nil {
+		_ = os.Remove(stagePath)
+		dropEmptyStage(stagePath)
+		return fmt.Errorf("校验暂存文件失败：%w", err)
+	}
+	if fi.IsDir() || fi.Size() <= 0 {
+		_ = os.Remove(stagePath)
+		dropEmptyStage(stagePath)
+		return errors.New("暂存的新版本文件为空或无效，已取消更新")
+	}
+	return nil
+}
+
 func binaryStagePath(exe string) (string, error) {
+	if strings.TrimSpace(exe) == "" {
+		return "", errors.New("可执行文件路径不能为空")
+	}
 	dir := filepath.Dir(exe)
 	name := filepath.Base(exe) + ".new"
 	if !Writable(dir) {
@@ -174,12 +203,30 @@ func dropEmptyStage(staged string) {
 	}
 }
 
-// RemoveOld 清理上次更新遗留的 .old / .old-* 文件。
+// RemoveOld 清理上次更新遗留的 .old / .old-* 及 .blocked / .blocked-* 文件。
 func RemoveOld(exe string) {
-	_ = os.Remove(exe + ".old")
-	olds, _ := filepath.Glob(exe + ".old-*")
-	for _, o := range olds {
-		_ = os.Remove(o)
+	if strings.TrimSpace(exe) == "" {
+		return
+	}
+	dir := filepath.Dir(exe)
+	base := filepath.Base(exe)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	oldExact := base + ".old"
+	oldPrefix := base + ".old-"
+	blockedExact := base + ".blocked"
+	blockedPrefix := base + ".blocked-"
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if name == oldExact || strings.HasPrefix(name, oldPrefix) ||
+			name == blockedExact || strings.HasPrefix(name, blockedPrefix) {
+			_ = os.Remove(filepath.Join(dir, name))
+		}
 	}
 }
 

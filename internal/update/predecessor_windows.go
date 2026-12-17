@@ -4,6 +4,7 @@ package update
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strings"
 	"time"
@@ -58,7 +59,7 @@ func awaitExit(h windows.Handle, pid uint32, limit time.Duration) bool {
 	for {
 		left := time.Until(deadline)
 		if left <= 0 {
-			return false
+			return waitHandle(h, 0)
 		}
 		if waitHandle(h, min(left, 250*time.Millisecond)) {
 			return true
@@ -101,9 +102,14 @@ func processThreads(pid uint32) uint32 {
 func waitHandle(h windows.Handle, maxWait time.Duration) bool {
 	ms := uint32(0)
 	if maxWait > 0 {
-		ms = uint32(maxWait / time.Millisecond)
-		if ms == 0 {
+		raw := maxWait / time.Millisecond
+		switch {
+		case raw <= 0:
 			ms = 1
+		case raw >= math.MaxUint32:
+			ms = math.MaxUint32 - 1
+		default:
+			ms = uint32(raw)
 		}
 	}
 	ev, err := windows.WaitForSingleObject(h, ms)

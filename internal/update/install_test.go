@@ -353,3 +353,163 @@ func TestReplacedAndRemoveStaleStage(t *testing.T) {
 		t.Fatalf("expected different-content staged file %s preserved, err=%v", newerBeside, err)
 	}
 }
+
+func TestRemoveOldHandlesBlockedAndGlobMetaChars(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "dir[v1]")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	exe := filepath.Join(dir, "lumen.exe")
+	if err := os.WriteFile(exe, []byte("current"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	toRemove := []string{
+		exe + ".old",
+		exe + ".old-2",
+		exe + ".blocked",
+		exe + ".blocked-2",
+	}
+	for _, p := range toRemove {
+		if err := os.WriteFile(p, []byte("trash"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	keep := exe + ".keep"
+	if err := os.WriteFile(keep, []byte("stay"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	RemoveOld(exe)
+
+	for _, p := range toRemove {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed by RemoveOld", p)
+		}
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("expected unrelated file %s kept, err=%v", keep, err)
+	}
+}
+
+func TestStageAndInstallRejectEmptyOrInvalid(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "lumen.exe")
+	if err := os.WriteFile(exe, []byte("running-exe"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	cacheRoot := t.TempDir()
+	oldCache := stageCacheDir
+	stageCacheDir = func() (string, error) { return cacheRoot, nil }
+	t.Cleanup(func() { stageCacheDir = oldCache })
+
+	// 1) 空 exe 路径被拒绝
+	relDummy := &Release{
+		Version: "0.3.0",
+		Tag:     "v0.3.0",
+		Assets: map[string]Asset{
+			"lumen-windows-amd64.exe": {Name: "lumen-windows-amd64.exe", URL: "http://127.0.0.1/a", Size: 1, SHA256: sha256Hex([]byte("x"))},
+		},
+	}
+	if _, err := StageBinaryFor(context.Background(), relDummy, "   ", "windows", "amd64"); err == nil {
+		t.Fatal("expected error for blank exe path in StageBinaryFor")
+	}
+
+	// 2) 裸 exe 下载失败时应清理残留文件与空暂存目录
+	failSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		http.Error(w, "not found", http.StatusNotFound)
+	}))
+	defer failSrv.Close()
+	relFail := &Release{
+		Version: "0.3.0",
+		Tag:     "v0.3.0",
+		Assets: map[string]Asset{
+			"lumen-windows-amd64.exe": {
+				Name:   "lumen-windows-amd64.exe",
+				URL:    failSrv.URL + "/missing.exe",
+				Size:   10,
+				SHA256: sha256Hex([]byte("0123456789")),
+			},
+		},
+	}
+	if _, err := StageBinaryFor(context.Background(), relFail, exe, "windows", "amd64"); err == nil {
+		t.Fatal("expected error when bare exe download fails")
+	}
+	if _, err := os.Stat(cacheStageFor(exe)); !os.IsNotExist(err) {
+		t.Fatalf("expected empty cache stage dir cleaned after failed bare download")
+	}
+
+	// 3) 0 字节裸 exe 被 StageBinaryFor 拒绝并清理
+	emptyHash := sha256Hex(nil)
+	emptySrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer emptySrv.Close()
+	relEmptyBare := &Release{
+		Version: "0.3.0",
+		Tag:     "v0.3.0",
+		Assets: map[string]Asset{
+			"lumen-windows-amd64.exe": {
+				Name:   "lumen-windows-amd64.exe",
+				URL:    emptySrv.URL + "/empty.exe",
+				Size:   0,
+				SHA256: emptyHash,
+			},
+		},
+	}
+	if _, err := StageBinaryFor(context.Background(), relEmptyBare, exe, "windows", "amd64"); err == nil {
+		t.Fatal("expected error when bare exe is 0 bytes")
+	}
+	if _, err := os.Stat(cacheStageFor(exe)); !os.IsNotExist(err) {
+		t.Fatalf("expected empty cache stage dir cleaned after 0-byte bare exe")
+	}
+
+	// 4) zip 内含 0 字节 lumen.exe 也被 StageBinaryFor 拒绝并清理
+	emptyZip := makeTestZip(t, map[string][]byte{"lumen.exe": {}})
+	emptyZipSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write(emptyZip)
+	}))
+	defer emptyZipSrv.Close()
+	relEmptyZip := &Release{
+		Version: "0.3.0",
+		Tag:     "v0.3.0",
+		Assets: map[string]Asset{
+			"lumen-v0.3.0-win64.zip": {
+				Name:   "lumen-v0.3.0-win64.zip",
+				URL:    emptyZipSrv.URL + "/empty.zip",
+				Size:   int64(len(emptyZip)),
+				SHA256: sha256Hex(emptyZip),
+			},
+		},
+	}
+	if _, err := StageBinaryFor(context.Background(), relEmptyZip, exe, "windows", "amd64"); err == nil {
+		t.Fatal("expected error when extracted zip exe is 0 bytes")
+	}
+	if _, err := os.Stat(cacheStageFor(exe)); !os.IsNotExist(err) {
+		t.Fatalf("expected empty cache stage dir cleaned after 0-byte zip exe")
+	}
+
+	// 5) InstallBinaryAside 拒绝 0 字节及缺失的 staged 文件，不误报 *BlockedError 且保留原 exe
+	zeroStaged := filepath.Join(dir, "lumen.exe.zero")
+	if err := os.WriteFile(zeroStaged, nil, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	_, err := InstallBinaryAside(zeroStaged, exe)
+	if err == nil {
+		t.Fatal("expected error for 0-byte staged file in InstallBinaryAside")
+	}
+	var be *BlockedError
+	if errors.As(err, &be) {
+		t.Fatalf("0-byte staged file must not be reported as *BlockedError: %v", err)
+	}
+	if _, statErr := os.Stat(zeroStaged); !os.IsNotExist(statErr) {
+		t.Fatalf("expected 0-byte staged file cleaned up")
+	}
+	if _, err := InstallBinaryAside(filepath.Join(dir, "does-not-exist"), exe); err == nil {
+		t.Fatal("expected error for missing staged file in InstallBinaryAside")
+	}
+	kept, _ := os.ReadFile(exe)
+	if string(kept) != "running-exe" {
+		t.Fatalf("expected running exe untouched, got %q", kept)
+	}
+}

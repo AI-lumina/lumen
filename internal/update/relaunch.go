@@ -23,6 +23,7 @@ const (
 var (
 	canStart   = trialStart
 	renameFile = os.Rename
+	removeFile = os.Remove
 	moveInFn   = moveIn
 	asideWaits = []time.Duration{
 		100 * time.Millisecond,
@@ -67,6 +68,21 @@ func (n *trialNote) note(path string) {
 
 // InstallBinaryAside 将 staged 换入 exe，并在 Windows 上返回旧 exe 被移位到的路径（便于启动失败时回滚）。
 func InstallBinaryAside(staged, exe string) (string, error) {
+	if strings.TrimSpace(staged) == "" || strings.TrimSpace(exe) == "" {
+		return "", errors.New("暂存文件或目标可执行文件路径不能为空")
+	}
+	fi, err := os.Stat(staged)
+	if err != nil {
+		return "", fmt.Errorf("待安装的新版本文件不可用：%w", err)
+	}
+	if fi.IsDir() || fi.Size() <= 0 {
+		if !fi.IsDir() {
+			_ = os.Remove(staged)
+			dropEmptyStage(staged)
+		}
+		return "", errors.New("待安装的新版本文件为空或无效，已取消替换")
+	}
+
 	var old string
 	if runtime.GOOS == "windows" {
 		if !trialled.passed(staged) {
@@ -173,14 +189,25 @@ func moveAside(exe string) (string, error) {
 	}
 }
 
-func nextOldName(exe string) string {
-	name := exe + ".old"
-	for n := 2; ; n++ {
-		if _, err := os.Lstat(name); os.IsNotExist(err) {
+const maxSuffixAttempts = 1000
+
+func nextSuffixedName(exe, suffix string) string {
+	name := exe + suffix
+	for n := 2; n <= maxSuffixAttempts; n++ {
+		if _, err := os.Lstat(name); err != nil {
 			return name
 		}
-		name = fmt.Sprintf("%s.old-%d", exe, n)
+		name = fmt.Sprintf("%s%s-%d", exe, suffix, n)
 	}
+	return fmt.Sprintf("%s%s-%d", exe, suffix, time.Now().UnixNano())
+}
+
+func nextOldName(exe string) string {
+	return nextSuffixedName(exe, ".old")
+}
+
+func nextBlockedName(exe string) string {
+	return nextSuffixedName(exe, ".blocked")
 }
 
 var launchFn = func(exe string, args, env []string) (<-chan struct{}, func(), error) {
@@ -267,6 +294,9 @@ func awaitStarted(marker string, exited <-chan struct{}, kill func()) error {
 			}
 			return errors.New("新版本启动后立即退出")
 		case <-deadline:
+			if markerWritten(marker) {
+				return nil
+			}
 			if kill != nil {
 				kill()
 			}
@@ -288,10 +318,10 @@ func markerWritten(path string) bool {
 func putBack(exe, old string) error {
 	var err error
 	for i := 0; ; i++ {
-		if err = os.Remove(exe); err == nil || os.IsNotExist(err) {
+		if err = removeFile(exe); err == nil || os.IsNotExist(err) {
 			break
 		}
-		if err = os.Rename(exe, exe+".blocked"); err == nil {
+		if err = renameFile(exe, nextBlockedName(exe)); err == nil {
 			break
 		}
 		if i >= len(asideWaits) {
@@ -299,7 +329,7 @@ func putBack(exe, old string) error {
 		}
 		time.Sleep(asideWaits[i])
 	}
-	if err := os.Rename(old, exe); err != nil {
+	if err := moveInFn(old, exe); err != nil {
 		return fmt.Errorf("无法还原旧版本 %s：%w", filepath.Base(exe), err)
 	}
 	return nil
@@ -311,7 +341,7 @@ func AwaitPredecessor() {
 	pidStr := strings.TrimSpace(os.Getenv(replacesEnv))
 	_ = os.Unsetenv(replacesEnv)
 	pid, err := strconv.Atoi(pidStr)
-	if err != nil || pid <= 0 {
+	if err != nil || pid <= 0 || pid == os.Getpid() {
 		return
 	}
 	awaitGone(pid)

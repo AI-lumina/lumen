@@ -152,3 +152,81 @@ func TestReportStartedWritesPID(t *testing.T) {
 		t.Fatalf("expected exactly one %s entry, got %d", replacesEnv, replacesCount)
 	}
 }
+
+func TestPutBackAvoidsExistingBlocked(t *testing.T) {
+	dir := t.TempDir()
+	exe := filepath.Join(dir, "lumen.exe")
+	old := filepath.Join(dir, "lumen.exe.old")
+	existingBlocked := exe + ".blocked"
+	if err := os.WriteFile(exe, []byte("bad-new-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(old, []byte("good-old-bin"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(existingBlocked, []byte("previous-blocked"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+
+	oldRemove := removeFile
+	oldMoveIn := moveInFn
+	oldWaits := asideWaits
+	asideWaits = []time.Duration{time.Millisecond}
+	moveInCalled := false
+	moveInFn = func(from, to string) error {
+		moveInCalled = true
+		return os.Rename(from, to)
+	}
+	removeFile = func(path string) error {
+		if path == exe {
+			return errors.New("simulated locked exe cannot remove")
+		}
+		return os.Remove(path)
+	}
+	t.Cleanup(func() {
+		removeFile = oldRemove
+		moveInFn = oldMoveIn
+		asideWaits = oldWaits
+	})
+
+	if err := putBack(exe, old); err != nil {
+		t.Fatalf("putBack: %v", err)
+	}
+	if !moveInCalled {
+		t.Fatal("expected putBack to restore old via moveInFn")
+	}
+	gotExe, err := os.ReadFile(exe)
+	if err != nil || string(gotExe) != "good-old-bin" {
+		t.Fatalf("exe after putBack = %q (err=%v), want good-old-bin", gotExe, err)
+	}
+	gotPrevBlocked, err := os.ReadFile(existingBlocked)
+	if err != nil || string(gotPrevBlocked) != "previous-blocked" {
+		t.Fatalf("existing .blocked should not be overwritten, got %q (err=%v)", gotPrevBlocked, err)
+	}
+	blocked2 := exe + ".blocked-2"
+	gotBlocked2, err := os.ReadFile(blocked2)
+	if err != nil || string(gotBlocked2) != "bad-new-bin" {
+		t.Fatalf("expected bad exe moved to %s, got %q (err=%v)", blocked2, gotBlocked2, err)
+	}
+
+	RemoveOld(exe)
+	for _, p := range []string{existingBlocked, blocked2} {
+		if _, err := os.Stat(p); !os.IsNotExist(err) {
+			t.Fatalf("expected %s removed by RemoveOld", p)
+		}
+	}
+}
+
+func TestAwaitPredecessorIgnoresSelfPID(t *testing.T) {
+	t.Setenv(replacesEnv, strconv.Itoa(os.Getpid()))
+	t.Setenv(startedEnv, "")
+
+	start := time.Now()
+	AwaitPredecessor()
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Fatalf("AwaitPredecessor should immediately ignore self PID, took %s", elapsed)
+	}
+	if got := os.Getenv(replacesEnv); got != "" {
+		t.Fatalf("expected %s unset after AwaitPredecessor, got %q", replacesEnv, got)
+	}
+}
