@@ -21,17 +21,27 @@ type BlockedError struct {
 }
 
 func (e *BlockedError) Error() string {
-	detail := ""
-	if e.Err != nil {
-		detail = e.Err.Error()
+	if e == nil {
+		return ""
 	}
 	if e.Policy {
-		return "Windows 阻止了新版本启动（" + detail + "）：可能受到 Smart App Control 或应用控制策略拦截，请前往 GitHub 发布页手工下载运行"
+		if e.Err == nil {
+			return "Windows 阻止了新版本启动：可能受到 Smart App Control 或应用控制策略拦截，请前往 GitHub 发布页手工下载运行"
+		}
+		return "Windows 阻止了新版本启动（" + e.Err.Error() + "）：可能受到 Smart App Control 或应用控制策略拦截，请前往 GitHub 发布页手工下载运行"
 	}
-	return "新版本无法启动（已自动回滚旧版本）：" + detail
+	if e.Err == nil {
+		return "新版本无法启动（已自动回滚旧版本）"
+	}
+	return "新版本无法启动（已自动回滚旧版本）：" + e.Err.Error()
 }
 
-func (e *BlockedError) Unwrap() error { return e.Err }
+func (e *BlockedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // Blocked 是落盘在 stateDir/update-blocked.json 的拦截记录。
 type Blocked struct {
@@ -64,11 +74,17 @@ func writeJSONAtomic(path string, v any) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	if err := os.Rename(tmp, path); err != nil {
-		_ = os.Remove(tmp)
-		return err
+	var renameErr error
+	for attempt := range 5 {
+		if renameErr = os.Rename(tmp, path); renameErr == nil {
+			return nil
+		}
+		if attempt < 4 {
+			time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+		}
 	}
-	return nil
+	_ = os.Remove(tmp)
+	return renameErr
 }
 
 // NoteBlocked 记录某版本在本机无法启动，自动检查将不再重复下载该版本。
@@ -79,7 +95,7 @@ func NoteBlocked(stateDir, ver string, err error) Blocked {
 	}
 	b := Blocked{Version: NormalizeVersion(ver), Error: errMsg, At: time.Now()}
 	var be *BlockedError
-	if errors.As(err, &be) {
+	if errors.As(err, &be) && be != nil {
 		if be.Err != nil {
 			b.Error = be.Err.Error()
 		}
@@ -102,7 +118,14 @@ func ReadBlocked(stateDir, current string) *Blocked {
 		return nil
 	}
 	var b Blocked
-	if json.Unmarshal(data, &b) != nil || b.Version == "" || !Newer(b.Version, current) {
+	if json.Unmarshal(data, &b) != nil || parseSemver(b.Version) == nil {
+		_ = os.Remove(p)
+		return nil
+	}
+	if parseSemver(current) == nil {
+		return nil
+	}
+	if !Newer(b.Version, current) {
 		_ = os.Remove(p)
 		return nil
 	}
@@ -135,7 +158,8 @@ func NoteDismissed(stateDir, ver string, now time.Time) error {
 
 // IsDismissed 报告 ver 的顶栏胶囊在 now 时刻是否仍处于 24h 静默期内。
 func IsDismissed(stateDir, ver string, now time.Time) bool {
-	if stateDir == "" || ver == "" {
+	wantVer := NormalizeVersion(ver)
+	if stateDir == "" || wantVer == "" {
 		return false
 	}
 	data, err := os.ReadFile(filepath.Join(stateDir, dismissedFileName))
@@ -143,11 +167,13 @@ func IsDismissed(stateDir, ver string, now time.Time) bool {
 		return false
 	}
 	var rec dismissedRecord
-	if json.Unmarshal(data, &rec) != nil || rec.Version == "" {
+	if json.Unmarshal(data, &rec) != nil {
 		return false
 	}
-	if NormalizeVersion(ver) != NormalizeVersion(rec.Version) {
+	recVer := NormalizeVersion(rec.Version)
+	if recVer == "" || wantVer != recVer {
 		return false
 	}
-	return now.Sub(rec.At) < DismissWindow
+	d := now.Sub(rec.At)
+	return !rec.At.IsZero() && d >= 0 && d < DismissWindow
 }

@@ -18,6 +18,8 @@ func TestReleased(t *testing.T) {
 		{"v0.2.0-dirty", false},
 		{"v0.2.0-3-g0bcb2cc", false},
 		{"v0.2.0-3-g0bcb2cc-dirty", false},
+		{"v0.2.0-beta.1-3-g0bcb2cc", false},
+		{"v0.2.0-beta.1-3-g0bcb2cc-dirty", false},
 		{"0bcb2cc-dirty", false},
 		{"v0.2", false},
 		{"v0.-2.0", false},

@@ -93,8 +93,9 @@ func onAPIRoute(ctx context.Context) bool {
 
 // CheckMirror 校验 CLI 传入的镜像前缀（允许 http/https）。
 func CheckMirror(prefix string) error {
-	u, err := url.Parse(strings.TrimSpace(prefix))
-	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || strings.ContainsAny(prefix, " \t\r\n") {
+	prefix = strings.TrimSpace(prefix)
+	u, err := url.Parse(prefix)
+	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Hostname() == "" || strings.ContainsAny(prefix, " \t\r\n") {
 		return fmt.Errorf("镜像前缀应为 http(s):// 地址（例如 https://ghfast.top/），收到 %q", prefix)
 	}
 	return nil
@@ -104,7 +105,7 @@ func CheckMirror(prefix string) error {
 func CheckMirrorURL(prefix string) error {
 	prefix = strings.TrimSpace(prefix)
 	u, err := url.Parse(prefix)
-	if err != nil || u.Scheme != "https" || u.Host == "" || strings.ContainsAny(prefix, " \t\r\n") {
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || strings.ContainsAny(prefix, " \t\r\n") {
 		return errors.New("镜像前缀必须是完整的 https:// 地址（例如 https://ghfast.top/）")
 	}
 	return nil
@@ -116,8 +117,11 @@ func CheckProxy(proxy string) error {
 	if proxy == "direct" {
 		return nil
 	}
+	if strings.ContainsAny(proxy, " \t\r\n") {
+		return fmt.Errorf("代理地址格式错误（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）：%q", RedactProxy(proxy))
+	}
 	u, err := url.Parse(proxy)
-	if err != nil || u.Host == "" {
+	if err != nil || u.Hostname() == "" {
 		return fmt.Errorf("代理地址格式错误（示例：http://127.0.0.1:7890 或 socks5://127.0.0.1:1080）：%q", RedactProxy(proxy))
 	}
 	switch u.Scheme {
@@ -131,19 +135,32 @@ func CheckProxy(proxy string) error {
 // RedactProxy 剥离代理 URL 中的用户名与密码，防止泄露到错误文案或日志。
 func RedactProxy(proxy string) string {
 	trimmed := strings.TrimSpace(proxy)
-	u, err := url.Parse(trimmed)
-	if err != nil || u.User == nil {
-		return trimmed
+	if u, err := url.Parse(trimmed); err == nil && u.User != nil {
+		u.User = nil
+		s := u.String()
+		if prefix := u.Scheme + "://"; u.Scheme != "" && strings.HasPrefix(s, prefix) {
+			return prefix + "***@" + strings.TrimPrefix(s, prefix)
+		}
+		if strings.HasPrefix(s, "//") {
+			return "//***@" + strings.TrimPrefix(s, "//")
+		}
+		return "***@" + s
 	}
-	u.User = nil
-	s := u.String()
-	if prefix := u.Scheme + "://"; u.Scheme != "" && strings.HasPrefix(s, prefix) {
-		return prefix + "***@" + strings.TrimPrefix(s, prefix)
+	// 兜底脱敏：处理 url.Parse 失败（如密码含未转义 %）或无 scheme 的 user:pass@host。
+	start := 0
+	if i := strings.Index(trimmed, "://"); i >= 0 {
+		start = i + 3
+	} else if strings.HasPrefix(trimmed, "//") {
+		start = 2
 	}
-	if strings.HasPrefix(s, "//") {
-		return "//***@" + strings.TrimPrefix(s, "//")
+	end := len(trimmed)
+	if sep := strings.IndexAny(trimmed[start:], "/?#"); sep >= 0 {
+		end = start + sep
 	}
-	return "***@" + s
+	if at := strings.LastIndexByte(trimmed[start:end], '@'); at >= 0 {
+		return trimmed[:start] + "***" + trimmed[start+at:]
+	}
+	return trimmed
 }
 
 func mirrored(prefix, raw string) string {
@@ -173,6 +190,9 @@ type MirrorError struct {
 }
 
 func (e *MirrorError) Error() string {
+	if e == nil {
+		return ""
+	}
 	if e.Err == nil {
 		return "经镜像 " + e.Mirror + " 下载失败"
 	}
@@ -182,12 +202,17 @@ func (e *MirrorError) Error() string {
 	return "经镜像 " + e.Mirror + " 下载失败：" + e.Err.Error()
 }
 
-func (e *MirrorError) Unwrap() error { return e.Err }
+func (e *MirrorError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.Err
+}
 
 // MirrorOf 提取错误中包含的镜像地址；非镜像错误返回空串。
 func MirrorOf(err error) string {
 	var m *MirrorError
-	if errors.As(err, &m) {
+	if errors.As(err, &m) && m != nil {
 		return m.Mirror
 	}
 	return ""

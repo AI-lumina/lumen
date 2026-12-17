@@ -12,8 +12,14 @@ func TestCheckMirrorAndMirrored(t *testing.T) {
 	if err := CheckMirror("https://ghfast.top/"); err != nil {
 		t.Fatalf("CheckMirror valid https: %v", err)
 	}
+	if err := CheckMirror("  https://ghfast.top/  "); err != nil {
+		t.Fatalf("CheckMirror trimmed https: %v", err)
+	}
 	if err := CheckMirror("http://127.0.0.1:8080"); err != nil {
 		t.Fatalf("CheckMirror valid http: %v", err)
+	}
+	if err := CheckMirror("http://:8080"); err == nil {
+		t.Fatal("expected empty hostname mirror rejected")
 	}
 	if err := CheckMirror("ftp://bad.example"); err == nil {
 		t.Fatal("expected ftp mirror rejected")
@@ -23,6 +29,9 @@ func TestCheckMirrorAndMirrored(t *testing.T) {
 	}
 	if err := CheckMirrorURL("http://insecure.example"); err == nil {
 		t.Fatal("expected http mirror rejected by CheckMirrorURL")
+	}
+	if err := CheckMirrorURL("https://:443"); err == nil {
+		t.Fatal("expected empty hostname mirror rejected by CheckMirrorURL")
 	}
 	if err := CheckMirrorURL("https://ghfast.top"); err != nil {
 		t.Fatalf("CheckMirrorURL valid https: %v", err)
@@ -69,15 +78,29 @@ func TestCheckProxyAndRedact(t *testing.T) {
 			t.Errorf("CheckProxy(%q) unexpected err: %v", ok, err)
 		}
 	}
-	err := CheckProxy("ftp://alice:secret123@proxy.example:21")
-	if err == nil {
-		t.Fatal("expected ftp proxy rejected")
+	for _, bad := range []string{
+		"http://:8080",
+		"http://127.0.0.1:7890/bad path",
+		"http://alice:sec%ret@127.0.0.1:7890",
+		"alice:secret123@127.0.0.1:7890",
+		"ftp://alice:secret123@proxy.example:21",
+	} {
+		err := CheckProxy(bad)
+		if err == nil {
+			t.Fatalf("CheckProxy(%q) expected error", bad)
+		}
+		if strings.Contains(err.Error(), "secret123") || strings.Contains(err.Error(), "sec%ret") {
+			t.Fatalf("CheckProxy(%q) leaked password: %v", bad, err)
+		}
 	}
-	if strings.Contains(err.Error(), "secret123") {
-		t.Fatalf("proxy error leaked password: %v", err)
-	}
-	if got := RedactProxy("http://alice:secret123@127.0.0.1:7890"); strings.Contains(got, "secret123") || !strings.Contains(got, "***@127.0.0.1:7890") {
+	if got := RedactProxy("http://alice:secret123@127.0.0.1:7890"); got != "http://***@127.0.0.1:7890" {
 		t.Fatalf("RedactProxy = %q", got)
+	}
+	if got := RedactProxy("http://alice:sec%ret@127.0.0.1:7890"); got != "http://***@127.0.0.1:7890" {
+		t.Fatalf("RedactProxy invalid percent = %q", got)
+	}
+	if got := RedactProxy("alice:secret123@127.0.0.1:7890"); got != "***@127.0.0.1:7890" {
+		t.Fatalf("RedactProxy no scheme = %q", got)
 	}
 	if got := RedactProxy("  http://127.0.0.1:7890  "); got != "http://127.0.0.1:7890" {
 		t.Fatalf("RedactProxy no userinfo = %q", got)
@@ -129,6 +152,18 @@ func TestNetworkContextAndErrors(t *testing.T) {
 	}
 	if !strings.Contains(me.Error(), "https://ghfast.top") {
 		t.Fatalf("MirrorError.Error() = %q", me.Error())
+	}
+
+	var nilMirrorErr *MirrorError
+	if nilMirrorErr.Error() != "" || nilMirrorErr.Unwrap() != nil {
+		t.Fatalf("nil MirrorError should be safe: err=%q unwrap=%v", nilMirrorErr.Error(), nilMirrorErr.Unwrap())
+	}
+	if got := MirrorOf(nilMirrorErr); got != "" {
+		t.Fatalf("MirrorOf(typed nil) = %q, want empty", got)
+	}
+	emptyErrMirror := &MirrorError{Mirror: "https://ghfast.top"}
+	if emptyErrMirror.Unwrap() != nil || !strings.Contains(emptyErrMirror.Error(), "https://ghfast.top") {
+		t.Fatalf("MirrorError with nil Err = %q", emptyErrMirror.Error())
 	}
 }
 

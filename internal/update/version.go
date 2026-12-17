@@ -7,7 +7,7 @@ import (
 	"strings"
 )
 
-var describeRe = regexp.MustCompile(`^\d+-g[0-9a-f]+`)
+var describeRe = regexp.MustCompile(`(?:^|-)\d+-g[0-9a-f]+(?:-|$)`)
 
 type semver struct {
 	n   [3]int
