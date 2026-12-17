@@ -3,7 +3,6 @@ package api
 import (
 	"encoding/json"
 	"os"
-	"path/filepath"
 	"testing"
 	"time"
 
@@ -26,7 +25,7 @@ func TestRepairTranscriptDerived(t *testing.T) {
 	}
 	row, _ := f.ingest(t, "owner", string(raw))
 	lost, _ := f.ingest(t, "owner", plainTranscript("sess-lost", "hi", `~\x`))
-	if err := os.Remove(filepath.Join(f.s.BlobDir, "transcripts", f.owner.ID, lost+".json")); err != nil {
+	if err := os.Remove(f.s.transcriptByIDPath(lost)); err != nil {
 		t.Fatal(err)
 	}
 	derived := func(id string) (int, string) {
@@ -114,7 +113,7 @@ func TestRepairTranscriptAgentTime(t *testing.T) {
 	}
 	row, _ := f.ingest(t, "owner", string(raw))
 	lost, _ := f.ingest(t, "owner", plainTranscript("sess-lost-time", "hi", `~\x`))
-	if err := os.Remove(filepath.Join(f.s.BlobDir, "transcripts", f.owner.ID, lost+".json")); err != nil {
+	if err := os.Remove(f.s.transcriptByIDPath(lost)); err != nil {
 		t.Fatal(err)
 	}
 	reset := func() {

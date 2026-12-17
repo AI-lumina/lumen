@@ -39,13 +39,26 @@ func (s *Server) handleDeviceRegister(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request")
 		return
 	}
-	dev, err := s.DB.UpsertDevice(UserFrom(r).ID, SessionHashFrom(r), db.DeviceUpsert{
+	upsert := db.DeviceUpsert{
 		Name:           in.Name,
 		Platform:       in.Platform,
 		Version:        in.Version,
 		Agents:         in.Agents,
 		CatalogEnabled: in.CatalogEnabled,
-	})
+	}
+	var (
+		dev *db.Device
+		err error
+	)
+	if d := DeviceFrom(r); d != nil {
+		dev, err = s.DB.UpdateDeviceMetadataByID(d.ID, upsert)
+		if errors.Is(err, db.ErrNotFound) {
+			writeErr(w, 404, "not_found")
+			return
+		}
+	} else {
+		dev, err = s.DB.UpsertDevice(UserFrom(r).ID, SessionHashFrom(r), upsert)
+	}
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -161,6 +174,15 @@ func (s *Server) handleDeviceJobs(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set(share.LongPollHeader, "1")
 		s.waitForJob(r.Context(), dev.ID, wait)
 	}
+	if dev.UserID == "" {
+		// 未绑定设备无分享/安装指令，直接返回空列表以保持心跳与长轮询健康在线。
+		writeJSON(w, 200, share.JobsResponse{
+			Jobs:    []share.Job{},
+			Revoked: []share.ShareRef{},
+			Updates: []share.UpdateRef{},
+		})
+		return
+	}
 	jobs, err := s.DB.ListPendingJobs(dev.ID)
 	if err != nil {
 		writeErr(w, 500, "internal")
@@ -264,6 +286,10 @@ func (s *Server) handleJobResult(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if dev.UserID == "" {
+		writeErr(w, 401, "user_login_required")
+		return
+	}
 	jobID := chi.URLParam(r, "id")
 	job, err := s.DB.GetJob(jobID)
 	if err != nil {
@@ -350,10 +376,19 @@ func (s *Server) handleDeviceCatalog(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"ok": true})
 }
 
+// resolveBearerDevice 统一解析设备侧 Bearer 请求的设备记录：
+// 持久设备令牌（DeviceFrom）优先，否则回退老 CLI 会话哈希（DeviceBySession）。
+func (s *Server) resolveBearerDevice(r *http.Request) (*db.Device, error) {
+	if dev := DeviceFrom(r); dev != nil {
+		return dev, nil
+	}
+	return s.DB.DeviceBySession(SessionHashFrom(r))
+}
+
 // registeredDevice 取当前 token 对应的设备；没登记过返回 false 并写好响应。
 // 客户端总是先登记再来，走到这里的是顺序错了的请求。
 func (s *Server) registeredDevice(w http.ResponseWriter, r *http.Request) (*db.Device, bool) {
-	dev, err := s.DB.DeviceBySession(SessionHashFrom(r))
+	dev, err := s.resolveBearerDevice(r)
 	if errors.Is(err, db.ErrNotFound) {
 		writeErr(w, 404, "device_not_registered")
 		return nil, false
@@ -609,6 +644,10 @@ func writeDBErr(w http.ResponseWriter, err error) {
 func (s *Server) handleDraftUpload(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
 	if !ok {
+		return
+	}
+	if dev.UserID == "" {
+		writeErr(w, 401, "user_login_required")
 		return
 	}
 	draftID := chi.URLParam(r, "id")

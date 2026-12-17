@@ -8,20 +8,49 @@ import (
 	"errors"
 	"io"
 	"net/http"
-	"os"
-	"path/filepath"
 	"regexp"
 	"strings"
 	"time"
 
+	"lumen/internal/auth"
 	"lumen/internal/db"
 	"lumen/internal/transcript"
 )
 
 const maxIngestBody = 128 << 20 // multipart 总量上限（含 blob 文件）
 
+// resolveCaptureOwner 判定采集写端点（ingest / commit-track）的归属上下文：
+// 设备态：deviceID 恒为当前设备；若设备已绑定用户则 ownerUserID = dev.UserID，否则为 nil。
+// 用户态：ownerUserID 恒为当前用户；若请求带 Bearer 且对应旧 CLI 设备登记，附带 deviceID。
+func (s *Server) resolveCaptureOwner(r *http.Request) (ownerUserID, deviceID *string) {
+	if dev := DeviceFrom(r); dev != nil {
+		did := dev.ID
+		deviceID = &did
+		if dev.UserID != "" {
+			uid := dev.UserID
+			ownerUserID = &uid
+		}
+		return ownerUserID, deviceID
+	}
+	if user := UserFrom(r); user != nil {
+		uid := user.ID
+		ownerUserID = &uid
+	}
+	if bt := bearerToken(r); bt != "" {
+		if d, err := s.DB.DeviceBySession(auth.TokenHash(bt)); err == nil && d != nil {
+			did := d.ID
+			deviceID = &did
+		}
+	}
+	return ownerUserID, deviceID
+}
+
 func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
-	user := UserFrom(r)
+	ownerUserID, deviceID := s.resolveCaptureOwner(r)
+	if ownerUserID == nil && deviceID == nil {
+		writeErr(w, 401, "unauthorized")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxIngestBody)
 	if err := r.ParseMultipartForm(64 << 20); err != nil {
 		var mbe *http.MaxBytesError
@@ -71,7 +100,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	agentJSON := transcript.AgentTimeJSON(&tr, time.Local)
 
 	// blob 引用 ACL 预检移出写事务：只读批量查询，避免在全局写锁内扫 23MB 正则 + N+1 查库。
-	if err := checkBlobRefs(s.DB, user.ID, raw, r); err != nil {
+	if err := checkBlobRefs(s.DB, ownerUserID, deviceID, raw, r); err != nil {
 		writeErr(w, 403, err.Error())
 		return
 	}
@@ -95,8 +124,14 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	// 前置只读检查：幂等重传且无新附件、且行时间已收敛时，零写锁直接短路返回 unchanged。
 	var preID, preSHA string
 	var preCreated, preUpdated int64
-	preErr := s.DB.QueryRow(`SELECT id, sha256, created_at, updated_at FROM transcripts WHERE user_id=? AND transcript_id=?`,
-		user.ID, tr.ID).Scan(&preID, &preSHA, &preCreated, &preUpdated)
+	var preErr error
+	if ownerUserID != nil {
+		preErr = s.DB.QueryRow(`SELECT id, sha256, created_at, updated_at FROM transcripts WHERE user_id=? AND transcript_id=?`,
+			*ownerUserID, tr.ID).Scan(&preID, &preSHA, &preCreated, &preUpdated)
+	} else {
+		preErr = s.DB.QueryRow(`SELECT id, sha256, created_at, updated_at FROM transcripts WHERE device_id=? AND user_id IS NULL AND transcript_id=?`,
+			*deviceID, tr.ID).Scan(&preID, &preSHA, &preCreated, &preUpdated)
+	}
 	if preErr != nil && !errors.Is(preErr, sql.ErrNoRows) {
 		writeErr(w, 500, "internal")
 		return
@@ -113,7 +148,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		if preWrittenID == "" {
 			preWrittenID = db.NewID()
 		}
-		if err := s.storeTranscriptJSON(preWrittenID, user.ID, raw); err != nil {
+		if err := s.storeTranscriptJSONByID(preWrittenID, raw); err != nil {
 			writeErr(w, 500, "internal")
 			return
 		}
@@ -144,8 +179,13 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 
 	// 三态幂等：unchanged（同 sha 短路）/ created（无既有行）/ updated（行存在但内容变化）。
 	var existingID, existingSHA string
-	err = tx.QueryRow(`SELECT id, sha256 FROM transcripts WHERE user_id=? AND transcript_id=?`,
-		user.ID, tr.ID).Scan(&existingID, &existingSHA)
+	if ownerUserID != nil {
+		err = tx.QueryRow(`SELECT id, sha256 FROM transcripts WHERE user_id=? AND transcript_id=?`,
+			*ownerUserID, tr.ID).Scan(&existingID, &existingSHA)
+	} else {
+		err = tx.QueryRow(`SELECT id, sha256 FROM transcripts WHERE device_id=? AND user_id IS NULL AND transcript_id=?`,
+			*deviceID, tr.ID).Scan(&existingID, &existingSHA)
+	}
 	if err != nil && !errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, 500, "internal")
 		return
@@ -179,30 +219,59 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 		status = "created"
 	}
 
-	_, err = tx.Exec(`INSERT INTO transcripts (id, repo_id, user_id, transcript_id, source, sha256,
-			model, cwd, blended_tokens, cost_usd, message_count, tool_count, user_msg_count,
-			files_changed, lines_added, lines_removed, input_tokens, cached_input_tokens,
-			output_tokens, reasoning_tokens, total_tokens, created_at, updated_at,
-			compaction_count, active_days, agent_time)
-		VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-		ON CONFLICT(user_id, transcript_id) DO UPDATE SET
-			repo_id=excluded.repo_id, sha256=excluded.sha256, model=excluded.model,
-			cwd=excluded.cwd, blended_tokens=excluded.blended_tokens, cost_usd=excluded.cost_usd,
-			message_count=excluded.message_count, tool_count=excluded.tool_count,
-			user_msg_count=excluded.user_msg_count, files_changed=excluded.files_changed,
-			lines_added=excluded.lines_added, lines_removed=excluded.lines_removed,
-			input_tokens=excluded.input_tokens, cached_input_tokens=excluded.cached_input_tokens,
-			output_tokens=excluded.output_tokens, reasoning_tokens=excluded.reasoning_tokens,
-			total_tokens=excluded.total_tokens,
-			created_at=MIN(transcripts.created_at, excluded.created_at), updated_at=excluded.updated_at,
-			compaction_count=excluded.compaction_count, active_days=excluded.active_days,
-			agent_time=excluded.agent_time`,
-		id, repoID, user.ID, tr.ID, string(tr.Source), declared,
-		tr.Model, tr.Cwd, tr.BlendedTokens, tr.CostUSD, tr.MessageCount, tr.ToolCount,
-		tr.UserMsgCount, tr.FilesChanged, tr.LinesAdded, tr.LinesRemoved,
-		tr.TokenUsage.InputTokens, tr.TokenUsage.CachedInputTokens, tr.TokenUsage.OutputTokens,
-		tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, startMs, lastMs,
-		compactions, daysJSON, agentJSON)
+	if ownerUserID != nil {
+		_, err = tx.Exec(`INSERT INTO transcripts (id, repo_id, user_id, device_id, transcript_id, source, sha256,
+				model, cwd, blended_tokens, cost_usd, message_count, tool_count, user_msg_count,
+				files_changed, lines_added, lines_removed, input_tokens, cached_input_tokens,
+				output_tokens, reasoning_tokens, total_tokens, created_at, updated_at,
+				compaction_count, active_days, agent_time)
+			VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(user_id, transcript_id) WHERE user_id IS NOT NULL DO UPDATE SET
+				repo_id=excluded.repo_id,
+				device_id=COALESCE(excluded.device_id, transcripts.device_id),
+				sha256=excluded.sha256, model=excluded.model,
+				cwd=excluded.cwd, blended_tokens=excluded.blended_tokens, cost_usd=excluded.cost_usd,
+				message_count=excluded.message_count, tool_count=excluded.tool_count,
+				user_msg_count=excluded.user_msg_count, files_changed=excluded.files_changed,
+				lines_added=excluded.lines_added, lines_removed=excluded.lines_removed,
+				input_tokens=excluded.input_tokens, cached_input_tokens=excluded.cached_input_tokens,
+				output_tokens=excluded.output_tokens, reasoning_tokens=excluded.reasoning_tokens,
+				total_tokens=excluded.total_tokens,
+				created_at=MIN(transcripts.created_at, excluded.created_at), updated_at=excluded.updated_at,
+				compaction_count=excluded.compaction_count, active_days=excluded.active_days,
+				agent_time=excluded.agent_time`,
+			id, repoID, *ownerUserID, deviceID, tr.ID, string(tr.Source), declared,
+			tr.Model, tr.Cwd, tr.BlendedTokens, tr.CostUSD, tr.MessageCount, tr.ToolCount,
+			tr.UserMsgCount, tr.FilesChanged, tr.LinesAdded, tr.LinesRemoved,
+			tr.TokenUsage.InputTokens, tr.TokenUsage.CachedInputTokens, tr.TokenUsage.OutputTokens,
+			tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, startMs, lastMs,
+			compactions, daysJSON, agentJSON)
+	} else {
+		_, err = tx.Exec(`INSERT INTO transcripts (id, repo_id, user_id, device_id, transcript_id, source, sha256,
+				model, cwd, blended_tokens, cost_usd, message_count, tool_count, user_msg_count,
+				files_changed, lines_added, lines_removed, input_tokens, cached_input_tokens,
+				output_tokens, reasoning_tokens, total_tokens, created_at, updated_at,
+				compaction_count, active_days, agent_time)
+			VALUES (?,?,NULL,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+			ON CONFLICT(device_id, transcript_id) WHERE user_id IS NULL AND device_id IS NOT NULL DO UPDATE SET
+				repo_id=excluded.repo_id, sha256=excluded.sha256, model=excluded.model,
+				cwd=excluded.cwd, blended_tokens=excluded.blended_tokens, cost_usd=excluded.cost_usd,
+				message_count=excluded.message_count, tool_count=excluded.tool_count,
+				user_msg_count=excluded.user_msg_count, files_changed=excluded.files_changed,
+				lines_added=excluded.lines_added, lines_removed=excluded.lines_removed,
+				input_tokens=excluded.input_tokens, cached_input_tokens=excluded.cached_input_tokens,
+				output_tokens=excluded.output_tokens, reasoning_tokens=excluded.reasoning_tokens,
+				total_tokens=excluded.total_tokens,
+				created_at=MIN(transcripts.created_at, excluded.created_at), updated_at=excluded.updated_at,
+				compaction_count=excluded.compaction_count, active_days=excluded.active_days,
+				agent_time=excluded.agent_time`,
+			id, repoID, *deviceID, tr.ID, string(tr.Source), declared,
+			tr.Model, tr.Cwd, tr.BlendedTokens, tr.CostUSD, tr.MessageCount, tr.ToolCount,
+			tr.UserMsgCount, tr.FilesChanged, tr.LinesAdded, tr.LinesRemoved,
+			tr.TokenUsage.InputTokens, tr.TokenUsage.CachedInputTokens, tr.TokenUsage.OutputTokens,
+			tr.TokenUsage.ReasoningOutputTokens, tr.TokenUsage.TotalTokens, startMs, lastMs,
+			compactions, daysJSON, agentJSON)
+	}
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -214,7 +283,7 @@ func (s *Server) handleIngest(w http.ResponseWriter, r *http.Request) {
 	}
 	// 若并发写导致最终 id 与预落盘 id 不同，在提交前补落到最终 id。
 	if preWrittenID != id {
-		if err := s.storeTranscriptJSON(id, user.ID, raw); err != nil {
+		if err := s.storeTranscriptJSONByID(id, raw); err != nil {
 			writeErr(w, 500, "internal")
 			return
 		}
@@ -262,10 +331,10 @@ func updateTranscriptTimes(tx *sql.Tx, id string, startMs, lastMs int64) error {
 var blobRefRe = regexp.MustCompile(`"sha256"\s*:\s*"([0-9a-fA-F]{64})"`)
 
 // checkBlobRefs 校验 transcript JSON 引用的每个 blob：未随请求上传的 sha，
-// 必须已存在且通过 CanSee 谓词可见（有可见 transcript 关联），否则 blob_forbidden。
-// 随请求上传的 sha 由 multipart sha 校验自证，无需可见性。
+// 必须已存在且对当前归属主体可见（已归属用户走 CanSee 谓词，未绑定设备走 t.device_id=? AND t.user_id IS NULL），
+// 否则 blob_forbidden。随请求上传的 sha 由 multipart sha 校验自证，无需可见性。
 // 使用单条批量 IN 查询替代 N+1 循环查库；无 `"sha256"` 字样时零正则直接返回。
-func checkBlobRefs(d *db.DB, userID, raw string, r *http.Request) error {
+func checkBlobRefs(d *db.DB, ownerUserID, deviceID *string, raw string, r *http.Request) error {
 	if !strings.Contains(raw, `"sha256"`) {
 		return nil
 	}
@@ -288,21 +357,39 @@ func checkBlobRefs(d *db.DB, userID, raw string, r *http.Request) error {
 	if len(needed) == 0 {
 		return nil
 	}
+	if ownerUserID == nil && deviceID == nil {
+		return errors.New("blob_forbidden")
+	}
 	// 单条批量 SQL 检查全部引用的 blob 可见性（分块防止超过 SQLite 999 变量上限）。
 	const chunk = 200
 	for i := 0; i < len(needed); i += chunk {
 		part := needed[i:min(i+chunk, len(needed))]
 		ph := strings.Repeat("?,", len(part))
 		ph = ph[:len(ph)-1]
-		args := make([]any, 0, len(part)+len(db.CanSeeArgs(userID)))
-		for _, sha := range part {
-			args = append(args, sha)
+		var query string
+		var args []any
+		if ownerUserID != nil {
+			canSee := db.CanSeeArgs(*ownerUserID)
+			args = make([]any, 0, len(part)+len(canSee))
+			for _, sha := range part {
+				args = append(args, sha)
+			}
+			args = append(args, canSee...)
+			query = `SELECT COUNT(DISTINCT tb.sha256) FROM transcript_blobs tb
+				JOIN transcripts t ON t.id = tb.transcript_id
+				WHERE tb.sha256 IN (` + ph + `) AND ` + db.TranscriptCanSeeSQL
+		} else {
+			args = make([]any, 0, len(part)+1)
+			for _, sha := range part {
+				args = append(args, sha)
+			}
+			args = append(args, *deviceID)
+			query = `SELECT COUNT(DISTINCT tb.sha256) FROM transcript_blobs tb
+				JOIN transcripts t ON t.id = tb.transcript_id
+				WHERE tb.sha256 IN (` + ph + `) AND t.device_id = ? AND t.user_id IS NULL`
 		}
-		args = append(args, db.CanSeeArgs(userID)...)
 		var visibleCnt int
-		err := d.QueryRow(`SELECT COUNT(DISTINCT tb.sha256) FROM transcript_blobs tb
-			JOIN transcripts t ON t.id = tb.transcript_id
-			WHERE tb.sha256 IN (`+ph+`) AND `+db.TranscriptCanSeeSQL, args...).Scan(&visibleCnt)
+		err := d.QueryRow(query, args...).Scan(&visibleCnt)
 		if err != nil || visibleCnt != len(part) {
 			return errors.New("blob_forbidden")
 		}
@@ -355,12 +442,4 @@ func (s *Server) stageBlobFromFile(r *http.Request, key string) (stagedBlobMeta,
 		mediaType: normalizeBlobMediaType(fh.Header.Get("Content-Type")),
 		size:      len(data),
 	}, nil
-}
-
-func (s *Server) storeTranscriptJSON(id, userID, raw string) error {
-	dir := filepath.Join(s.BlobDir, "transcripts", userID)
-	if err := os.MkdirAll(dir, 0o755); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, id+".json"), []byte(raw), 0o644)
 }

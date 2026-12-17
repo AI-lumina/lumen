@@ -5,8 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"log"
-	"os"
-	"path/filepath"
 	"time"
 
 	"lumen/internal/transcript"
@@ -88,10 +86,12 @@ func (s *Server) repairTranscripts(marker, name, updateSQL string, buildArgs fun
 	var all []derivedRow
 	for rows.Next() {
 		var r derivedRow
-		if err := rows.Scan(&r.id, &r.userID, &r.sha, &r.created, &r.updated); err != nil {
+		var userID sql.NullString
+		if err := rows.Scan(&r.id, &userID, &r.sha, &r.created, &r.updated); err != nil {
 			rows.Close()
 			return 0, err
 		}
+		r.userID = userID.String
 		all = append(all, r)
 	}
 	if err := rows.Err(); err != nil {
@@ -188,7 +188,7 @@ func (s *Server) repairAgentTimeRow(r derivedRow) (int, error) {
 
 // readTranscriptLight 仅读取并解析落盘 UnifiedTranscript 的时间与消息类型，跳过大文本字段。
 func (s *Server) readTranscriptLight(r derivedRow) (*transcript.UnifiedTranscript, bool) {
-	data, err := os.ReadFile(filepath.Join(s.BlobDir, "transcripts", r.userID, r.id+".json"))
+	data, err := s.readTranscriptJSON(r.id, r.userID)
 	if err != nil {
 		return nil, false
 	}

@@ -84,7 +84,6 @@ func statsRows[T any](d *db.DB, q string, args []any, scan func(*sql.Rows) (T, e
 // 窗口 = created_at > now-days*24h（毫秒）。folder 参数可选：存在但为空 = 未归类
 // （cwd IS NULL OR cwd=”），非空 = cwd 精确匹配；mine 与 team 两条聚合都生效。
 func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
-	user := UserFrom(r)
 	q := r.URL.Query()
 	days := 7
 	if v := q.Get("days"); v != "" {
@@ -96,6 +95,27 @@ func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
 		days = n
 	}
 	windowStart := time.Now().UnixMilli() - int64(days)*24*3600*1000
+	if dev := DeviceFrom(r); dev != nil {
+		cond := `t.created_at > ? AND t.device_id = ? AND t.user_id IS NULL`
+		args := []any{windowStart, dev.ID}
+		if q.Has("folder") {
+			if folder := q.Get("folder"); folder == "" {
+				cond += ` AND (t.cwd IS NULL OR t.cwd = '')`
+			} else {
+				cond += ` AND t.cwd = ?`
+				args = append(args, folder)
+			}
+		}
+		mine, err := s.statsMineOverview(cond, args)
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		writeJSON(w, 200, statsOverview{Mine: *mine})
+		return
+	}
+
+	user := UserFrom(r)
 	var cond string
 	var args []any
 	if user.Role == "admin" {

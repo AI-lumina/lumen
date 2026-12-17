@@ -183,6 +183,10 @@ func (s *Server) handleDeviceArchive(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+	if dev.UserID == "" {
+		writeErr(w, 401, "user_login_required")
+		return
+	}
 	if chi.URLParam(r, "kind") != share.KindSkill {
 		writeErr(w, 404, "not_found")
 		return
@@ -237,6 +241,10 @@ func (s *Server) handleDeviceArchive(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleDeviceInstalls(w http.ResponseWriter, r *http.Request) {
 	dev, ok := s.registeredDevice(w, r)
 	if !ok {
+		return
+	}
+	if dev.UserID == "" {
+		writeJSON(w, 200, map[string]any{"ok": true})
 		return
 	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxInstallsBody)

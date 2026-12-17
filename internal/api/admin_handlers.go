@@ -1,6 +1,7 @@
 package api
 
 import (
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -120,6 +121,16 @@ func (s *Server) handleAdminSetRole(w http.ResponseWriter, r *http.Request) {
 
 func (s *Server) handleAdminDeleteTranscript(w http.ResponseWriter, r *http.Request) {
 	id := chi.URLParam(r, "id")
+	var userID sql.NullString
+	err := s.DB.QueryRow(`SELECT user_id FROM transcripts WHERE id = ?`, id).Scan(&userID)
+	if errors.Is(err, sql.ErrNoRows) {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
 	res, err := s.DB.Exec(`DELETE FROM transcripts WHERE id = ?`, id)
 	if err != nil {
 		writeErr(w, 500, "internal")
@@ -128,6 +139,9 @@ func (s *Server) handleAdminDeleteTranscript(w http.ResponseWriter, r *http.Requ
 	if n, _ := res.RowsAffected(); n == 0 {
 		writeErr(w, 404, "not_found")
 		return
+	}
+	if s.BlobDir != "" {
+		s.removeTranscriptJSON(id, userID.String)
 	}
 	// M1 不清理磁盘 blob 文件（blob 引用计数未实现，跨 transcript 共享 sha）；
 	// commits / transcript_blobs 随 FK 级联删除，blobs 行保留待后续 GC。

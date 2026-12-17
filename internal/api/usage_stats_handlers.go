@@ -28,10 +28,6 @@ func (s *Server) usageParams(w http.ResponseWriter, r *http.Request) (*db.UsageS
 		writeErr(w, 400, "bad_request")
 		return nil, db.UsageWindow{}, false
 	}
-	if scope == "project" && q.Get("project") == "" {
-		writeErr(w, 400, "bad_request")
-		return nil, db.UsageWindow{}, false
-	}
 	if v := q.Get("days"); v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 || n > 365 {
@@ -39,6 +35,17 @@ func (s *Server) usageParams(w http.ResponseWriter, r *http.Request) (*db.UsageS
 			return nil, db.UsageWindow{}, false
 		}
 		days = n
+	}
+	if dev := DeviceFrom(r); dev != nil {
+		if scope != "me" {
+			writeErr(w, 401, "user_login_required")
+			return nil, db.UsageWindow{}, false
+		}
+		return db.ResolveDeviceUsageScope(dev.ID), db.NewUsageWindow(days, time.Now()), true
+	}
+	if scope == "project" && q.Get("project") == "" {
+		writeErr(w, 400, "bad_request")
+		return nil, db.UsageWindow{}, false
 	}
 	sc, err := s.DB.ResolveUsageScope(UserFrom(r).ID, scope, q.Get("project"))
 	if err != nil {

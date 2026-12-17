@@ -6,8 +6,6 @@ import (
 	"io"
 	"log"
 	"net/http"
-	"os"
-	"path/filepath"
 	"strconv"
 
 	"github.com/go-chi/chi/v5"
@@ -15,9 +13,18 @@ import (
 	"lumen/internal/db"
 )
 
-// handleListRepos 列出当前用户可见的仓库（存在至少一条可见 transcript）。
+// handleListRepos 列出当前用户可见的仓库（存在至少一条可见 transcript）；
+// 设备态仅列出本设备未归属会话关联的仓库。
 func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
-	repos, err := s.DB.ListVisibleRepos(UserFrom(r).ID)
+	var (
+		repos []db.RepoRow
+		err   error
+	)
+	if dev := DeviceFrom(r); dev != nil {
+		repos, err = s.DB.ListDeviceRepos(dev.ID)
+	} else {
+		repos, err = s.DB.ListVisibleRepos(UserFrom(r).ID)
+	}
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -30,7 +37,6 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 // project（项目 id，可选：只列归属该项目的会话，行上带在本项目里已挂到的任务）、
 // cursor（keyset 游标）、limit（1..100，默认 20）。
 func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
-	user := UserFrom(r)
 	q := r.URL.Query()
 	var repoID *string
 	if repo := q.Get("repo"); repo != "" {
@@ -41,6 +47,41 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		v := q.Get("folder")
 		folder = &v
 	}
+	limit := 20
+	if v := q.Get("limit"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			writeErr(w, 400, "bad_request")
+			return
+		}
+		if n > 100 {
+			n = 100
+		}
+		limit = n
+	}
+	if dev := DeviceFrom(r); dev != nil {
+		if q.Get("project") != "" {
+			writeErr(w, 401, "user_login_required")
+			return
+		}
+		rows, err := s.DB.ListDeviceTranscripts(dev.ID, repoID, folder, q.Get("cursor"), limit)
+		if errors.Is(err, db.ErrBadCursor) {
+			writeErr(w, 400, "bad_request")
+			return
+		}
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		next := ""
+		if len(rows) == limit {
+			next = db.TranscriptCursor(&rows[len(rows)-1])
+		}
+		writeJSON(w, 200, map[string]any{"transcripts": rows, "nextCursor": next})
+		return
+	}
+
+	user := UserFrom(r)
 	var projectID *string
 	if project := q.Get("project"); project != "" {
 		// 归属项目的会话只给看得到项目的人：行上还带着项目里的任务，不能让圈外人按项目 id 枚举。
@@ -54,18 +95,6 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		projectID = &project
-	}
-	limit := 20
-	if v := q.Get("limit"); v != "" {
-		n, err := strconv.Atoi(v)
-		if err != nil || n < 1 {
-			writeErr(w, 400, "bad_request")
-			return
-		}
-		if n > 100 {
-			n = 100
-		}
-		limit = n
 	}
 	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, folder, projectID, q.Get("mine") == "1", q.Get("cursor"), limit)
 	if errors.Is(err, db.ErrBadCursor) {
@@ -110,9 +139,17 @@ func (s *Server) handleTranscriptTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleListFolders 列出当前用户可见会话的工作目录分组（会话页左侧项目栏）。
-// 按最后活动倒序；NULL/” cwd 合并为未归类（key 为空串）。
+// 按最后活动倒序；NULL/” cwd 合并为未归类（key 为空串）。设备态仅列出本设备未归属会话目录。
 func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
-	folders, err := s.DB.ListVisibleFolders(UserFrom(r).ID)
+	var (
+		folders []db.FolderGroup
+		err     error
+	)
+	if dev := DeviceFrom(r); dev != nil {
+		folders, err = s.DB.ListDeviceFolders(dev.ID)
+	} else {
+		folders, err = s.DB.ListVisibleFolders(UserFrom(r).ID)
+	}
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -133,9 +170,16 @@ type commitJSON struct {
 // handleGetTranscript 返回行字段 + 落盘 transcript JSON 原文 + commits。
 // 不可见与不存在统一 404（不泄露存在性）。
 func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
-	user := UserFrom(r)
 	id := chi.URLParam(r, "id")
-	row, err := s.DB.GetTranscriptForUser(user.ID, id)
+	var (
+		row *db.TranscriptRow
+		err error
+	)
+	if dev := DeviceFrom(r); dev != nil {
+		row, err = s.DB.GetTranscriptForDevice(dev.ID, id)
+	} else {
+		row, err = s.DB.GetTranscriptForUser(UserFrom(r).ID, id)
+	}
 	if errors.Is(err, db.ErrNotFound) {
 		writeErr(w, 404, "not_found")
 		return
@@ -160,7 +204,7 @@ func (s *Server) handleGetTranscript(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNotModified)
 		return
 	}
-	f, err := os.Open(filepath.Join(s.BlobDir, "transcripts", row.UserID, row.ID+".json"))
+	f, err := s.openTranscriptJSON(row.ID, row.UserID)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return

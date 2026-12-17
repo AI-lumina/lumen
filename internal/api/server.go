@@ -34,6 +34,34 @@ func New(d *db.DB, secret string) *Server {
 			dual.Use(s.requireAuthOrDevice)
 			dual.Get("/device/ping", s.handleDevicePing)
 			dual.Post("/device/unbind", s.handleDeviceUnbind)
+			// 只读业务接口（设备态严格隔离至本设备未归属数据）
+			dual.Get("/repos", s.handleListRepos)
+			dual.Get("/transcripts", s.handleListTranscripts)
+			dual.Get("/transcripts/folders", s.handleListFolders)
+			dual.Get("/transcripts/{id}", s.handleGetTranscript)
+			dual.Get("/stats/overview", s.handleStatsOverview)
+			// 统计页（AI 使用观察）：一页汇总 + 两个下钻列表。
+			dual.Get("/stats/usage", s.handleUsageOverview)
+			dual.Get("/stats/usage/sessions", s.handleUsageSessions)
+			dual.Get("/stats/usage/tasks", s.handleUsageTasks)
+			// 采集与 Blob 接口
+			dual.Get("/blobs/{sha}", s.handleBlobServe)
+			dual.Head("/blobs/{sha}", s.handleBlobServe)
+			dual.Post("/blobs/exists", s.handleBlobExists)
+			dual.Post("/ingest", s.handleIngest)
+			dual.Post("/commit-track", s.handleCommitTrack)
+			// 设备 Bearer 组（兼容持久 device_token 与旧 CLI session Bearer）
+			dual.Group(func(dev chi.Router) {
+				dev.Use(s.requireBearer) // 设备端点只认 Bearer，网页的 cookie 不行
+				dev.Post("/device/register", s.handleDeviceRegister)
+				dev.Get("/device/jobs", s.handleDeviceJobs)
+				dev.Post("/device/jobs/{id}/result", s.handleJobResult)
+				dev.Put("/device/catalog", s.handleDeviceCatalog)
+				dev.Post("/shares/drafts/{id}", s.handleDraftUpload)
+				// S3 安装面（设备侧）：归档下载与安装状态全量上报。
+				dev.Get("/shares/{kind}/{id}/versions/{v}/archive", s.handleDeviceArchive)
+				dev.Put("/device/installs", s.handleDeviceInstalls)
+			})
 		})
 		r.Group(func(prot chi.Router) {
 			prot.Use(s.requireAuth)
@@ -42,11 +70,7 @@ func New(d *db.DB, secret string) *Server {
 			prot.Post("/device/approve", s.handleDeviceApprove)
 			prot.Post("/device/deny", s.handleDeviceDeny)
 			prot.Post("/device/bind", s.handleDeviceBind)
-			prot.Get("/repos", s.handleListRepos)
-			prot.Get("/transcripts", s.handleListTranscripts)
-			prot.Get("/transcripts/folders", s.handleListFolders)
 			prot.Post("/transcripts/prune", s.handlePruneTranscripts)
-			prot.Get("/transcripts/{id}", s.handleGetTranscript)
 			// 会话侧「关联任务」：已挂的任务 + 可挑选的项目与任务。
 			prot.Get("/transcripts/{id}/tasks", s.handleTranscriptTasks)
 			// 普通成员分享自己的会话：单会话/整文件夹，指定成员/全体成员。
@@ -55,16 +79,6 @@ func New(d *db.DB, secret string) *Server {
 			prot.Get("/session-shares", s.handleListSessionShares)
 			prot.Post("/session-shares", s.handleCreateSessionShare)
 			prot.Delete("/session-shares/{id}", s.handleDeleteSessionShare)
-			prot.Get("/stats/overview", s.handleStatsOverview)
-			// 统计页（AI 使用观察）：一页汇总 + 两个下钻列表。
-			prot.Get("/stats/usage", s.handleUsageOverview)
-			prot.Get("/stats/usage/sessions", s.handleUsageSessions)
-			prot.Get("/stats/usage/tasks", s.handleUsageTasks)
-			prot.Get("/blobs/{sha}", s.handleBlobServe)
-			prot.Head("/blobs/{sha}", s.handleBlobServe)
-			prot.Post("/blobs/exists", s.handleBlobExists)
-			prot.Post("/ingest", s.handleIngest)
-			prot.Post("/commit-track", s.handleCommitTrack)
 			// 协作：项目（设计文档 2026-12-03-lumen-collaboration-design.md §11）。
 			prot.Get("/projects", s.handleProjectsList)
 			prot.Post("/projects", s.handleProjectCreate)
@@ -157,18 +171,9 @@ func New(d *db.DB, secret string) *Server {
 			prot.Put("/devices/{id}", s.handleUpdateDevice)
 			prot.Delete("/devices/{id}", s.handleDeleteDevice)
 			prot.Group(func(dev chi.Router) {
-				dev.Use(s.requireBearer) // 设备端点只认 Bearer，网页的 cookie 不行
-				dev.Post("/device/register", s.handleDeviceRegister)
+				dev.Use(s.requireBearer) // 老 CLI 用户态专用设备接管端点
 				dev.Get("/device/similar", s.handleDeviceSimilar)
 				dev.Post("/device/takeover", s.handleDeviceTakeover)
-				dev.Get("/device/jobs", s.handleDeviceJobs)
-				dev.Post("/device/jobs/{id}/result", s.handleJobResult)
-				dev.Put("/device/catalog", s.handleDeviceCatalog)
-				dev.Post("/shares/drafts/{id}", s.handleDraftUpload)
-
-				// S3 安装面（设备侧）：归档下载与安装状态全量上报。
-				dev.Get("/shares/{kind}/{id}/versions/{v}/archive", s.handleDeviceArchive)
-				dev.Put("/device/installs", s.handleDeviceInstalls)
 			})
 			prot.Group(func(admin chi.Router) {
 				admin.Use(s.requireAdmin)

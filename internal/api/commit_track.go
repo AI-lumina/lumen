@@ -11,7 +11,11 @@ import (
 )
 
 func (s *Server) handleCommitTrack(w http.ResponseWriter, r *http.Request) {
-	user := UserFrom(r)
+	ownerUserID, deviceID := s.resolveCaptureOwner(r)
+	if ownerUserID == nil && deviceID == nil {
+		writeErr(w, 401, "unauthorized")
+		return
+	}
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var in struct {
 		TranscriptID string `json:"transcript_id"`
@@ -27,8 +31,14 @@ func (s *Server) handleCommitTrack(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	var rowID string
-	err := s.DB.QueryRow(`SELECT id FROM transcripts WHERE user_id=? AND transcript_id=?`,
-		user.ID, in.TranscriptID).Scan(&rowID)
+	var err error
+	if ownerUserID != nil {
+		err = s.DB.QueryRow(`SELECT id FROM transcripts WHERE user_id=? AND transcript_id=?`,
+			*ownerUserID, in.TranscriptID).Scan(&rowID)
+	} else {
+		err = s.DB.QueryRow(`SELECT id FROM transcripts WHERE device_id=? AND user_id IS NULL AND transcript_id=?`,
+			*deviceID, in.TranscriptID).Scan(&rowID)
+	}
 	if errors.Is(err, sql.ErrNoRows) {
 		writeErr(w, 404, "not_found")
 		return

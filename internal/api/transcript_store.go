@@ -2,6 +2,7 @@ package api
 
 import (
 	"errors"
+	"io"
 	"os"
 	"path/filepath"
 )
@@ -35,6 +36,16 @@ func (s *Server) openTranscriptJSON(rowID, userID string) (*os.File, error) {
 		return os.Open(s.transcriptLegacyPath(userID, rowID))
 	}
 	return nil, err
+}
+
+// readTranscriptJSON 通过 openTranscriptJSON 读取整份 transcript JSON 原文并及时关闭句柄。
+func (s *Server) readTranscriptJSON(rowID, userID string) ([]byte, error) {
+	f, err := s.openTranscriptJSON(rowID, userID)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	return io.ReadAll(f)
 }
 
 // replaceTranscriptJSON 读取 _by_id/<fromID>.json 并通过唯一临时文件 + os.Rename 原子替换到 _by_id/<toID>.json。

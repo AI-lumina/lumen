@@ -29,6 +29,7 @@ func (s *Server) handleBlobExists(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 400, "bad_request")
 		return
 	}
+	dev := DeviceFrom(r)
 	user := UserFrom(r)
 	seen := make(map[string]bool, len(req.Shas))
 	shas := make([]string, 0, len(req.Shas))
@@ -53,10 +54,30 @@ func (s *Server) handleBlobExists(w http.ResponseWriter, r *http.Request) {
 	for _, sha := range shas {
 		args = append(args, sha)
 	}
-	args = append(args, db.CanSeeArgs(user.ID)...)
-	rows, err := s.DB.Query(`SELECT DISTINCT tb.sha256 FROM transcript_blobs tb
-		JOIN transcripts t ON t.id = tb.transcript_id
-		WHERE tb.sha256 IN (`+placeholders+`) AND `+db.TranscriptCanSeeSQL, args...)
+	var query string
+	if dev != nil && dev.UserID == "" {
+		// 未绑定设备态：仅查本设备未归属会话关联的 blob，严禁跨设备/跨用户探测。
+		args = append(args, dev.ID)
+		query = `SELECT DISTINCT tb.sha256 FROM transcript_blobs tb
+			JOIN transcripts t ON t.id = tb.transcript_id
+			WHERE tb.sha256 IN (` + placeholders + `) AND t.device_id = ? AND t.user_id IS NULL`
+	} else {
+		// 用户态，或已绑定设备跑 watcher 上传去重查询（与 handleIngest 的 checkBlobRefs 口径一致）。
+		var uid string
+		if dev != nil {
+			uid = dev.UserID
+		} else if user != nil {
+			uid = user.ID
+		} else {
+			writeErr(w, 401, "unauthorized")
+			return
+		}
+		args = append(args, db.CanSeeArgs(uid)...)
+		query = `SELECT DISTINCT tb.sha256 FROM transcript_blobs tb
+			JOIN transcripts t ON t.id = tb.transcript_id
+			WHERE tb.sha256 IN (` + placeholders + `) AND ` + db.TranscriptCanSeeSQL
+	}
+	rows, err := s.DB.Query(query, args...)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -128,9 +149,20 @@ func blobVisible(q rowQuerier, userID, sha string) bool {
 	return err == nil
 }
 
+// blobVisibleForDevice 判断 sha 是否关联到至少一条该设备未归属（user_id IS NULL）的 transcript。
+// 无论设备当前是否已绑定用户，通过 device_token 读 blob 均严禁泄露已归属用户的图片。
+func blobVisibleForDevice(q rowQuerier, deviceID, sha string) bool {
+	var one int
+	err := q.QueryRow(`SELECT 1 FROM transcript_blobs tb
+		JOIN transcripts t ON t.id = tb.transcript_id
+		WHERE tb.sha256 = ? AND t.device_id = ? AND t.user_id IS NULL LIMIT 1`, sha, deviceID).Scan(&one)
+	return err == nil
+}
+
 // handleBlobServe 服务 GET/HEAD /api/blobs/{sha}：
 // 未知 sha → 404；存在但无可见关联 transcript → 403；可见 → 按存的 media_type 回源文件。
 func (s *Server) handleBlobServe(w http.ResponseWriter, r *http.Request) {
+	dev := DeviceFrom(r)
 	user := UserFrom(r)
 	sha := strings.ToLower(chi.URLParam(r, "sha"))
 	if !blobSHARe.MatchString(sha) {
@@ -147,7 +179,13 @@ func (s *Server) handleBlobServe(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	if !blobVisible(s.DB, user.ID, sha) {
+	var visible bool
+	if dev != nil {
+		visible = blobVisibleForDevice(s.DB, dev.ID, sha)
+	} else if user != nil {
+		visible = blobVisible(s.DB, user.ID, sha)
+	}
+	if !visible {
 		writeErr(w, 403, "forbidden")
 		return
 	}
