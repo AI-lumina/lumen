@@ -9,11 +9,14 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"os"
 	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -161,6 +164,127 @@ func isLocalError(err error) bool {
 	return errors.As(err, &le) || errors.As(err, &se)
 }
 
+// redactedError 包装脱敏后的错误展示文本，同时保留底层错误链供 errors.Is/As 穿透。
+type redactedError struct {
+	msg string
+	err error
+}
+
+func (e *redactedError) Error() string {
+	if e == nil {
+		return ""
+	}
+	return e.msg
+}
+
+func (e *redactedError) Unwrap() error {
+	if e == nil {
+		return nil
+	}
+	return e.err
+}
+
+func sanitizeString(s string, secrets ...string) string {
+	for _, raw := range secrets {
+		raw = strings.TrimSpace(raw)
+		if raw == "" {
+			continue
+		}
+		redacted := RedactProxy(raw)
+		if redacted == raw {
+			continue
+		}
+		s = strings.ReplaceAll(s, raw, redacted)
+		rawTrim := strings.TrimRight(raw, "/")
+		redactedTrim := strings.TrimRight(redacted, "/")
+		if rawTrim != "" && rawTrim != redactedTrim {
+			s = strings.ReplaceAll(s, rawTrim, redactedTrim)
+		}
+		if u, err := url.Parse(raw); err == nil && u.User != nil {
+			if userInfo := u.User.String(); userInfo != "" {
+				s = strings.ReplaceAll(s, userInfo+"@", "***@")
+			}
+			if pass, ok := u.User.Password(); ok && pass != "" {
+				s = strings.ReplaceAll(s, u.User.Username()+":"+pass+"@", "***@")
+			}
+		}
+	}
+	return s
+}
+
+func sanitizeErr(ctx context.Context, mirror string, err error) error {
+	if err == nil {
+		return nil
+	}
+	orig := err.Error()
+	clean := sanitizeString(orig, ProxyOfContext(ctx), mirror)
+	if clean == orig {
+		return err
+	}
+	return &redactedError{msg: clean, err: err}
+}
+
+type stallWatch struct {
+	start   time.Time
+	timeout time.Duration
+	cancel  context.CancelCauseFunc
+	last    atomic.Int64 // 相对 start 的纳秒偏移
+
+	mu      sync.Mutex
+	stopped bool
+	timer   *time.Timer
+}
+
+func newStallWatch(timeout time.Duration, cancel context.CancelCauseFunc) *stallWatch {
+	if timeout <= 0 {
+		timeout = 30 * time.Second
+	}
+	w := &stallWatch{
+		start:   time.Now(),
+		timeout: timeout,
+		cancel:  cancel,
+	}
+	w.mu.Lock()
+	w.timer = time.AfterFunc(timeout, w.onFire)
+	w.mu.Unlock()
+	return w
+}
+
+func (w *stallWatch) touch() {
+	w.last.Store(int64(time.Since(w.start)))
+}
+
+func (w *stallWatch) onFire() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	elapsed := time.Since(w.start) - time.Duration(w.last.Load())
+	if elapsed < w.timeout {
+		rem := w.timeout - elapsed
+		if rem <= 0 {
+			rem = time.Millisecond
+		}
+		w.timer.Reset(rem)
+		return
+	}
+	w.stopped = true
+	w.cancel(errStalled)
+}
+
+func (w *stallWatch) stop() {
+	w.mu.Lock()
+	defer w.mu.Unlock()
+	if w.stopped {
+		return
+	}
+	w.stopped = true
+	if w.timer != nil {
+		w.timer.Stop()
+	}
+}
+
 func clearDownloadFile(filePath string) error {
 	err := os.Remove(filePath)
 	if err == nil || errors.Is(err, os.ErrNotExist) {
@@ -190,6 +314,9 @@ func downloadFile(ctx context.Context, a Asset, dstPath string) error {
 	if !validSHA256(wantSHA) {
 		return fmt.Errorf("资产 %s 缺少合法 SHA-256 校验值", fileName)
 	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
 	a.SHA256 = wantSHA
 	if a.Name == "" {
 		a.Name = fileName
@@ -214,10 +341,10 @@ func downloadFile(ctx context.Context, a Asset, dstPath string) error {
 	client := fileClient()
 	var lastErr error
 	for i, rt := range routes {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		if i > 0 {
-			if ctx.Err() != nil {
-				return ctx.Err()
-			}
 			if err := clearDownloadFile(dstPath); err != nil {
 				return err
 			}
@@ -230,7 +357,10 @@ func downloadFile(ctx context.Context, a Asset, dstPath string) error {
 		if err == nil {
 			return nil
 		}
-		if ctx.Err() != nil || isLocalError(err) {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if isLocalError(err) {
 			return err
 		}
 		if lastErr != nil {
@@ -239,13 +369,16 @@ func downloadFile(ctx context.Context, a Asset, dstPath string) error {
 			lastErr = err
 		}
 	}
-	return lastErr
+	return sanitizeErr(ctx, mirror, lastErr)
 }
 
 func downloadWithRetry(ctx context.Context, client *http.Client, rawURL string, a Asset, dstPath, mirror string) error {
 	var lastErr error
 	maxAttempts := 1 + len(retryWaits)
 	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		attemptCtx := ctx
 		if attempt > 0 {
 			emitStep(ctx, StepRetry)
@@ -263,15 +396,21 @@ func downloadWithRetry(ctx context.Context, client *http.Client, rawURL string, 
 		if err == nil {
 			return nil
 		}
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		lastErr = err
-		if ctx.Err() != nil || !Network(err) {
+		if !Network(err) {
 			break
 		}
 	}
-	if lastErr != nil && mirror != "" && MirrorOf(lastErr) == "" && ctx.Err() == nil && !isLocalError(lastErr) {
-		return &MirrorError{Mirror: mirror, Err: lastErr}
+	if ctx.Err() != nil {
+		return ctx.Err()
 	}
-	return lastErr
+	if lastErr != nil && mirror != "" && MirrorOf(lastErr) == "" && !isLocalError(lastErr) {
+		return wrapMirrorIf(ctx, mirror, lastErr)
+	}
+	return sanitizeErr(ctx, mirror, lastErr)
 }
 
 type progressReader struct {
@@ -308,20 +447,35 @@ func fetchOnce(ctx context.Context, client *http.Client, rawURL string, a Asset,
 		have = info.Size()
 	}
 	if a.Size > 0 && have >= a.Size {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		emitStep(ctx, StepVerify)
-		if strings.EqualFold(fileSHA256(dstPath), wantSHA) {
+		gotSHA := fileSHA256(dstPath)
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
+		if strings.EqualFold(gotSHA, wantSHA) {
 			if cb := progressOf(ctx); cb != nil {
 				cb(have, a.Size)
 			}
 			return nil
 		}
+		if err := clearDownloadFile(dstPath); err != nil {
+			return err
+		}
 		have = 0
 	}
 
 	for restarted := false; ; {
+		if ctx.Err() != nil {
+			return ctx.Err()
+		}
 		err, restart := fetchAttempt(ctx, client, rawURL, fileName, a, dstPath, mirror, have, restarted)
 		if restart {
-			_ = os.Remove(dstPath)
+			if cerr := clearDownloadFile(dstPath); cerr != nil {
+				return cerr
+			}
 			have = 0
 			restarted = true
 			continue
@@ -339,12 +493,15 @@ func fetchAttempt(
 	have int64,
 	restarted bool,
 ) (err error, restartWhole bool) {
+	if ctx.Err() != nil {
+		return ctx.Err(), false
+	}
 	reqCtx, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 
 	req, err := http.NewRequestWithContext(reqCtx, http.MethodGet, rawURL, nil)
 	if err != nil {
-		return err, false
+		return sanitizeErr(ctx, mirror, err), false
 	}
 	req.Header.Set("User-Agent", "lumen-updater")
 	if onAPIRoute(ctx) {
@@ -354,14 +511,8 @@ func fetchAttempt(
 		req.Header.Set("Range", fmt.Sprintf("bytes=%d-", have))
 	}
 
-	timeout := stallAfter
-	if timeout <= 0 {
-		timeout = 30 * time.Second
-	}
-	stallTimer := time.AfterFunc(timeout, func() {
-		cancel(errStalled)
-	})
-	defer stallTimer.Stop()
+	stall := newStallWatch(stallAfter, cancel)
+	defer stall.stop()
 
 	res, err := client.Do(req)
 	if err != nil {
@@ -371,29 +522,39 @@ func fetchAttempt(
 		if errors.Is(context.Cause(reqCtx), errStalled) {
 			return &NetError{File: fileName, Err: errStalled}, false
 		}
-		return &NetError{File: fileName, Err: err}, false
+		return &NetError{File: fileName, Err: sanitizeErr(ctx, mirror, err)}, false
 	}
 	defer res.Body.Close()
-	stallTimer.Reset(timeout)
+	stall.touch()
+
+	if ctx.Err() != nil {
+		return ctx.Err(), false
+	}
 
 	var appendMode bool
 	var total int64
 
 	switch res.StatusCode {
 	case http.StatusRequestedRangeNotSatisfiable:
+		if ctx.Err() != nil {
+			return ctx.Err(), false
+		}
 		if have > 0 && !restarted {
 			return nil, true
 		}
-		return wrapMirrorIf(mirror, fmt.Errorf("下载 %s 失败：服务器返回 %s", fileName, res.Status)), false
+		return wrapMirrorIf(ctx, mirror, fmt.Errorf("下载 %s 失败：服务器返回 %s", fileName, res.Status)), false
 
 	case http.StatusPartialContent:
 		wantPrefix := fmt.Sprintf("bytes %d-", have)
 		cr := strings.TrimSpace(res.Header.Get("Content-Range"))
 		if have <= 0 || !strings.HasPrefix(cr, wantPrefix) {
+			if ctx.Err() != nil {
+				return ctx.Err(), false
+			}
 			if !restarted {
 				return nil, true
 			}
-			return wrapMirrorIf(mirror, fmt.Errorf("下载 %s 失败：服务器返回异常的 Content-Range %q", fileName, cr)), false
+			return wrapMirrorIf(ctx, mirror, fmt.Errorf("下载 %s 失败：服务器返回异常的 Content-Range %q", fileName, cr)), false
 		}
 		appendMode = true
 		total = a.Size
@@ -418,10 +579,16 @@ func fetchAttempt(
 		http.StatusBadGateway,
 		http.StatusServiceUnavailable,
 		http.StatusGatewayTimeout:
+		if ctx.Err() != nil {
+			return ctx.Err(), false
+		}
 		return &NetError{File: fileName, Err: fmt.Errorf("服务器返回 %s", res.Status)}, false
 
 	default:
-		return wrapMirrorIf(mirror, fmt.Errorf("下载 %s 失败：服务器返回 %s", fileName, res.Status)), false
+		if ctx.Err() != nil {
+			return ctx.Err(), false
+		}
+		return wrapMirrorIf(ctx, mirror, fmt.Errorf("下载 %s 失败：服务器返回 %s", fileName, res.Status)), false
 	}
 
 	if err := os.MkdirAll(filepath.Dir(dstPath), 0o755); err != nil {
@@ -447,7 +614,7 @@ func fetchAttempt(
 		r:      res.Body,
 		done:   have,
 		total:  total,
-		onRead: func() { stallTimer.Reset(timeout) },
+		onRead: stall.touch,
 		onProg: progressOf(ctx),
 	}
 
@@ -467,6 +634,7 @@ func fetchAttempt(
 		}
 		if rerr != nil {
 			if errors.Is(rerr, io.EOF) {
+				stall.stop()
 				break
 			}
 			_ = f.Close()
@@ -476,12 +644,16 @@ func fetchAttempt(
 			if errors.Is(context.Cause(reqCtx), errStalled) {
 				return &NetError{File: fileName, Err: errStalled}, false
 			}
-			return &NetError{File: fileName, Err: rerr}, false
+			return &NetError{File: fileName, Err: sanitizeErr(ctx, mirror, rerr)}, false
 		}
 	}
 
 	if err := f.Close(); err != nil {
 		return &localIOError{err: fmt.Errorf("关闭下载文件失败：%w", err)}, false
+	}
+
+	if ctx.Err() != nil {
+		return ctx.Err(), false
 	}
 
 	// 未定长响应流提前断开且未达到声明大小时，保留半截文件交由重试续传。
@@ -490,20 +662,29 @@ func fetchAttempt(
 	}
 
 	emitStep(ctx, StepVerify)
+	if ctx.Err() != nil {
+		return ctx.Err(), false
+	}
 	gotSHA := fileSHA256(dstPath)
+	if ctx.Err() != nil {
+		return ctx.Err(), false
+	}
 	wantSHA := strings.ToLower(strings.TrimSpace(a.SHA256))
 	if !strings.EqualFold(gotSHA, wantSHA) {
 		_ = os.Remove(dstPath)
-		return wrapMirrorIf(mirror, fmt.Errorf("文件 %s SHA-256 校验失败：期望 %s，实际 %s", fileName, wantSHA, gotSHA)), false
+		return wrapMirrorIf(ctx, mirror, fmt.Errorf("文件 %s SHA-256 校验失败：期望 %s，实际 %s", fileName, wantSHA, gotSHA)), false
 	}
 	return nil, false
 }
 
-func wrapMirrorIf(mirror string, err error) error {
+func wrapMirrorIf(ctx context.Context, mirror string, err error) error {
 	if mirror == "" || err == nil {
-		return err
+		return sanitizeErr(ctx, mirror, err)
 	}
-	return &MirrorError{Mirror: mirror, Err: err}
+	return &MirrorError{
+		Mirror: RedactProxy(mirror),
+		Err:    sanitizeErr(ctx, mirror, err),
+	}
 }
 
 func parseContentRangeTotal(cr string) int64 {
@@ -550,7 +731,7 @@ func isSafeZipEntryPath(name string) bool {
 
 func extractExeFromZip(zipPath, wantName, dstPath string) error {
 	wantName = strings.TrimSpace(wantName)
-	if wantName == "" || strings.ContainsAny(wantName, `/\`) {
+	if wantName == "" || wantName == "." || wantName == ".." || strings.ContainsAny(wantName, `/\`) {
 		return fmt.Errorf("非法的目标文件名 %q", wantName)
 	}
 
@@ -581,7 +762,6 @@ func extractExeFromZip(zipPath, wantName, dstPath string) error {
 		return fmt.Errorf("压缩包中未找到 %s", wantName)
 	}
 	if target.UncompressedSize64 > maxExtractedExeSize {
-		_ = os.Remove(dstPath)
 		return fmt.Errorf("解压 %s 超过大小上限（%d MiB）", wantName, maxExtractedExeSize>>20)
 	}
 

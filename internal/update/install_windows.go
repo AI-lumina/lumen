@@ -5,6 +5,7 @@ package update
 import (
 	"errors"
 	"os/exec"
+	"path/filepath"
 	"syscall"
 
 	"golang.org/x/sys/windows"
@@ -54,14 +55,21 @@ func policyRefused(err error) bool {
 
 // trialStart 以挂起且无窗口的方式试启动目标可执行文件，验证系统策略放行后立即终止回收。
 func trialStart(path string) error {
-	cmd := exec.Command(path)
+	abs, err := filepath.Abs(path)
+	if err != nil {
+		return err
+	}
+	cmd := exec.Command(abs)
 	cmd.SysProcAttr = &syscall.SysProcAttr{
 		CreationFlags: windows.CREATE_SUSPENDED | windows.CREATE_NO_WINDOW,
 	}
 	if err := cmd.Start(); err != nil {
 		return err
 	}
-	_ = cmd.Process.Kill()
+	if killErr := cmd.Process.Kill(); killErr != nil {
+		_ = cmd.Process.Release()
+		return killErr
+	}
 	_ = cmd.Wait()
 	return nil
 }
@@ -74,5 +82,6 @@ func detachCmd(cmd *exec.Cmd) {
 	if cmd.SysProcAttr == nil {
 		cmd.SysProcAttr = &syscall.SysProcAttr{}
 	}
+	cmd.SysProcAttr.CreationFlags &^= windows.CREATE_NO_WINDOW
 	cmd.SysProcAttr.CreationFlags |= windows.DETACHED_PROCESS | windows.CREATE_NEW_PROCESS_GROUP
 }

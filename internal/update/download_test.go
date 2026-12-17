@@ -14,6 +14,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"reflect"
 	"runtime"
 	"sort"
 	"strings"
@@ -633,7 +634,9 @@ func TestDownloadRejectsBadChecksum(t *testing.T) {
 	good := []byte("expected-good-release-content")
 	bad := []byte("tampered-evil-release-content")
 
+	var badCalls atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		badCalls.Add(1)
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write(bad)
 	}))
@@ -657,11 +660,178 @@ func TestDownloadRejectsBadChecksum(t *testing.T) {
 		t.Fatalf("bad checksum file should be removed, stat err = %v", statErr)
 	}
 
-	// 缺少合法 SHA-256 时直接拒绝且不发请求。
-	invalidAsset := Asset{Name: "x.zip", URL: srv.URL + "/x.zip", SHA256: "not-a-sha"}
+	// 缺少合法 SHA-256 时直接拒绝且不发任何网络请求。
+	var invalidCalls atomic.Int32
+	invalidSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		invalidCalls.Add(1)
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer invalidSrv.Close()
+
+	invalidAsset := Asset{Name: "x.zip", URL: invalidSrv.URL + "/x.zip", SHA256: "not-a-sha"}
 	if err := downloadFile(context.Background(), invalidAsset, dst); err == nil {
 		t.Fatal("expected invalid sha256 error")
 	}
+	if got := invalidCalls.Load(); got != 0 {
+		t.Fatalf("invalid sha256 should send 0 HTTP requests, got %d", got)
+	}
+}
+
+func TestDownloadRedactsCredentialsInErrors(t *testing.T) {
+	useFastRetries(t, nil)
+
+	t.Run("proxy_credentials_redacted", func(t *testing.T) {
+		ctx := WithProxy(context.Background(), "http://alice:proxysecret@127.0.0.1:1")
+		dst := filepath.Join(t.TempDir(), "proxy.zip")
+		a := Asset{
+			Name:   "proxy.zip",
+			URL:    "http://github.com/AI-lumina/lumen/releases/download/v0.3.0/proxy.zip",
+			SHA256: sha256Hex([]byte("x")),
+		}
+		err := downloadFile(ctx, a, dst)
+		if err == nil {
+			t.Fatal("expected error for unreachable proxy")
+		}
+		if !Network(err) {
+			t.Fatalf("expected Network error, got %v", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "proxysecret") || strings.Contains(msg, "alice") {
+			t.Fatalf("error leaked proxy credentials: %q", msg)
+		}
+	})
+
+	t.Run("proxy_url_in_transport_err_redacted", func(t *testing.T) {
+		ctx := WithProxy(context.Background(), "http://alice:proxysecret@127.0.0.1:7890")
+		c := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				return nil, errors.New("proxyconnect tcp: http://alice:proxysecret@127.0.0.1:7890: refused")
+			}),
+		}
+		dst := filepath.Join(t.TempDir(), "proxy-rt.zip")
+		a := Asset{
+			Name:   "proxy-rt.zip",
+			URL:    "http://github.com/AI-lumina/lumen/releases/download/v0.3.0/proxy-rt.zip",
+			SHA256: sha256Hex([]byte("x")),
+		}
+		err := fetchOnce(ctx, c, a.URL, a, dst, "")
+		if !Network(err) {
+			t.Fatalf("expected Network error, got %v", err)
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "proxysecret") || strings.Contains(msg, "alice") {
+			t.Fatalf("transport error leaked proxy credentials: %q", msg)
+		}
+		if !strings.Contains(msg, "***@127.0.0.1:7890") {
+			t.Fatalf("expected redacted proxy marker in %q", msg)
+		}
+	})
+
+	t.Run("mirror_credentials_redacted", func(t *testing.T) {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		}))
+		defer srv.Close()
+
+		ctx := WithMirror(WithProxy(context.Background(), srv.URL), "http://bob:mirrorsecret@mirror.test")
+		dst := filepath.Join(t.TempDir(), "mirror.zip")
+		a := Asset{
+			Name:   "mirror.zip",
+			URL:    "http://github.com/AI-lumina/lumen/releases/download/v0.3.0/mirror.zip",
+			SHA256: sha256Hex([]byte("x")),
+		}
+		err := downloadFile(ctx, a, dst)
+		if err == nil {
+			t.Fatal("expected 404 error")
+		}
+		if m := MirrorOf(err); strings.Contains(m, "mirrorsecret") || strings.Contains(m, "bob") {
+			t.Fatalf("MirrorOf leaked mirror credentials: %q", m)
+		}
+		if msg := err.Error(); strings.Contains(msg, "mirrorsecret") || strings.Contains(msg, "bob") {
+			t.Fatalf("error leaked mirror credentials: %q", msg)
+		}
+	})
+}
+
+func TestDownloadPropagatesContextCanceled(t *testing.T) {
+	useFastRetries(t, []time.Duration{5 * time.Millisecond})
+
+	t.Run("canceled_during_503_response", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			cancel()
+			w.WriteHeader(http.StatusServiceUnavailable)
+		}))
+		defer srv.Close()
+
+		dst := filepath.Join(t.TempDir(), "cancel-503.zip")
+		a := Asset{
+			Name:   "cancel-503.zip",
+			URL:    srv.URL + "/cancel-503.zip",
+			SHA256: sha256Hex([]byte("x")),
+		}
+		err := downloadFile(ctx, a, dst)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+	})
+
+	t.Run("already_canceled_sends_zero_requests", func(t *testing.T) {
+		var calls atomic.Int32
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusOK)
+		}))
+		defer srv.Close()
+
+		ctx, cancel := context.WithCancel(context.Background())
+		cancel()
+
+		dst := filepath.Join(t.TempDir(), "pre-canceled.zip")
+		a := Asset{
+			Name:   "pre-canceled.zip",
+			URL:    srv.URL + "/pre-canceled.zip",
+			SHA256: sha256Hex([]byte("x")),
+		}
+		err := downloadFile(ctx, a, dst)
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("expected context.Canceled, got %v", err)
+		}
+		if calls.Load() != 0 {
+			t.Fatalf("expected 0 requests on canceled ctx, got %d", calls.Load())
+		}
+	})
+
+	t.Run("canceled_when_503_status_returned", func(t *testing.T) {
+		ctx, cancel := context.WithCancel(context.Background())
+		c := &http.Client{
+			Transport: roundTripFunc(func(r *http.Request) (*http.Response, error) {
+				cancel()
+				return &http.Response{
+					StatusCode: http.StatusServiceUnavailable,
+					Status:     "503 Service Unavailable",
+					Header:     make(http.Header),
+					Body:       http.NoBody,
+				}, nil
+			}),
+		}
+		dst := filepath.Join(t.TempDir(), "cancel-503-rt.zip")
+		a := Asset{
+			Name:   "cancel-503-rt.zip",
+			URL:    "http://example.invalid/a.zip",
+			SHA256: sha256Hex([]byte("x")),
+		}
+		err := fetchOnce(ctx, c, a.URL, a, dst, "")
+		if !errors.Is(err, context.Canceled) {
+			t.Fatalf("503 branch swallowed context.Canceled, got: %v", err)
+		}
+	})
+}
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) {
+	return f(r)
 }
 
 func TestExtractExeFromZip(t *testing.T) {
@@ -746,6 +916,19 @@ func TestExtractExeFromZip(t *testing.T) {
 			t.Fatal("expected symlink entry ignored and target not found")
 		}
 	})
+
+	t.Run("rejects_dot_want_name", func(t *testing.T) {
+		dir := t.TempDir()
+		zp := filepath.Join(dir, "pkg.zip")
+		if err := os.WriteFile(zp, makeTestZip(t, map[string][]byte{"lumen.exe": []byte("ok")}), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		for _, badName := range []string{".", "..", "", "a/b"} {
+			if err := extractExeFromZip(zp, badName, filepath.Join(dir, "out.exe")); err == nil {
+				t.Fatalf("expected wantName %q rejected", badName)
+			}
+		}
+	})
 }
 
 func TestDownloadErrorsAndPlatformHelpers(t *testing.T) {
@@ -789,6 +972,24 @@ func TestDownloadErrorsAndPlatformHelpers(t *testing.T) {
 		if err := trialStart(exe); err != nil {
 			t.Fatalf("trialStart(%q) unexpected error: %v", exe, err)
 		}
+		// 预先带 CREATE_NO_WINDOW 时，detachCmd 必须先清除互斥位再设置 DETACHED_PROCESS。
+		const (
+			createNoWindow  = uint64(0x08000000)
+			detachedProcess = uint64(0x00000008)
+			createNewGroup  = uint64(0x00000200)
+		)
+		dcmd := exec.Command("dummy")
+		dcmd.SysProcAttr = &syscall.SysProcAttr{}
+		flagsField := reflect.ValueOf(dcmd.SysProcAttr).Elem().FieldByName("CreationFlags")
+		flagsField.SetUint(createNoWindow)
+		detachCmd(dcmd)
+		flags := flagsField.Uint()
+		if flags&createNoWindow != 0 {
+			t.Fatalf("detachCmd should clear CREATE_NO_WINDOW, got flags=0x%x", flags)
+		}
+		if flags&(detachedProcess|createNewGroup) != (detachedProcess | createNewGroup) {
+			t.Fatalf("detachCmd missing detached flags, got flags=0x%x", flags)
+		}
 	} else {
 		if heldOpen(errors.New("any")) || policyRefused(errors.New("any")) {
 			t.Fatal("non-windows heldOpen/policyRefused should return false")
@@ -796,5 +997,25 @@ func TestDownloadErrorsAndPlatformHelpers(t *testing.T) {
 		if err := trialStart(p); err != nil {
 			t.Fatalf("non-windows trialStart should return nil, got %v", err)
 		}
+	}
+}
+
+func TestStallWatchActivityPreventsFalseCancel(t *testing.T) {
+	ctx, cancel := context.WithCancelCause(context.Background())
+	defer cancel(nil)
+
+	w := newStallWatch(80*time.Millisecond, cancel)
+	// 持续活跃超过单次超时窗口，不应误取消。
+	for range 5 {
+		time.Sleep(30 * time.Millisecond)
+		w.touch()
+		if ctx.Err() != nil {
+			t.Fatalf("stallWatch canceled active stream: %v", context.Cause(ctx))
+		}
+	}
+	w.stop()
+	time.Sleep(100 * time.Millisecond)
+	if ctx.Err() != nil {
+		t.Fatalf("stallWatch canceled after stop: %v", context.Cause(ctx))
 	}
 }
