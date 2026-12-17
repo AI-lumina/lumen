@@ -266,7 +266,7 @@ func TestToolsListSnapshot(t *testing.T) {
 	}
 }
 
-func TestToolsListHasEightTools(t *testing.T) {
+func TestToolsListHasNineTools(t *testing.T) {
 	h := newHarness(t, http.NewServeMux())
 	res, err := h.cs.ListTools(context.Background(), nil)
 	if err != nil {
@@ -276,7 +276,7 @@ func TestToolsListHasEightTools(t *testing.T) {
 	for _, tl := range res.Tools {
 		names = append(names, tl.Name)
 	}
-	want := []string{"expert_get", "expert_list", "expert_read_file", "task_attach", "task_comment", "task_get", "task_list", "task_update"}
+	want := []string{"expert_get", "expert_get_member", "expert_list", "expert_read_file", "task_attach", "task_comment", "task_get", "task_list", "task_update"}
 	if strings.Join(names, ",") != strings.Join(want, ",") {
 		t.Fatalf("工具名 = %v, want %v", names, want)
 	}
@@ -758,5 +758,94 @@ func TestExpertPromptsListAndFallback(t *testing.T) {
 	}
 	if !strings.Contains(tc.Text, "反馈洞察分析师") || !strings.Contains(tc.Text, "帮我梳理这 20 条客户工单") {
 		t.Fatalf("prompt text = %s", tc.Text)
+	}
+}
+
+func TestExpertTeamRuntimeProtocolAndMemberAutoSkills(t *testing.T) {
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /api/experts/arch-team", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r) {
+			return
+		}
+		writeJSON(w, 200, task.CatalogExpert{
+			Slug:        "arch-team",
+			Name:        "架构专家团",
+			ExpertType:  "team",
+			Category:    "engineering",
+			Description: "多角色架构协同团队",
+			TeamMembers: []task.ExpertTeamMember{
+				{ID: "arch-team-lead", Name: "齐构成", Profession: "架构总监", Role: "lead", AgentPath: "agents/arch-team-lead.md", Skills: []string{"team-bootstrap"}},
+				{ID: "business-architect", Name: "许边界", Profession: "业务架构师", Role: "member", AgentPath: "agents/business-architect.md", Skills: []string{"diagrams-generator"}},
+			},
+			Bundle: &task.ExpertBundleManifest{
+				LeadSkills: []string{"team-bootstrap"},
+				Skills: []task.ExpertSkillInfo{
+					{Name: "team-bootstrap", Description: "阶段门与模板协议", SkillMDPath: "skills/team-bootstrap/SKILL.md"},
+					{Name: "diagrams-generator", Description: "架构图绘制规范", SkillMDPath: "skills/diagrams-generator/SKILL.md"},
+					{Name: "CloudQ", Description: "云架构知识库", SkillMDPath: "skills/CloudQ/SKILL.md"},
+				},
+			},
+			Prompt: "# 齐构成\n统筹整个架构团队。",
+		})
+	})
+	mux.HandleFunc("GET /api/experts/arch-team/files", func(w http.ResponseWriter, r *http.Request) {
+		if !requireAuth(w, r) {
+			return
+		}
+		files := map[string]string{
+			"skills/team-bootstrap/SKILL.md":     "---\nname: team-bootstrap\n---\n# Bootstrap Skill\n阶段门 G0-G6 必须按序通过。",
+			"skills/diagrams-generator/SKILL.md": "---\nname: diagrams-generator\n---\n# Diagrams Skill\n所有架构图必须附带图例与边界框。",
+			"agents/business-architect.md":       "---\nname: business-architect\nskills: [diagrams-generator]\n---\n# 业务架构师 - 许边界\n冻结业务边界与 MVP 范围。",
+		}
+		p := r.URL.Query().Get("path")
+		c, ok := files[p]
+		if !ok {
+			writeJSON(w, 404, map[string]string{"error": "not_found"})
+			return
+		}
+		writeJSON(w, 200, map[string]any{"path": p, "content": c})
+	})
+
+	h := newHarness(t, mux)
+
+	// 1. expert_get 应注入专家团隔离运行协议、自动内联主理人启动技能，并在成员清单中给出 expert_get_member 调度命令
+	teamOut := okText(t, h.call(t, "expert_get", map[string]any{"expert": "arch-team"}))
+	for _, want := range []string{
+		"专家团隔离运行协议（必须遵守）",
+		`expert_get_member(expert="arch-team", member="business-architect")`,
+		"绑定技能：diagrams-generator",
+		"已自动加载的启动专属技能（立即生效）",
+		"阶段门 G0-G6 必须按序通过",
+		"统筹整个架构团队",
+	} {
+		if !strings.Contains(teamOut, want) {
+			t.Fatalf("expert_get(team) 缺 %q：\n%s", want, teamOut)
+		}
+	}
+
+	// 2. expert_get_member 按中文名或 ID 加载子成员时，自动一并返回成员正文 + 绑定专属技能全文
+	memOut := okText(t, h.call(t, "expert_get_member", map[string]any{
+		"expert": "arch-team",
+		"member": "许边界",
+	}))
+	for _, want := range []string{
+		"专家团子成员：架构专家团 — 许边界（业务架构师）",
+		"已自动加载的成员专属技能（立即生效）",
+		"所有架构图必须附带图例与边界框",
+		"冻结业务边界与 MVP 范围",
+		"CloudQ",
+	} {
+		if !strings.Contains(memOut, want) {
+			t.Fatalf("expert_get_member 缺 %q：\n%s", want, memOut)
+		}
+	}
+
+	// 3. 查询不存在的成员时，返回友好错误并列出可用成员列表
+	missOut := errText(t, h.call(t, "expert_get_member", map[string]any{
+		"expert": "arch-team",
+		"member": "unknown-role",
+	}))
+	if !strings.Contains(missOut, "business-architect") || !strings.Contains(missOut, "许边界") {
+		t.Fatalf("missing member error should list available members: %s", missOut)
 	}
 }

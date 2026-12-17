@@ -100,3 +100,41 @@ func TestParseBundleRejectsPathTraversal(t *testing.T) {
 		t.Fatal("expected path traversal error")
 	}
 }
+
+func TestParseTeamBundleMemberSkills(t *testing.T) {
+	tgz := buildTestTarGz(t, map[string]string{
+		"./.codebuddy-plugin/plugin.json": `{
+			"name": "arch-team",
+			"version": "1.0.0",
+			"expertType": "team",
+			"agentName": "arch-team-lead",
+			"displayName": {"zh": "架构专家团"},
+			"members": [
+				{"id": "arch-team-lead", "displayName": {"zh": "齐构成"}, "profession": {"zh": "架构总监"}, "role": "lead"},
+				{"id": "business-architect", "displayName": {"zh": "许边界"}, "profession": {"zh": "业务架构师"}, "role": "member"}
+			]
+		}`,
+		"./agents/arch-team-lead.md":           "---\nname: arch-team-lead\nskills: [team-bootstrap]\n---\n# 齐构成\n统筹架构交付。",
+		"./agents/business-architect.md":       "---\nname: business-architect\nskills: [diagrams-generator, docx]\n---\n# 许边界\n冻结业务边界。",
+		"./skills/team-bootstrap/SKILL.md":     "---\nname: team-bootstrap\ndescription: 启动协议\n---\n# Bootstrap",
+		"./skills/diagrams-generator/SKILL.md": "---\nname: diagrams-generator\ndescription: 架构图绘制\n---\n# Diagrams",
+		"./skills/docx/SKILL.md":               "---\nname: docx\ndescription: Word 交付\n---\n# DOCX",
+	})
+	parsed, err := ParseBundle(tgz, "arch-team.tar.gz")
+	if err != nil {
+		t.Fatalf("ParseBundle: %v", err)
+	}
+	ex := parsed.Expert
+	if ex.Bundle == nil || len(ex.Bundle.LeadSkills) != 1 || ex.Bundle.LeadSkills[0] != "team-bootstrap" {
+		t.Fatalf("LeadSkills = %+v, want [team-bootstrap]", ex.Bundle)
+	}
+	if len(ex.TeamMembers) != 2 {
+		t.Fatalf("TeamMembers = %+v", ex.TeamMembers)
+	}
+	if strings.Join(ex.TeamMembers[0].Skills, ",") != "team-bootstrap" {
+		t.Fatalf("lead skills = %+v", ex.TeamMembers[0].Skills)
+	}
+	if strings.Join(ex.TeamMembers[1].Skills, ",") != "diagrams-generator,docx" {
+		t.Fatalf("member skills = %+v", ex.TeamMembers[1].Skills)
+	}
+}

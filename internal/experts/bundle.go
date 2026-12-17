@@ -319,9 +319,13 @@ func ParseBundle(tgz []byte, fallbackFileName string) (*ParsedBundle, error) {
 					mName = m.ID
 				}
 				agentPath := ""
+				var mSkills []string
 				cand := "agents/" + strings.TrimSuffix(m.ID, ".md") + ".md"
-				if _, ok := files[cand]; ok {
+				if rawAgent, ok := files[cand]; ok {
 					agentPath = cand
+					if parsedM, err := ParseMarkdown(string(rawAgent), "general", m.ID); err == nil && len(parsedM.Skills) > 0 {
+						mSkills = parsedM.Skills
+					}
 				}
 				teamMembers = append(teamMembers, task.ExpertTeamMember{
 					ID:         m.ID,
@@ -329,6 +333,7 @@ func ParseBundle(tgz []byte, fallbackFileName string) (*ParsedBundle, error) {
 					Profession: mProf,
 					Role:       m.Role,
 					AgentPath:  agentPath,
+					Skills:     mSkills,
 				})
 			}
 		} else {
@@ -349,6 +354,7 @@ func ParseBundle(tgz []byte, fallbackFileName string) (*ParsedBundle, error) {
 					Profession: p.Description,
 					Role:       role,
 					AgentPath:  af,
+					Skills:     p.Skills,
 				})
 			}
 		}
@@ -388,6 +394,7 @@ func ParseBundle(tgz []byte, fallbackFileName string) (*ParsedBundle, error) {
 
 	manifest := &task.ExpertBundleManifest{
 		Skills:       skillInfos,
+		LeadSkills:   mainParsed.Skills,
 		Rules:        nonNilSlice(ruleFiles),
 		References:   nonNilSlice(refFiles),
 		Agents:       nonNilSlice(agentFiles),

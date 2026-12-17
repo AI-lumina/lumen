@@ -110,16 +110,18 @@ type ExpertSkillInfo struct {
 
 // ExpertTeamMember 描述团队型专家（expertType == "team"）中的一名成员。
 type ExpertTeamMember struct {
-	ID         string `json:"id"`
-	Name       string `json:"name"`
-	Profession string `json:"profession,omitempty"`
-	Role       string `json:"role,omitempty"` // lead | member
-	AgentPath  string `json:"agentPath,omitempty"`
+	ID         string   `json:"id"`
+	Name       string   `json:"name"`
+	Profession string   `json:"profession,omitempty"`
+	Role       string   `json:"role,omitempty"` // lead | member
+	AgentPath  string   `json:"agentPath,omitempty"`
+	Skills     []string `json:"skills,omitempty"` // 该成员 frontmatter 绑定的专属技能名
 }
 
 // ExpertBundleManifest 是 .tar.gz 专家包的结构化索引与安全审计摘要。
 type ExpertBundleManifest struct {
 	Skills       []ExpertSkillInfo `json:"skills"`
+	LeadSkills   []string          `json:"leadSkills,omitempty"` // 主专家/主理人 frontmatter 声明的启动技能
 	Rules        []string          `json:"rules"`
 	References   []string          `json:"references"`
 	Agents       []string          `json:"agents"`

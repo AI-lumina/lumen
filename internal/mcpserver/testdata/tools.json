@@ -1,6 +1,6 @@
 [
   {
-    "description": "读取指定 lumen 专家的完整角色设定、工作方法论、团队成员、交付物模板与专属技能清单。支持逗号分隔一次加载多位专家协同工作。",
+    "description": "读取指定 lumen 专家/专家团的完整角色设定、隔离运行协议、团队成员、交付物模板、自动内联的启动技能与专属技能清单。支持逗号分隔一次加载多位专家协同工作。",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
@@ -19,6 +19,32 @@
       "type": "object"
     },
     "name": "expert_get"
+  },
+  {
+    "description": "读取专家团中指定子成员的完整角色设定，并自动内联加载该成员绑定的全部专属技能（SKILL.md）与本机隔离路径映射。在专家团模式调度任何子成员前必须先调用此工具。",
+    "inputSchema": {
+      "additionalProperties": false,
+      "properties": {
+        "expert": {
+          "description": "专家团标识（slug）或名称，如 aicoding-architecture-expert-team",
+          "type": "string"
+        },
+        "member": {
+          "description": "子成员 ID、名称或职业，如 business-architect、许边界",
+          "type": "string"
+        },
+        "project": {
+          "description": "可选，指定项目 id",
+          "type": "string"
+        }
+      },
+      "required": [
+        "expert",
+        "member"
+      ],
+      "type": "object"
+    },
+    "name": "expert_get_member"
   },
   {
     "description": "列出可用的 lumen 专家目录（摘要，含 slug、名称、分类、简介与专属技能，不含完整正文）。可按分类、项目或关键词过滤。",
@@ -43,7 +69,7 @@
     "name": "expert_list"
   },
   {
-    "description": "按需读取指定专家包内的专属技能文档（skills/\u003cname\u003e/SKILL.md）、规则（rules/）、参考资料（references/）或团队子成员角色文件（agents/）。专家专属技能仅在扮演对应专家时使用。",
+    "description": "按需读取指定专家包内的专属技能文档（skills/\u003cname\u003e/SKILL.md）、模板（skills/.../templates/...）、规则（rules/）、参考资料（references/）或团队子成员角色文件（agents/）。专家专属技能仅在扮演对应专家时使用。",
     "inputSchema": {
       "additionalProperties": false,
       "properties": {
