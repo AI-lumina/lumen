@@ -558,8 +558,13 @@ func TestDeviceLifecycleTranscriptStoreAndMiddlewareHelpers(t *testing.T) {
 	// 5. requireAuthOrDevice + requireBearer 组合行为
 	h := s.requireAuthOrDevice(s.requireBearer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		writeJSON(w, 200, map[string]any{
-			"hasDevice":   DeviceFrom(r) != nil,
-			"deviceId":    func() string { if d := DeviceFrom(r); d != nil { return d.ID }; return "" }(),
+			"hasDevice": DeviceFrom(r) != nil,
+			"deviceId": func() string {
+				if d := DeviceFrom(r); d != nil {
+					return d.ID
+				}
+				return ""
+			}(),
 			"hasUser":     UserFrom(r) != nil,
 			"sessionHash": SessionHashFrom(r),
 		})

@@ -672,9 +672,9 @@ func BenchmarkScanCache(b *testing.B) {
 }
 
 // TestTickWaitsForDynamicTokenFunc 验证：
-// 1. TokenFunc 初始返回空串（watcher 仍在等待首次 device enroll）时，Tick 静默跳过，
-//    不发任何服务端请求且不打错误日志；
-// 2. TokenFunc 后续返回有效 token 后，下一轮 Tick 正常携带该 token 执行 register/jobs/catalog。
+//  1. TokenFunc 初始返回空串（watcher 仍在等待首次 device enroll）时，Tick 静默跳过，
+//     不发任何服务端请求且不打错误日志；
+//  2. TokenFunc 后续返回有效 token 后，下一轮 Tick 正常携带该 token 执行 register/jobs/catalog。
 func TestTickWaitsForDynamicTokenFunc(t *testing.T) {
 	var (
 		mu          sync.Mutex

@@ -27,8 +27,8 @@ import (
 // Ledger 为 nil 时 install/uninstall 指令跳过并记日志（CLI 未接线或记账
 // 打不开时采集不受影响）。
 type Config struct {
-	ServerURL  string
-	Token      string
+	ServerURL string
+	Token     string
 	// TokenFunc 动态返回当前认证令牌（优先于静态 Token）；返回空串时
 	// Tick 静默跳过，待 watcher 完成首次设备 enroll 后自动恢复。
 	TokenFunc  func() string

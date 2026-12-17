@@ -163,9 +163,9 @@ func TestWatcherEnsureTokenBackoffAndRecover(t *testing.T) {
 }
 
 // TestWatcherOnceWithEnsureToken 验证 --once 模式下 Token 为空时也会调用 EnsureToken：
-// 1. 失败时直接返回错误（且不启动 DrainLoop 等无用 goroutine）；
-// 2. 成功时拿到 device_token、跑完三轮去抖并携带 Authorization: Bearer <device_token>
-//    上传本地会话文件，最终返回 nil。
+//  1. 失败时直接返回错误（且不启动 DrainLoop 等无用 goroutine）；
+//  2. 成功时拿到 device_token、跑完三轮去抖并携带 Authorization: Bearer <device_token>
+//     上传本地会话文件，最终返回 nil。
 func TestWatcherOnceWithEnsureToken(t *testing.T) {
 	t.Run("enroll fails returns error", func(t *testing.T) {
 		dir := t.TempDir()

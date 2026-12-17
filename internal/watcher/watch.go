@@ -62,8 +62,8 @@ const (
 
 // Config 是 watcher 主循环的运行配置。Token 为空且未提供 EnsureToken 时拒绝启动。
 type Config struct {
-	ServerURL      string
-	Token          string
+	ServerURL string
+	Token     string
 	// EnsureToken 在 Token 为空（首次免登录启动或开机断网尚未 enroll）时由主循环按
 	// serverGate 退避重试调用以获取持久设备令牌；拿到后填入 cfg.Token 继续采集。
 	EnsureToken    func(ctx context.Context) (string, error)

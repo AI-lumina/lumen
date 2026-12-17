@@ -175,12 +175,12 @@ type unboundTranscriptRow struct {
 }
 
 // BindDevice 在单个写事务内将持久设备绑定到指定用户：
-// 1. 按 device_token_hash 定位设备；
-// 2. 若提供 legacySessionHash，将同用户既有 session_hash 旧设备（device_key IS NULL）的在线记录、
-//    分享来源、清单、安装状态、指令、草稿以及自定义名称/自动同步开关平滑合并到新设备并清理旧行；
-// 3. 更新设备 user_id 与在线心跳；
-// 4. 认领该设备所有未归属会话（user_id IS NULL），与目标用户同 transcript_id 冲突时按 updated_at
-//    决定是否覆盖元数据并记录 BodyReplacements，同时迁移 commits 与 transcript_blobs 并删除冗余行。
+//  1. 按 device_token_hash 定位设备；
+//  2. 若提供 legacySessionHash，将同用户既有 session_hash 旧设备（device_key IS NULL）的在线记录、
+//     分享来源、清单、安装状态、指令、草稿以及自定义名称/自动同步开关平滑合并到新设备并清理旧行；
+//  3. 更新设备 user_id 与在线心跳；
+//  4. 认领该设备所有未归属会话（user_id IS NULL），与目标用户同 transcript_id 冲突时按 updated_at
+//     决定是否覆盖元数据并记录 BodyReplacements，同时迁移 commits 与 transcript_blobs 并删除冗余行。
 func (d *DB) BindDevice(userID, deviceTokenHash, legacySessionHash string) (*BindResult, error) {
 	if deviceTokenHash == "" {
 		return nil, ErrNotFound
