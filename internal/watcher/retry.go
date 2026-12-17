@@ -200,22 +200,43 @@ func (g *serverGate) recovered() {
 // 几十秒后的下一次请求。
 var probeClient = &http.Client{Transport: &http.Transport{DisableKeepAlives: true}}
 
-// probeServer 用一个极小的请求判断服务端此刻连不连得上。拿到任何 HTTP 响应
-// （401、404、5xx 都算）就是可达；只有连接层失败（拒绝连接 / DNS / 超时）才算
-// 不可达。
+// probeServer 用一个极小的请求判断服务端此刻连不连得上。优先请求
+// GET /api/device/ping（支持设备态与用户态）；若旧版服务端尚未提供该端点
+// （返回 404），自动回退请求 GET /api/me。拿到任何 HTTP 响应（2xx、401、
+// 5xx 等）均视为可达；只有连接层失败（拒绝连接 / DNS / 超时）才算不可达。
 func probeServer(ctx context.Context, serverURL, token string) error {
 	ctx, cancel := context.WithTimeout(ctx, probeTimeout)
 	defer cancel()
-	req, err := http.NewRequestWithContext(ctx, http.MethodHead,
-		strings.TrimRight(serverURL, "/")+"/api/me", nil)
+	base := strings.TrimRight(serverURL, "/")
+
+	req, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/device/ping", nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Authorization", "Bearer "+token)
+	if token != "" {
+		req.Header.Set("Authorization", "Bearer "+token)
+	}
 	resp, err := probeClient.Do(req)
 	if err != nil {
 		return err
 	}
 	resp.Body.Close()
+	if resp.StatusCode != http.StatusNotFound {
+		return nil
+	}
+
+	// 兼容旧版服务端（尚无 /api/device/ping）：回退请求 GET /api/me。
+	fallbackReq, err := http.NewRequestWithContext(ctx, http.MethodGet, base+"/api/me", nil)
+	if err != nil {
+		return err
+	}
+	if token != "" {
+		fallbackReq.Header.Set("Authorization", "Bearer "+token)
+	}
+	fallbackResp, err := probeClient.Do(fallbackReq)
+	if err != nil {
+		return err
+	}
+	fallbackResp.Body.Close()
 	return nil
 }

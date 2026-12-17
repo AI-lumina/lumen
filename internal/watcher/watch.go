@@ -60,10 +60,13 @@ const (
 	stopWriteTimeout = time.Second
 )
 
-// Config 是 watcher 主循环的运行配置。Token 为空时拒绝启动（登录由 CLI 层保证）。
+// Config 是 watcher 主循环的运行配置。Token 为空且未提供 EnsureToken 时拒绝启动。
 type Config struct {
 	ServerURL      string
 	Token          string
+	// EnsureToken 在 Token 为空（首次免登录启动或开机断网尚未 enroll）时由主循环按
+	// serverGate 退避重试调用以获取持久设备令牌；拿到后填入 cfg.Token 继续采集。
+	EnsureToken    func(ctx context.Context) (string, error)
 	CodexDir       string // ~/.codex；空则按家目录推导
 	ClaudeDir      string // ~/.claude；空则按家目录推导
 	ZcodeDir       string // ~/.zcode；空则按家目录推导
@@ -120,7 +123,7 @@ func (c *capture) clock() time.Time {
 // 之后只做轻量探测直到恢复。ctx 取消即干净退出。
 // 端口被占（已有实例）时打印提示并返回 nil。
 func Run(ctx context.Context, cfg Config) error {
-	if cfg.Token == "" {
+	if cfg.Token == "" && cfg.EnsureToken == nil {
 		return errors.New("watcher: not logged in (token required)")
 	}
 	if cfg.ServerURL == "" {
@@ -167,23 +170,53 @@ func Run(ctx context.Context, cfg Config) error {
 
 	cfg.logf("watching codex=%s claude=%s zcode=%s antigravity=%s server=%s interval=%s (once=%v backfill=%v)",
 		cfg.CodexDir, cfg.ClaudeDir, cfg.ZcodeDir, cfg.AntigravityDir, cfg.ServerURL, cfg.Interval, cfg.Once, cfg.Backfill)
-	startShareLoop(ctx, cfg)
-	startDrainLoop(ctx, cfg)
-	startReconcileLoop(ctx, cfg)
 
 	c := &capture{
 		states:     make(map[string]FileState),
 		deniedSeen: make(map[string]bool), // deny 跳过只记一次日志
 		failures:   make(failureMemory),   // 单文件失败记忆
 	}
-	var gate serverGate // 服务端不可达的闸门
+	var gate serverGate // 服务端不可达或尚未完成设备 enroll 的闸门
+	var initWait time.Duration
+
+	// 免登录启动或开机断网尚未 enroll：先尝试获取一次设备令牌。
+	// --once 模式下失败直接返回错误；常驻模式下绝不退出，立即进入 serverGate 退避重试。
+	// 必须在启动 ShareLoop / DrainLoop / ReconcileLoop 之前执行：成功时各后台循环
+	// 首轮即可拿到有效 token，--once 失败时也不启动无用 goroutine。
+	if cfg.Token == "" && cfg.EnsureToken != nil {
+		tok, err := cfg.EnsureToken(ctx)
+		if err != nil || tok == "" {
+			if err == nil {
+				err = errors.New("empty token")
+			}
+			if cfg.Once {
+				return fmt.Errorf("watcher: ensure token: %w", err)
+			}
+			initWait = gate.failed(time.Now(), cfg.probeBackoffBase, cfg.probeBackoffCap)
+			cfg.logErrf("device enroll failed; capture starts once it succeeds: %v (retrying in %s)", err, initWait)
+		} else {
+			cfg.Token = tok
+		}
+	}
+
+	startShareLoop(ctx, cfg)
+	startDrainLoop(ctx, cfg)
+	startReconcileLoop(ctx, cfg)
 
 	// 启动时服务端就连不上（开机比网络快、服务器还没起）：直接进闸门。否则要等
 	// 把全部待传会话各白转换一遍、在连接那一步失败之后才会发现。
-	if !cfg.Once && probeServer(ctx, cfg.ServerURL, cfg.Token) != nil {
-		wait := gate.failed(time.Now(), cfg.probeBackoffBase, cfg.probeBackoffCap)
+	if !cfg.Once && !gate.engaged() && probeServer(ctx, cfg.ServerURL, cfg.Token) != nil {
+		initWait = gate.failed(time.Now(), cfg.probeBackoffBase, cfg.probeBackoffCap)
 		cfg.logErrf("server %s is unreachable; capture starts once it answers (checking every %s)",
-			cfg.ServerURL, wait)
+			cfg.ServerURL, initWait)
+	}
+
+	if initWait > 0 {
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(initWait):
+		}
 	}
 
 	for pass := 0; ; pass++ {
@@ -192,8 +225,12 @@ func Run(ctx context.Context, cfg Config) error {
 		}
 		sleep := cfg.Interval
 		if cfg.Once {
+			res := runPass(ctx, cfg, store, c)
+			if res.failures > 0 {
+				cfg.logErrf("round %d finished with %d failure(s)", pass+1, res.failures)
+			}
 			sleep = onceGap
-		} else if wait := captureTurn(ctx, cfg, store, c, &gate, pass); wait > 0 {
+		} else if wait := captureTurn(ctx, &cfg, store, c, &gate, pass); wait > 0 {
 			sleep = wait
 		}
 
@@ -211,10 +248,23 @@ func Run(ctx context.Context, cfg Config) error {
 
 // captureTurn 跑一轮采集，返回这一轮之后主循环要额外等多久（0 = 按常规间隔）。
 //
-// 闸门关着（上次连不上服务端）时不碰任何会话文件，只发一个探测请求：还连不上
-// 就按退避继续等；连上了则清空停机期间的失败记录——它们多半就是连不上造成的，
+// Token 尚未就绪时先通过 EnsureToken 完成设备注册；失败则按 serverGate 退避并跳过本轮。
+// 闸门关着（上次连不上服务端或上次 enroll 失败）时不碰任何会话文件，只发一个探测请求：
+// 还连不上就按退避继续等；连上了则清空停机期间的失败记录——它们多半就是连不上造成的，
 // 恢复后应当立刻重试，而不是各自再等自己的退避期。
-func captureTurn(ctx context.Context, cfg Config, store *LocalStore, c *capture, gate *serverGate, pass int) time.Duration {
+func captureTurn(ctx context.Context, cfg *Config, store *LocalStore, c *capture, gate *serverGate, pass int) time.Duration {
+	if cfg.Token == "" && cfg.EnsureToken != nil {
+		tok, err := cfg.EnsureToken(ctx)
+		if err != nil || tok == "" {
+			if err == nil {
+				err = errors.New("empty token")
+			}
+			wait := gate.failed(time.Now(), cfg.probeBackoffBase, cfg.probeBackoffCap)
+			cfg.logErrf("device enroll failed, capture paused: %v (retrying in %s)", err, wait)
+			return wait
+		}
+		cfg.Token = tok
+	}
 	if gate.engaged() {
 		if probeServer(ctx, cfg.ServerURL, cfg.Token) != nil {
 			return gate.failed(time.Now(), cfg.probeBackoffBase, cfg.probeBackoffCap)
@@ -223,7 +273,7 @@ func captureTurn(ctx context.Context, cfg Config, store *LocalStore, c *capture,
 		c.failures = make(failureMemory)
 		cfg.logErrf("server reachable again, resuming capture")
 	}
-	res := runPass(ctx, cfg, store, c)
+	res := runPass(ctx, *cfg, store, c)
 	if res.processed > 0 {
 		// 这一轮真处理过会话：把期间涨起来的堆立刻还给系统。运行时本来就会慢慢
 		// 回收，但那是以分钟计的；机器内存紧张时，转换完一个大会话之后多占几百

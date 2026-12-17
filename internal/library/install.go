@@ -49,7 +49,7 @@ func (s *Syncer) runInstall(ctx context.Context, job share.Job) (string, string,
 // installVersion 取一个分享版本的完整定义。分享对该设备所有者已不可见 → 404
 // → 这条指令已不可能完成，终态 failed（重放也不会变好，§7.6 前置）。
 func (s *Syncer) installVersion(ctx context.Context, job share.Job) (*share.ShareVersion, string, string, error) {
-	ver, err := client.GetShareVersion(ctx, s.cfg.ServerURL, s.cfg.Token,
+	ver, err := client.GetShareVersion(ctx, s.cfg.ServerURL, s.token(),
 		job.TargetKind, job.ShareID, job.Version)
 	if err != nil {
 		if st, rejected := client.IsRejected(err); rejected && st == http.StatusNotFound {
@@ -75,7 +75,7 @@ func (s *Syncer) installSkill(ctx context.Context, job share.Job) (string, strin
 	if ver.ArchiveSHA == "" {
 		return "failed", "skill 版本缺少归档", nil
 	}
-	data, err := client.DownloadArchive(ctx, s.cfg.ServerURL, s.cfg.Token,
+	data, err := client.DownloadArchive(ctx, s.cfg.ServerURL, s.token(),
 		job.ShareID, job.Version, ver.ArchiveSHA)
 	if err != nil {
 		// 只对判定性的拒绝（不可见/禁止）终态；401 等按环境级下一轮重试（§11）

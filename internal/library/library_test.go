@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"log"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -299,12 +300,17 @@ type fakeServer struct {
 	longPoll  bool     // 认等待式取指令：带 wait 的请求回 X-Lumen-Long-Poll
 	waits     []string // 取指令请求带的 wait（整秒）
 	installs  int      // 安装状态上报的次数
+	wantToken string   // 期望的 Bearer token；空则默认 "tok"
 }
 
 func (f *fakeServer) handler(w http.ResponseWriter, r *http.Request) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	if r.Header.Get("Authorization") != "Bearer tok" {
+	want := f.wantToken
+	if want == "" {
+		want = "tok"
+	}
+	if r.Header.Get("Authorization") != "Bearer "+want {
 		http.Error(w, "unauthorized", http.StatusUnauthorized)
 		return
 	}
@@ -662,5 +668,68 @@ func BenchmarkScanCache(b *testing.B) {
 				}
 			}
 		})
+	}
+}
+
+// TestTickWaitsForDynamicTokenFunc 验证：
+// 1. TokenFunc 初始返回空串（watcher 仍在等待首次 device enroll）时，Tick 静默跳过，
+//    不发任何服务端请求且不打错误日志；
+// 2. TokenFunc 后续返回有效 token 后，下一轮 Tick 正常携带该 token 执行 register/jobs/catalog。
+func TestTickWaitsForDynamicTokenFunc(t *testing.T) {
+	var (
+		mu          sync.Mutex
+		authHeaders []string
+	)
+	f := &fakeServer{t: t, wantToken: "dev-token-dynamic-1"}
+	ts := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		mu.Lock()
+		authHeaders = append(authHeaders, r.Header.Get("Authorization"))
+		mu.Unlock()
+		f.handler(w, r)
+	}))
+	t.Cleanup(ts.Close)
+
+	var currentToken string
+	s := New(Config{
+		ServerURL: ts.URL,
+		Token:     "",
+		TokenFunc: func() string { return currentToken },
+		Agents:    setUp(t),
+		Quiet:     true,
+	})
+
+	var logBuf bytes.Buffer
+	origOut := log.Writer()
+	log.SetOutput(&logBuf)
+	t.Cleanup(func() { log.SetOutput(origOut) })
+
+	ctx := context.Background()
+
+	// 第一轮：token 为空 → 静默跳过，无请求、无错误日志。
+	s.Tick(ctx)
+	if len(f.registers) != 0 || f.jobsCalls != 0 || len(f.catalogs) != 0 {
+		t.Fatalf("空 token 轮不该请求服务端：register=%d jobs=%d catalog=%d",
+			len(f.registers), f.jobsCalls, len(f.catalogs))
+	}
+	if logBuf.Len() != 0 {
+		t.Fatalf("空 token 轮不该打印日志，实际：%q", logBuf.String())
+	}
+
+	// 第二轮：TokenFunc 返回有效设备令牌 → 正常登记、拉指令、报清单，且携带新 token。
+	currentToken = "dev-token-dynamic-1"
+	s.Tick(ctx)
+	if len(f.registers) != 1 || f.jobsCalls != 1 || len(f.catalogs) != 1 {
+		t.Fatalf("拿到 token 后首轮：register=%d jobs=%d catalog=%d，want 1/1/1",
+			len(f.registers), f.jobsCalls, len(f.catalogs))
+	}
+	mu.Lock()
+	defer mu.Unlock()
+	if len(authHeaders) == 0 {
+		t.Fatal("未收到任何服务端请求")
+	}
+	for i, h := range authHeaders {
+		if h != "Bearer dev-token-dynamic-1" {
+			t.Errorf("request #%d Authorization = %q, want %q", i, h, "Bearer dev-token-dynamic-1")
+		}
 	}
 }

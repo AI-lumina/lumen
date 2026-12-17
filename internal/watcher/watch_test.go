@@ -669,7 +669,7 @@ func TestCaptureTurnGate(t *testing.T) {
 	gate.failed(time.Now().Add(-time.Hour), 0, 0) // 上次的等待早已到期：该探测了
 	logs := captureLogs(t)
 
-	if wait := captureTurn(context.Background(), cfg, store, c, &gate, 1); wait <= 0 {
+	if wait := captureTurn(context.Background(), &cfg, store, c, &gate, 1); wait <= 0 {
 		t.Fatalf("server still down: want another wait, got %s", wait)
 	}
 	if !gate.engaged() {
@@ -690,7 +690,7 @@ func TestCaptureTurnGate(t *testing.T) {
 	go func() { _ = srv.Serve(l) }()
 	defer srv.Close()
 
-	if wait := captureTurn(context.Background(), cfg, store, c, &gate, 2); wait != 0 {
+	if wait := captureTurn(context.Background(), &cfg, store, c, &gate, 2); wait != 0 {
 		t.Fatalf("server back: want a normal round, got wait %s", wait)
 	}
 	if gate.engaged() {

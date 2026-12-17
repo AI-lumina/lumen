@@ -76,7 +76,8 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 	if digest != "" && digest == s.installsDigest {
 		return
 	}
-	if err := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, reports); err != nil {
+	tok := s.token()
+	if err := client.PutInstalls(ctx, s.cfg.ServerURL, tok, reports); err != nil {
 		// 旧服务端只认 claude/codex：整批 400 时把 agents 过滤成子集重试一次。
 		if st, rejected := client.IsRejected(err); rejected && st == http.StatusBadRequest {
 			legacy := make([]share.InstallReport, 0, len(reports))
@@ -84,7 +85,7 @@ func (s *Syncer) reportInstalls(ctx context.Context) {
 				r.Agents = legacyAgents(r.Agents)
 				legacy = append(legacy, r)
 			}
-			if retryErr := client.PutInstalls(ctx, s.cfg.ServerURL, s.cfg.Token, legacy); retryErr == nil {
+			if retryErr := client.PutInstalls(ctx, s.cfg.ServerURL, tok, legacy); retryErr == nil {
 				s.installsDigest = digest
 				return
 			}

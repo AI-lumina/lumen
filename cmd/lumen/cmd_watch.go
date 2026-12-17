@@ -5,10 +5,13 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"net/http"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
+	"sync"
 	"syscall"
 	"time"
 
@@ -61,9 +64,14 @@ func cmdWatch(args []string) error {
 		}
 	}
 
-	host, token, err := client.LoadAuth()
-	if err != nil {
-		return errors.New("尚未登录，无法启动采集：请先运行 lumen login <服务器地址>（调试/CI 可改用 LUMEN_TOKEN 环境变量）")
+	host := client.ResolveTargetHost()
+	if host == "" {
+		if h, _, err := client.LoadAuth(); err == nil {
+			host = h
+		}
+	}
+	if host == "" {
+		return errors.New("尚未配置服务器地址，无法启动采集：请配置 defaults.json 或在客户端内设置/登录服务器")
 	}
 
 	home, err := os.UserHomeDir()
@@ -71,13 +79,73 @@ func cmdWatch(args []string) error {
 		return errors.New("无法定位家目录：" + err.Error())
 	}
 
+	codexDir := filepath.Join(home, ".codex")
+	claudeDir := filepath.Join(home, ".claude")
+	zcodeDir := filepath.Join(home, ".zcode")
+	antigravityDir := filepath.Join(home, ".gemini", "antigravity")
+
+	// 分享循环（skill 的清单上报、取指令与安装）与设备注册共用同一组 agent 目录。
+	agents := agentcfg.Config{ClaudeDir: claudeDir, CodexDir: codexDir}
+	if err := agents.Fill(); err != nil {
+		return errors.New("无法定位家目录：" + err.Error())
+	}
+	catalogEnabled := true
+	if settings, serr := client.LoadSettings(); serr == nil {
+		catalogEnabled = settings.CatalogEnabled()
+	}
+	deviceInfo := client.DefaultDeviceInfo(agents.Detected(), catalogEnabled)
+
+	// 并发安全共享当前采集令牌：优先使用本机持久 device_token；CI/调试场景兼容 LUMEN_TOKEN；
+	// 均缺失时留空，由 watcher 主循环按 serverGate 退避调用 EnsureToken 完成自动 enroll。
+	var tokenMu sync.RWMutex
+	var activeToken string
+	getToken := func() string {
+		tokenMu.RLock()
+		defer tokenMu.RUnlock()
+		return activeToken
+	}
+	setToken := func(tok string) {
+		tokenMu.Lock()
+		activeToken = tok
+		tokenMu.Unlock()
+	}
+
+	if _, devTok, err := client.LoadDeviceAuth(host); err == nil && strings.TrimSpace(devTok) != "" {
+		setToken(devTok)
+	} else if envTok := strings.TrimSpace(os.Getenv("LUMEN_TOKEN")); envTok != "" {
+		setToken(envTok)
+	}
+
+	ensureToken := func(ctx context.Context) (string, error) {
+		if tok := getToken(); tok != "" {
+			return tok, nil
+		}
+		_, tok, err := client.EnsureDeviceEnrolled(ctx, host, deviceInfo)
+		if err == nil && strings.TrimSpace(tok) != "" {
+			setToken(tok)
+			return tok, nil
+		}
+		// 兼容旧版服务端尚无 /api/device/enroll（404）：若本地存在老用户令牌则平滑回退。
+		if status, _, ok := client.APIErrorStatus(err); ok && status == http.StatusNotFound {
+			if _, userTok, uerr := client.LoadAuth(); uerr == nil && strings.TrimSpace(userTok) != "" {
+				setToken(userTok)
+				return userTok, nil
+			}
+		}
+		if err == nil {
+			err = errors.New("device enroll returned empty token")
+		}
+		return "", err
+	}
+
 	cfg := watcher.Config{
 		ServerURL:      host,
-		Token:          token,
-		CodexDir:       filepath.Join(home, ".codex"),
-		ClaudeDir:      filepath.Join(home, ".claude"),
-		ZcodeDir:       filepath.Join(home, ".zcode"),
-		AntigravityDir: filepath.Join(home, ".gemini", "antigravity"),
+		Token:          getToken(),
+		EnsureToken:    ensureToken,
+		CodexDir:       codexDir,
+		ClaudeDir:      claudeDir,
+		ZcodeDir:       zcodeDir,
+		AntigravityDir: antigravityDir,
 		Interval:       *interval,
 		Once:           *once,
 		Backfill:       *backfill,
@@ -89,12 +157,14 @@ func cmdWatch(args []string) error {
 	// 但采集与清单不受影响（Ledger=nil，Tick 对 install/uninstall 记日志跳过）。
 	// 取指令开等待式：网页点了分享/导入/卸载之后几乎立刻执行，不用等下一轮
 	// 60 秒；旧服务端不认等待式时自动退回每轮一次。
-	agents := agentcfg.Config{ClaudeDir: cfg.ClaudeDir, CodexDir: cfg.CodexDir}
-	if err := agents.Fill(); err != nil {
-		return errors.New("无法定位家目录：" + err.Error())
+	lib := library.Config{
+		ServerURL: host,
+		Token:     getToken(),
+		TokenFunc: getToken,
+		Agents:    agents,
+		Quiet:     *quiet,
+		PollWait:  library.DefaultPollWait,
 	}
-	lib := library.Config{ServerURL: host, Token: token, Agents: agents, Quiet: *quiet,
-		PollWait: library.DefaultPollWait}
 	if stateDir, serr := watcher.StateDir(); serr == nil {
 		lib.LibraryDir = filepath.Join(stateDir, "library")
 		if ledger, lerr := library.OpenLedger(filepath.Join(stateDir, "state.db")); lerr == nil {
@@ -120,12 +190,15 @@ func cmdWatch(args []string) error {
 	}
 
 	// hook 采集的 drain 循环（hook-capture 设计 §9）：把 spool 事件合成会话并走
-	// 既有上传管线。登录态每轮经 LoadAuth 现取——未登录整轮静默跳过；上传复用
-	// watcher.Upload（hook 合成稿没有图片，blob 恒 nil；repo 归属由 Upload 内的
-	// fillGitRepo 按会话 cwd 补齐）。spool 落点与 lumen hook 接收器同一个目录。
+	// 既有上传管线。优先使用当前设备令牌（未登录也能上传），为空时回退 LoadAuth；
+	// 上传复用 watcher.Upload（hook 合成稿没有图片，blob 恒 nil；repo 归属由 Upload
+	// 内的 fillGitRepo 按会话 cwd 补齐）。spool 落点与 lumen hook 接收器同一个目录。
 	drain := &hookcap.Drainer{
 		Spool: hookcap.Spool{Dir: hookSpoolDir()},
 		Auth: func() (string, string, bool) {
+			if t := getToken(); t != "" {
+				return host, t, true
+			}
 			h, t, err := client.LoadAuth()
 			if err != nil {
 				return "", "", false

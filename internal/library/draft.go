@@ -162,7 +162,7 @@ func (s *Syncer) prepareSkill(ctx context.Context, job share.Job, agents agentcf
 		"fileCount":  fmt.Sprint(len(manifest.Files)),
 		"archiveSha": shaHexOf(archive),
 	}
-	if err := client.UploadDraft(ctx, s.cfg.ServerURL, s.cfg.Token, job.DraftID, fields, archive); err != nil {
+	if err := client.UploadDraft(ctx, s.cfg.ServerURL, s.token(), job.DraftID, fields, archive); err != nil {
 		if st, rejected := client.IsRejected(err); rejected {
 			// 服务端明确拒绝（redact 阻断、名字不匹配、草稿已消费……）：
 			// 重试不会变好，回报终态。

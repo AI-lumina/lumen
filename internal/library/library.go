@@ -29,6 +29,9 @@ import (
 type Config struct {
 	ServerURL  string
 	Token      string
+	// TokenFunc 动态返回当前认证令牌（优先于静态 Token）；返回空串时
+	// Tick 静默跳过，待 watcher 完成首次设备 enroll 后自动恢复。
+	TokenFunc  func() string
 	Agents     agentcfg.Config
 	Quiet      bool // 静默进度输出；错误仍然输出
 	LibraryDir string
@@ -97,6 +100,16 @@ func Run(ctx context.Context, cfg Config) {
 	}
 }
 
+// token 返回当前可用的认证令牌：优先调用 TokenFunc，为空再回退静态 Token。
+func (s *Syncer) token() string {
+	if s.cfg.TokenFunc != nil {
+		if tok := s.cfg.TokenFunc(); tok != "" {
+			return tok
+		}
+	}
+	return s.cfg.Token
+}
+
 // Tick 是一轮（设计文档 §7.1）：登记设备 → 取指令并执行 → 清单有变化才上报。
 // S2 起服务端会下发 prepare 指令（网页点了分享，设备在本机打包上传草稿）；
 // 指令优先于清单上报。任何一步失败就结束这一轮，写日志，下一轮重来。
@@ -104,6 +117,9 @@ func Run(ctx context.Context, cfg Config) {
 // 取指令可以开等待式（Config.PollWait）：没有指令的一轮会连续等待到本轮间隔
 // 用完——指令在任何时刻到达都几乎立刻取到，而不是等下一轮。
 func (s *Syncer) Tick(ctx context.Context) {
+	if s.token() == "" {
+		return
+	}
 	if s.fillErr != nil {
 		if !s.fillErrSeen {
 			s.fillErrSeen = true
@@ -170,7 +186,7 @@ func (s *Syncer) wrapUp(ctx context.Context, agents []string, revoked []share.Sh
 		}
 	}
 	if sha := report.SHA(); sha != s.reported {
-		if err := client.PutCatalog(ctx, s.cfg.ServerURL, s.cfg.Token, report); err != nil {
+		if err := client.PutCatalog(ctx, s.cfg.ServerURL, s.token(), report); err != nil {
 			s.errorf("put catalog: %v", err)
 			return false
 		}
@@ -189,7 +205,7 @@ func (s *Syncer) pollJobs(ctx context.Context) (revoked []share.ShareRef, ok boo
 	if s.cfg.PollWait <= 0 {
 		pctx, cancel := context.WithTimeout(ctx, tickTimeout)
 		defer cancel()
-		pulled, err := client.PullJobs(pctx, s.cfg.ServerURL, s.cfg.Token)
+		pulled, err := client.PullJobs(pctx, s.cfg.ServerURL, s.token())
 		if err != nil {
 			s.pullFailed(err)
 			return nil, false
@@ -208,7 +224,7 @@ func (s *Syncer) pollJobs(ctx context.Context) (revoked []share.ShareRef, ok boo
 			return revoked, true // 本轮间隔用完
 		}
 		started := time.Now()
-		pulled, held, err := client.PullJobsWait(ctx, s.cfg.ServerURL, s.cfg.Token, wait)
+		pulled, held, err := client.PullJobsWait(ctx, s.cfg.ServerURL, s.token(), wait)
 		if err != nil {
 			if ctx.Err() != nil {
 				return nil, false // 进程退出：不算故障，不记日志
@@ -274,7 +290,7 @@ func (s *Syncer) runJobs(ctx context.Context, jobs []share.Job) {
 				s.errorf("prepare %s（%s）: %v", job.ID, job.ItemKey, err)
 				continue
 			}
-			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
+			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.token(), job.ID,
 				share.JobResult{Status: status, Detail: detail}); err != nil {
 				// 回报失败同样是环境级：作业在服务端仍 pending，下轮重做。
 				s.errorf("job result %s（%s）: %v", job.ID, job.ItemKey, err)
@@ -288,7 +304,7 @@ func (s *Syncer) runJobs(ctx context.Context, jobs []share.Job) {
 				s.errorf("install %s（%s）: %v", job.ID, job.ShareID, err)
 				continue
 			}
-			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
+			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.token(), job.ID,
 				share.JobResult{Status: status, Detail: detail}); err != nil {
 				s.errorf("job result %s: %v", job.ID, err)
 				continue
@@ -300,7 +316,7 @@ func (s *Syncer) runJobs(ctx context.Context, jobs []share.Job) {
 				s.errorf("uninstall %s（%s）: %v", job.ID, job.ShareID, err)
 				continue
 			}
-			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.cfg.Token, job.ID,
+			if err := client.PostJobResult(ctx, s.cfg.ServerURL, s.token(), job.ID,
 				share.JobResult{Status: status, Detail: detail}); err != nil {
 				s.errorf("job result %s: %v", job.ID, err)
 				continue
@@ -337,11 +353,12 @@ func (s *Syncer) register(ctx context.Context, agents []string, catalogOn bool) 
 		Agents:         agents,
 		CatalogEnabled: catalogOn,
 	}
-	if _, err := client.RegisterDevice(ctx, s.cfg.ServerURL, s.cfg.Token, info); err != nil {
+	tok := s.token()
+	if _, err := client.RegisterDevice(ctx, s.cfg.ServerURL, tok, info); err != nil {
 		// 旧服务端只认 claude/codex：降级成子集重试一次（本地仍装全量）。
 		if st, rejected := client.IsRejected(err); rejected && st == http.StatusBadRequest {
 			info.Agents = legacyAgents(agents)
-			_, retryErr := client.RegisterDevice(ctx, s.cfg.ServerURL, s.cfg.Token, info)
+			_, retryErr := client.RegisterDevice(ctx, s.cfg.ServerURL, tok, info)
 			return retryErr
 		}
 		return err
