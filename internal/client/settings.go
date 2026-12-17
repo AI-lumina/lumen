@@ -31,6 +31,8 @@ type Settings struct {
 	// Theme 是界面主题（桌面壳的跨启动记忆）："dark"（默认，空串同）或 "light"。
 	// 壳不能依赖 localStorage（每次启动换 origin），所以落在 settings.json。
 	Theme string `json:"theme,omitempty"`
+	// Update 是客户端自更新配置。nil 表示使用默认值。
+	Update *UpdateSettings `json:"update,omitempty"`
 }
 
 // 主题的合法取值。空串 = 默认深色。
@@ -63,6 +65,68 @@ func (s *Settings) SyncEnabled() bool {
 type ShareSettings struct {
 	// Catalog 是清单上报的开关；nil 或 true 为开。清单只有元数据（设计文档 §7.2）。
 	Catalog *bool `json:"catalog,omitempty"`
+}
+
+// DefaultUpdateEveryMinutes 是自更新默认检查间隔（分钟）：6 小时。
+const DefaultUpdateEveryMinutes = 360
+
+// UpdateSettings 是客户端自更新在 settings.json 里的配置。
+type UpdateSettings struct {
+	AutoCheck    *bool  `json:"autoCheck,omitempty"`
+	AutoDownload *bool  `json:"autoDownload,omitempty"`
+	EveryMinutes int    `json:"everyMinutes,omitempty"`
+	Mirror       string `json:"mirror,omitempty"`
+	Proxy        string `json:"proxy,omitempty"`
+}
+
+// ValidUpdateEvery 报告检查间隔（分钟）是否在允许的枚举档位内。
+func ValidUpdateEvery(minutes int) bool {
+	switch minutes {
+	case 30, 60, 360, 1440:
+		return true
+	default:
+		return false
+	}
+}
+
+// UpdateAutoCheck 报告是否开启自动检查更新（默认 true）。
+func (s *Settings) UpdateAutoCheck() bool {
+	if s == nil || s.Update == nil || s.Update.AutoCheck == nil {
+		return true
+	}
+	return *s.Update.AutoCheck
+}
+
+// UpdateAutoDownload 报告是否开启自动下载更新（默认 true）。
+func (s *Settings) UpdateAutoDownload() bool {
+	if s == nil || s.Update == nil || s.Update.AutoDownload == nil {
+		return true
+	}
+	return *s.Update.AutoDownload
+}
+
+// UpdateEveryMinutes 返回规范化后的检查间隔（分钟）；非法值回退为 DefaultUpdateEveryMinutes。
+func (s *Settings) UpdateEveryMinutes() int {
+	if s != nil && s.Update != nil && ValidUpdateEvery(s.Update.EveryMinutes) {
+		return s.Update.EveryMinutes
+	}
+	return DefaultUpdateEveryMinutes
+}
+
+// UpdateMirror 返回去除首尾空白后的更新镜像前缀。
+func (s *Settings) UpdateMirror() string {
+	if s == nil || s.Update == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.Update.Mirror)
+}
+
+// UpdateProxy 返回去除首尾空白后的更新代理地址。
+func (s *Settings) UpdateProxy() string {
+	if s == nil || s.Update == nil {
+		return ""
+	}
+	return strings.TrimSpace(s.Update.Proxy)
 }
 
 const (
