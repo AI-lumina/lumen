@@ -159,6 +159,8 @@ type Console struct {
 	pullMu   sync.Mutex // 串行化同步请求（账本整读整写）
 	updater  *shellUpdater
 	bgCtx    context.Context
+	bgCancel context.CancelFunc
+	stopOnce sync.Once
 
 	srv  *http.Server
 	done chan error
@@ -292,11 +294,13 @@ func (c *Console) Start(ctx context.Context) (string, error) {
 		return "", err
 	}
 	c.hostPort = net.JoinHostPort("lumen-"+hex.EncodeToString(secret[16:])+".localhost", port)
-	c.bgCtx = ctx
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	c.bgCtx = bgCtx
+	c.bgCancel = bgCancel
 
-	c.srv = &http.Server{Handler: c.mux(), BaseContext: func(net.Listener) context.Context { return ctx }}
-	c.updater.start(ctx)
-	go func() { <-ctx.Done(); c.Stop() }()
+	c.srv = &http.Server{Handler: c.mux(), BaseContext: func(net.Listener) context.Context { return bgCtx }}
+	c.updater.start(bgCtx)
+	go func() { <-bgCtx.Done(); c.Stop() }()
 	go func() {
 		err := c.srv.Serve(ln)
 		if errors.Is(err, http.ErrServerClosed) {
@@ -313,12 +317,17 @@ func (c *Console) Start(ctx context.Context) (string, error) {
 
 // Stop 优雅关停（2 秒上限）；之后 Done 送出结果。
 func (c *Console) Stop() {
-	if c.srv == nil {
-		return
-	}
-	shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
-	defer cancel()
-	_ = c.srv.Shutdown(shCtx)
+	c.stopOnce.Do(func() {
+		if c.bgCancel != nil {
+			c.bgCancel()
+		}
+		if c.srv == nil {
+			return
+		}
+		shCtx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+		defer cancel()
+		_ = c.srv.Shutdown(shCtx)
+	})
 }
 
 // Done 在服务关停后送出错误（nil = 正常关停），只送一次。

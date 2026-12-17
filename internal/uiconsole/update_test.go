@@ -61,6 +61,9 @@ func makeFakeExe(t *testing.T, dir string) string {
 	if err := os.WriteFile(p, []byte("fake-lumen-v0.2.0"), 0o755); err != nil {
 		t.Fatal(err)
 	}
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
 	return p
 }
 
@@ -820,5 +823,190 @@ func TestUpdateBackgroundTickAutoDownloadAndRetry(t *testing.T) {
 	waitUpdateState(t, f, "ready")
 	if stageAttempts.Load() != 2 {
 		t.Fatalf("满 30 分钟后应自动重试，stageAttempts=%d", stageAttempts.Load())
+	}
+}
+
+func TestUpdateRestartConflictWhileInstallOnQuitRunning(t *testing.T) {
+	f := newFixture(t)
+	exe := makeFakeExe(t, filepath.Join(f.home, "bin"))
+	stagedFile := filepath.Join(t.TempDir(), "lumen.exe.new")
+	_ = os.WriteFile(stagedFile, []byte("new-bin"), 0o755)
+
+	installStarted := make(chan struct{})
+	installRelease := make(chan struct{})
+	var installCalls atomic.Int32
+
+	f.start(t, func(o *Opts) {
+		o.LumenPath = exe
+		o.Version = "v0.2.0"
+		o.DisableAutoBg = true
+		o.UpdateLatest = func(ctx context.Context) (*update.Release, error) {
+			return sampleRelease("0.3.0"), nil
+		}
+		o.UpdateStage = func(ctx context.Context, rel *update.Release) (string, error) {
+			return stagedFile, nil
+		}
+		o.UpdateInstall = func(staged, target string) (string, error) {
+			installCalls.Add(1)
+			close(installStarted)
+			<-installRelease
+			return exe + ".old", nil
+		}
+		o.UpdateRelaunch = func(target, old string) error {
+			t.Error("并发 restart 应被 409 拒绝，不应调用 UpdateRelaunch")
+			return nil
+		}
+	})
+
+	// 下载到 ready
+	code, _, _ := f.do(t, http.MethodPost, "/api/update/check", nil, true)
+	if code != http.StatusOK {
+		t.Fatalf("check 失败：%d", code)
+	}
+	waitUpdateState(t, f, "ready")
+
+	// 异步触发 InstallUpdateOnQuit 并阻塞在 UpdateInstall 内
+	doneQuit := make(chan struct{})
+	go func() {
+		f.console.InstallUpdateOnQuit()
+		close(doneQuit)
+	}()
+	select {
+	case <-installStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 InstallUpdateOnQuit 进入 UpdateInstall 超时")
+	}
+
+	// 阻塞期间并发调用 POST /api/update/restart 必须返回 409
+	code, data, _ := f.do(t, http.MethodPost, "/api/update/restart", nil, true)
+	if code != http.StatusConflict {
+		t.Fatalf("InstallUpdateOnQuit 运行期间并发 restart 期望 409，得到 %d：%s", code, data)
+	}
+
+	// 放行 InstallUpdateOnQuit
+	close(installRelease)
+	select {
+	case <-doneQuit:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待 InstallUpdateOnQuit 完成超时")
+	}
+	if installCalls.Load() != 1 {
+		t.Fatalf("UpdateInstall 应只调用一次，calls=%d", installCalls.Load())
+	}
+}
+
+func TestUpdateStageFinishAfterExternalReplaceDoesNotOverwrite(t *testing.T) {
+	f := newFixture(t)
+	exe := makeFakeExe(t, filepath.Join(f.home, "bin"))
+	stagedFile := filepath.Join(t.TempDir(), "lumen.exe.new")
+	_ = os.WriteFile(stagedFile, []byte("new-bin"), 0o755)
+
+	stageStarted := make(chan struct{})
+	stageRelease := make(chan struct{})
+
+	f.start(t, func(o *Opts) {
+		o.LumenPath = exe
+		o.Version = "v0.2.0"
+		o.DisableAutoBg = true
+		o.UpdateLatest = func(ctx context.Context) (*update.Release, error) {
+			return sampleRelease("0.3.0"), nil
+		}
+		o.UpdateStage = func(ctx context.Context, rel *update.Release) (string, error) {
+			close(stageStarted)
+			<-stageRelease
+			return stagedFile, nil
+		}
+	})
+
+	code, _, _ := f.do(t, http.MethodPost, "/api/update/check", nil, true)
+	if code != http.StatusOK {
+		t.Fatalf("check 失败：%d", code)
+	}
+	select {
+	case <-stageStarted:
+	case <-time.After(2 * time.Second):
+		t.Fatal("等待进入 UpdateStage 超时")
+	}
+
+	// 下载阻塞期间，磁盘上的 exe 被外部 CLI 替换
+	if err := os.WriteFile(exe, []byte("externally-replaced-during-stage-v0.3.0"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	// 探测一次确认进入外部替换态
+	midSnap := getUpdateSnapshot(t, f)
+	if midSnap.State != "ready" || !midSnap.ReplacedExternally {
+		t.Fatalf("外部替换后应立即进入 ready + replacedExternally=true：%+v", midSnap)
+	}
+
+	// 放行旧的 UpdateStage，不得覆盖 replacedExternally 或写回 staged
+	close(stageRelease)
+	time.Sleep(60 * time.Millisecond)
+
+	// 在调用 getUpdateSnapshot（会再次触发 checkReplaced）前直接校验内存态，确保 runCheck 守卫生效
+	f.console.updater.mu.Lock()
+	gotState := f.console.updater.state
+	gotReplaced := f.console.updater.replacedExternally
+	gotStaged := f.console.updater.staged
+	f.console.updater.mu.Unlock()
+	if gotState != "ready" || !gotReplaced || gotStaged != "" {
+		t.Fatalf("UpdateStage 放行后内存态被覆盖：state=%q replaced=%v staged=%q", gotState, gotReplaced, gotStaged)
+	}
+
+	finalSnap := getUpdateSnapshot(t, f)
+	if finalSnap.State != "ready" || !finalSnap.ReplacedExternally {
+		t.Fatalf("UpdateStage 放行后应仍保持 ready + replacedExternally=true：%+v", finalSnap)
+	}
+}
+
+func TestUpdateInstallFailureChecksMissingStagedFile(t *testing.T) {
+	f := newFixture(t)
+	exe := makeFakeExe(t, filepath.Join(f.home, "bin"))
+	stagedFile := filepath.Join(t.TempDir(), "lumen.exe.new")
+	_ = os.WriteFile(stagedFile, []byte("new-bin"), 0o755)
+
+	var deleteStaged atomic.Bool
+	f.start(t, func(o *Opts) {
+		o.LumenPath = exe
+		o.Version = "v0.2.0"
+		o.DisableAutoBg = true
+		o.UpdateLatest = func(ctx context.Context) (*update.Release, error) {
+			return sampleRelease("0.3.0"), nil
+		}
+		o.UpdateStage = func(ctx context.Context, rel *update.Release) (string, error) {
+			return stagedFile, nil
+		}
+		o.UpdateInstall = func(staged, target string) (string, error) {
+			if deleteStaged.Load() {
+				_ = os.Remove(staged)
+			}
+			return "", errors.New("sharing violation")
+		}
+	})
+
+	code, _, _ := f.do(t, http.MethodPost, "/api/update/check", nil, true)
+	if code != http.StatusOK {
+		t.Fatalf("check 失败：%d", code)
+	}
+	waitUpdateState(t, f, "ready")
+
+	// 1. 失败但 staged 仍在：保持 ready，允许稍后重试
+	code, _, _ = f.do(t, http.MethodPost, "/api/update/restart", nil, true)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("install 失败应返回 500，得到 %d", code)
+	}
+	snap1 := getUpdateSnapshot(t, f)
+	if snap1.State != "ready" || snap1.Restarting {
+		t.Fatalf("staged 仍在时失败应保持 ready，得到 %+v", snap1)
+	}
+
+	// 2. 失败且 staged 已被移除：切到 error + retry=true 并清空 staged
+	deleteStaged.Store(true)
+	code, _, _ = f.do(t, http.MethodPost, "/api/update/restart", nil, true)
+	if code != http.StatusInternalServerError {
+		t.Fatalf("install 失败应返回 500，得到 %d", code)
+	}
+	snap2 := getUpdateSnapshot(t, f)
+	if snap2.State != "error" || !snap2.Retry || snap2.Restarting {
+		t.Fatalf("staged 已丢失时失败应转 error + retry=true，得到 %+v", snap2)
 	}
 }

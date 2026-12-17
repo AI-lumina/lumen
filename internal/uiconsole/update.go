@@ -111,6 +111,7 @@ type shellUpdater struct {
 	step               string
 	rate               []progMark
 	restarting         bool
+	installing         bool
 	replacedExternally bool
 	installed          bool
 	blocked            *update.Blocked
@@ -191,10 +192,11 @@ func (u *shellUpdater) tick(ctx context.Context) {
 	retry := u.retry
 	lastFailedAt := u.lastFailedAt
 	restarting := u.restarting
+	installing := u.installing
 	replaced := u.replacedExternally
 	u.mu.Unlock()
 
-	if restarting || replaced || state == updateStateChecking || state == updateStateDownloading {
+	if restarting || installing || replaced || state == updateStateChecking || state == updateStateDownloading {
 		return
 	}
 
@@ -226,10 +228,15 @@ func (u *shellUpdater) notifyReady(ver string) {
 	}
 }
 
+// lockedAbortCheck 报告异步检查/下载是否因外部替换、重启或安装中而应立即放弃回写。调用方须持有 u.mu。
+func (u *shellUpdater) lockedAbortCheck() bool {
+	return u.replacedExternally || u.restarting || u.installed || u.installing
+}
+
 // checkReplaced 探测磁盘 exe 是否被外部 CLI 替换；发现替换则转 ready 并置 replacedExternally=true。
 func (u *shellUpdater) checkReplaced() bool {
 	u.mu.Lock()
-	if u.installed || u.restarting {
+	if u.installed || u.restarting || u.installing {
 		u.mu.Unlock()
 		return false
 	}
@@ -247,8 +254,9 @@ func (u *shellUpdater) checkReplaced() bool {
 
 	var shouldNotify bool
 	var notifyVer string
+	var replaced bool
 	u.mu.Lock()
-	if !u.installed && !u.restarting && !u.replacedExternally {
+	if !u.installed && !u.restarting && !u.installing && !u.replacedExternally {
 		wasReady := u.state == updateStateReady
 		u.state = updateStateReady
 		u.replacedExternally = true
@@ -263,18 +271,19 @@ func (u *shellUpdater) checkReplaced() bool {
 		}
 		shouldNotify = !wasReady
 	}
+	replaced = u.replacedExternally
 	u.mu.Unlock()
 
 	if shouldNotify {
 		u.notifyReady(notifyVer)
 	}
-	return true
+	return replaced
 }
 
-// triggerCheck 发起一次异步检查（必要时接着下载）。若已在 checking/downloading/restarting 或已外部替换则幂等忽略。
+// triggerCheck 发起一次异步检查（必要时接着下载）。若已在 checking/downloading/restarting/installing 或已外部替换则幂等忽略。
 func (u *shellUpdater) triggerCheck(parentCtx context.Context, forceDownload, direct, byClock bool) bool {
 	u.mu.Lock()
-	if u.state == updateStateChecking || u.state == updateStateDownloading || u.restarting || u.replacedExternally {
+	if u.state == updateStateChecking || u.state == updateStateDownloading || u.restarting || u.installing || u.replacedExternally {
 		u.mu.Unlock()
 		return false
 	}
@@ -317,6 +326,10 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 			err = errors.New("未获取到有效的版本发布信息")
 		}
 		u.mu.Lock()
+		if u.lockedAbortCheck() {
+			u.mu.Unlock()
+			return
+		}
 		u.checkedAt = now
 		if u.staged != "" && u.latest != nil {
 			// 已有已下载好的版本时不因单次查询失败丢失就绪状态
@@ -336,6 +349,10 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 	// 检查阶段已完成，判断版本与本地条件
 	cur := u.console.opts.Version
 	u.mu.Lock()
+	if u.lockedAbortCheck() {
+		u.mu.Unlock()
+		return
+	}
 	u.checkedAt = now
 	if u.staged != "" && u.latest != nil && !update.Newer(rel.Version, u.latest.Version) {
 		// 已暂存版本仍然是最新的，保留暂存并顺便刷新发布说明
@@ -349,6 +366,9 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 		return
 	}
 	u.latest = rel
+	u.staged = ""
+	u.done = 0
+	u.total = 0
 	u.stuck = ""
 	u.blocked = nil
 
@@ -360,7 +380,6 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 	}
 	if !update.Newer(rel.Version, cur) {
 		u.state = updateStateLatest
-		u.staged = ""
 		u.mu.Unlock()
 		return
 	}
@@ -381,6 +400,10 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 		if b := update.ReadBlocked(u.console.opts.StateDir, cur); b != nil &&
 			update.NormalizeVersion(b.Version) == update.NormalizeVersion(rel.Version) {
 			u.mu.Lock()
+			if u.lockedAbortCheck() {
+				u.mu.Unlock()
+				return
+			}
 			u.state = updateStateBlocked
 			u.blocked = b
 			u.errMsg = b.Error
@@ -391,6 +414,10 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 
 	if !forceDownload && !settings.UpdateAutoDownload() {
 		u.mu.Lock()
+		if u.lockedAbortCheck() {
+			u.mu.Unlock()
+			return
+		}
 		u.state = updateStateFound
 		u.mu.Unlock()
 		return
@@ -399,6 +426,10 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 	// 进入下载阶段
 	assetSize := releaseAssetSize(rel)
 	u.mu.Lock()
+	if u.lockedAbortCheck() {
+		u.mu.Unlock()
+		return
+	}
 	u.state = updateStateDownloading
 	u.staged = ""
 	u.done = 0
@@ -410,16 +441,20 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 	dlCtx := update.WithProgress(reqCtx, func(done, total int64) {
 		tNow := u.console.opts.Now()
 		u.mu.Lock()
-		u.done = done
-		if total > 0 {
-			u.total = total
+		if u.state == updateStateDownloading && !u.lockedAbortCheck() {
+			u.done = done
+			if total > 0 {
+				u.total = total
+			}
+			u.rate = recordRate(u.rate, done, tNow)
 		}
-		u.rate = recordRate(u.rate, done, tNow)
 		u.mu.Unlock()
 	})
 	dlCtx = update.WithStep(dlCtx, func(step string) {
 		u.mu.Lock()
-		u.step = step
+		if u.state == updateStateDownloading && !u.lockedAbortCheck() {
+			u.step = step
+		}
 		u.mu.Unlock()
 	})
 
@@ -427,12 +462,18 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 	if err != nil {
 		if parentCtx.Err() != nil {
 			u.mu.Lock()
-			u.state = updateStateIdle
+			if !u.lockedAbortCheck() {
+				u.state = updateStateIdle
+			}
 			u.mu.Unlock()
 			return
 		}
 		log.Printf("lumen ui: 下载更新 %s 失败：%v", rel.Version, err)
 		u.mu.Lock()
+		if u.lockedAbortCheck() {
+			u.mu.Unlock()
+			return
+		}
 		u.state = updateStateError
 		u.errMsg = err.Error()
 		u.retry = true
@@ -445,7 +486,15 @@ func (u *shellUpdater) runCheck(parentCtx context.Context, forceDownload, direct
 		return
 	}
 
+	if u.checkReplaced() {
+		return
+	}
+
 	u.mu.Lock()
+	if u.lockedAbortCheck() {
+		u.mu.Unlock()
+		return
+	}
 	u.state = updateStateReady
 	u.staged = staged
 	u.installed = false
@@ -532,7 +581,7 @@ func (u *shellUpdater) installOnQuit() {
 	u.checkReplaced()
 
 	u.mu.Lock()
-	if u.state != updateStateReady || u.restarting || u.replacedExternally || u.installed || u.staged == "" {
+	if u.state != updateStateReady || u.restarting || u.installing || u.installed || u.replacedExternally || u.staged == "" {
 		u.mu.Unlock()
 		return
 	}
@@ -542,8 +591,7 @@ func (u *shellUpdater) installOnQuit() {
 	if u.latest != nil {
 		ver = u.latest.Version
 	}
-	u.installed = true
-	u.staged = ""
+	u.installing = true
 	u.mu.Unlock()
 
 	if _, err := u.console.opts.UpdateInstall(staged, exe); err != nil {
@@ -554,16 +602,32 @@ func (u *shellUpdater) installOnQuit() {
 			u.mu.Lock()
 			u.state = updateStateBlocked
 			u.blocked = &b
+			u.staged = ""
 			u.installed = false
+			u.installing = false
 			u.errMsg = err.Error()
 			u.mu.Unlock()
-		} else {
-			u.mu.Lock()
-			u.installed = false
-			u.staged = staged
-			u.mu.Unlock()
+			return
 		}
+		_, statErr := os.Stat(staged)
+		u.mu.Lock()
+		u.installing = false
+		u.errMsg = err.Error()
+		if statErr != nil {
+			u.staged = ""
+			u.state = updateStateError
+			u.retry = true
+			u.lastFailedAt = u.console.opts.Now()
+		}
+		u.mu.Unlock()
+		return
 	}
+
+	u.mu.Lock()
+	u.installed = true
+	u.staged = ""
+	u.installing = false
+	u.mu.Unlock()
 }
 
 func releaseAssetSize(rel *update.Release) int64 {
@@ -725,7 +789,7 @@ func (c *Console) handleUpdateRestart(w http.ResponseWriter, _ *http.Request) {
 	u.checkReplaced()
 
 	u.mu.Lock()
-	if u.restarting {
+	if u.restarting || u.installing {
 		u.mu.Unlock()
 		writeErrDetail(w, http.StatusConflict, "restart_in_progress", "正在重启更新中，请稍候")
 		return
@@ -794,9 +858,16 @@ func (c *Console) handleUpdateRestart(w http.ResponseWriter, _ *http.Request) {
 				writeErrDetail(w, http.StatusInternalServerError, "update_blocked", err.Error())
 				return
 			}
+			_, statErr := os.Stat(staged)
 			u.mu.Lock()
 			u.errMsg = err.Error()
 			u.restarting = false
+			if statErr != nil {
+				u.staged = ""
+				u.state = updateStateError
+				u.retry = true
+				u.lastFailedAt = c.opts.Now()
+			}
 			u.mu.Unlock()
 			writeErrDetail(w, http.StatusInternalServerError, "update_install_failed", err.Error())
 			return
