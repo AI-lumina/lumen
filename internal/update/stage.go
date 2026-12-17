@@ -1,0 +1,219 @@
+package update
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"runtime"
+	"strings"
+)
+
+const besideStageDir = ".lumen-update"
+
+var stageCacheDir = func() (string, error) {
+	base, err := os.UserCacheDir()
+	if err != nil {
+		return "", err
+	}
+	return filepath.Join(base, "lumen"), nil
+}
+
+// Executable 返回当前运行的可执行文件路径（尽力解析符号链接）。
+func Executable() (string, error) {
+	exe, err := os.Executable()
+	if err != nil {
+		return "", err
+	}
+	if p, err := filepath.EvalSymlinks(exe); err == nil {
+		return p, nil
+	}
+	return filepath.Abs(exe)
+}
+
+// Writable 报告当前进程是否允许在 dir 内创建/替换文件。
+func Writable(dir string) bool {
+	f, err := os.CreateTemp(dir, ".lumen-update-probe-*")
+	if err != nil {
+		return false
+	}
+	name := f.Name()
+	_ = f.Close()
+	_ = os.Remove(name)
+	return true
+}
+
+// Replaced 报告磁盘上的 exe 是否已与进程启动时的 FileInfo 不同（例如被外部 CLI 替换）。
+func Replaced(exe string, started os.FileInfo) bool {
+	now, err := os.Stat(exe)
+	return err == nil && started != nil && (now.Size() != started.Size() || !now.ModTime().Equal(started.ModTime()))
+}
+
+// StageBinary 下载当前平台的新版资产并准备好待换入的可执行文件。
+func StageBinary(ctx context.Context, rel *Release) (string, error) {
+	exe, err := Executable()
+	if err != nil {
+		return "", err
+	}
+	return StageBinaryFor(ctx, rel, exe, runtime.GOOS, runtime.GOARCH)
+}
+
+// StageBinaryFor 是可测试的暂存入口，允许指定 exe 路径与目标平台。
+func StageBinaryFor(ctx context.Context, rel *Release, exe, goos, goarch string) (string, error) {
+	if rel == nil {
+		return "", errors.New("未提供可用的发布信息")
+	}
+	asset, ok := rel.SelectAsset(goos, goarch)
+	if !ok {
+		return "", fmt.Errorf("版本 %s 未提供适用于 %s/%s 的安装包", rel.Version, goos, goarch)
+	}
+	stagePath, err := binaryStagePath(exe)
+	if err != nil {
+		return "", err
+	}
+	isZip := strings.HasSuffix(strings.ToLower(asset.Name), ".zip")
+	if !isZip {
+		if err := downloadFile(ctx, asset, stagePath); err != nil {
+			dropEmptyStage(stagePath)
+			return "", err
+		}
+		_ = os.Chmod(stagePath, 0o755)
+		return stagePath, nil
+	}
+
+	zipPath := stagePath + ".zip"
+	if err := downloadFile(ctx, asset, zipPath); err != nil {
+		_ = os.Remove(zipPath)
+		_ = os.Remove(stagePath)
+		dropEmptyStage(stagePath)
+		return "", err
+	}
+	defer os.Remove(zipPath)
+
+	emitStep(ctx, StepUnpack)
+	wantName := "lumen"
+	if goos == "windows" {
+		wantName = "lumen.exe"
+	}
+	if err := extractExeFromZip(zipPath, wantName, stagePath); err != nil {
+		_ = os.Remove(zipPath)
+		_ = os.Remove(stagePath)
+		dropEmptyStage(stagePath)
+		return "", err
+	}
+	_ = os.Chmod(stagePath, 0o755)
+	return stagePath, nil
+}
+
+func binaryStagePath(exe string) (string, error) {
+	dir := filepath.Dir(exe)
+	name := filepath.Base(exe) + ".new"
+	if !Writable(dir) {
+		return "", fmt.Errorf("目录 %s 无写入权限，无法就地更新", dir)
+	}
+	if d := cacheStageFor(exe); d != "" && os.MkdirAll(d, 0o755) == nil {
+		if renamesInto(d, dir) {
+			return freshStageFile(d, name)
+		}
+		_ = os.Remove(d)
+	}
+	d := filepath.Join(dir, besideStageDir)
+	if err := os.MkdirAll(d, 0o755); err != nil {
+		return "", err
+	}
+	hidePath(d)
+	return freshStageFile(d, name)
+}
+
+func cacheStageFor(exe string) string {
+	cache, err := stageCacheDir()
+	if err != nil || cache == "" {
+		return ""
+	}
+	sum := sha256.Sum256([]byte(strings.ToLower(filepath.Clean(exe))))
+	return filepath.Join(cache, "cache", "update", hex.EncodeToString(sum[:6]))
+}
+
+func renamesInto(fromDir, toDir string) bool {
+	f, err := os.CreateTemp(fromDir, ".lumen-ren-*")
+	if err != nil {
+		return false
+	}
+	src := f.Name()
+	_ = f.Close()
+	dst := filepath.Join(toDir, filepath.Base(src))
+	if err := os.Rename(src, dst); err != nil {
+		_ = os.Remove(src)
+		return false
+	}
+	_ = os.Remove(dst)
+	return true
+}
+
+func freshStageFile(dir, name string) (string, error) {
+	p := filepath.Join(dir, name)
+	if clearDownloadFile(p) == nil {
+		return p, nil
+	}
+	f, err := os.CreateTemp(dir, name+"-*")
+	if err != nil {
+		return "", err
+	}
+	path := f.Name()
+	_ = f.Close()
+	return path, nil
+}
+
+func dropEmptyStage(staged string) {
+	d := filepath.Dir(staged)
+	if filepath.Base(d) == besideStageDir || (len(filepath.Base(d)) == 12 && filepath.Base(filepath.Dir(d)) == "update") {
+		_ = os.Remove(d)
+	}
+}
+
+// RemoveOld 清理上次更新遗留的 .old / .old-* 文件。
+func RemoveOld(exe string) {
+	_ = os.Remove(exe + ".old")
+	olds, _ := filepath.Glob(exe + ".old-*")
+	for _, o := range olds {
+		_ = os.Remove(o)
+	}
+}
+
+// RemoveStaleStage 清理缓存目录与 .lumen-update 中与当前 exe 内容相同的残留暂存文件。
+func RemoveStaleStage(exe string) {
+	curHash := fileSHA256(exe)
+	if curHash == "" {
+		return
+	}
+	dirs := []string{filepath.Join(filepath.Dir(exe), besideStageDir)}
+	if d := cacheStageFor(exe); d != "" {
+		dirs = append(dirs, d)
+	}
+	base := filepath.Base(exe) + ".new"
+	for _, d := range dirs {
+		entries, err := os.ReadDir(d)
+		if err != nil {
+			continue
+		}
+		for _, e := range entries {
+			if e.IsDir() {
+				continue
+			}
+			if e.Name() == base || strings.HasPrefix(e.Name(), base+"-") {
+				p := filepath.Join(d, e.Name())
+				if fileSHA256(p) == curHash {
+					_ = os.Remove(p)
+				}
+			}
+		}
+		_ = os.Remove(d)
+	}
+}
+
+func isPermissionErr(err error) bool {
+	return errors.Is(err, os.ErrPermission)
+}
