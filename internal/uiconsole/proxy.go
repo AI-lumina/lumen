@@ -27,8 +27,29 @@ func proxyTransport() *http.Transport {
 	return t
 }
 
-// newServerProxy 建代理。auth 取当前登录态（host + token）：每次请求现取，壳里
-// 刚登录完的下一次请求就能用上新凭据。
+type proxyTargetKey struct{}
+
+type proxyTarget struct {
+	host  string
+	token string
+}
+
+// withProxyTarget 将本次请求解析出的上游 (host, token) 注入 context，避免 ReverseProxy.Rewrite
+// 重复读取 keyring 或重复触发冷启动 enroll。
+func withProxyTarget(ctx context.Context, host, token string) context.Context {
+	return context.WithValue(ctx, proxyTargetKey{}, proxyTarget{host: host, token: token})
+}
+
+func proxyTargetFrom(ctx context.Context) (host, token string, ok bool) {
+	t, ok := ctx.Value(proxyTargetKey{}).(proxyTarget)
+	if !ok || t.host == "" || t.token == "" {
+		return "", "", false
+	}
+	return t.host, t.token, true
+}
+
+// newServerProxy 建代理。Rewrite 严格消费 handleAPI 经 context 注入的双态目标 (host, token)，
+// 避免单次请求重复读取凭据或重复 enroll。
 //
 //   - 请求：补 Authorization: Bearer；本机界面的 Cookie、Origin、Referer 是壳自己
 //     的事，不外传（Referer 里还带着本次的随机主机名与端口）；其余头原样，包括
@@ -36,12 +57,12 @@ func proxyTransport() *http.Transport {
 //   - 响应：状态码与头原样（含 Content-Encoding / Content-Length），只剥 Set-Cookie
 //     ——本机界面永远只有 Cookie 一种凭据，服务器那边只认 Bearer。
 //   - FlushInterval = -1：边收边转，大响应不在壳里攒。
-func newServerProxy(auth func() (host, token string, err error)) http.Handler {
+func newServerProxy() http.Handler {
 	return &httputil.ReverseProxy{
 		Rewrite: func(pr *httputil.ProxyRequest) {
-			host, token, err := auth()
-			if err != nil {
-				return // handleAPI 已把未登录拦在 401；这里只是兜底
+			host, token, ok := proxyTargetFrom(pr.In.Context())
+			if !ok {
+				return // handleAPI 已把未就绪请求拦在代理之前；这里仅作防御
 			}
 			pr.SetURL(serverTarget(host))
 			pr.Out.Header.Set("Authorization", "Bearer "+token)

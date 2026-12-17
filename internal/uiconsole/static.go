@@ -84,13 +84,12 @@ func (c *Console) serveSPA(w http.ResponseWriter, r *http.Request) {
 // 标记写不进去（模板变了）时原样返回——TestServesEmbeddedUI 会在前端构建出来的
 // 时候抓到这种漂移。
 func (c *Console) injectShell(index []byte) []byte {
-	host, _, err := c.opts.LoadAuth()
-	if err != nil {
-		host = ""
-	}
+	host := c.currentTargetHost()
 	mark := `<html lang="zh-CN" data-lumen-shell="1" data-lumen-host="` + html.EscapeString(host) + `"`
-	if s, err := c.opts.LoadSettings(); err == nil && s.UITheme() == client.ThemeLight {
-		mark += ` class="light"`
+	if c.opts.LoadSettings != nil {
+		if s, err := c.opts.LoadSettings(); err == nil && s.UITheme() == client.ThemeLight {
+			mark += ` class="light"`
+		}
 	}
 	return bytes.Replace(index, []byte(htmlTag), []byte(mark+">"), 1)
 }

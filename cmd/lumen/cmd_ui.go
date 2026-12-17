@@ -129,12 +129,29 @@ func cmdUi(args []string) error {
 		Logout:          client.Logout,
 		ClearAuth:       client.ClearAuth,
 		ClearLocalState: watcher.ClearLocalState,
-		// 注销前先停后台采集：它内存里握着凭据，停稳后才能清本机登录态。
+		// 切换不同服务器时先停旧 watcher，再拉起指向新服务器的 watcher；同服登录/退出不重启。
 		StopWatcher: func() error { return watcher.Stop(20 * time.Second) },
-		// 壳内登录成功后拉起后台采集（打开界面时下面还会试一次）。
+		// 壳内配置服务器或登录成功后确保后台采集运行（已有实例时 ensureWatcher 自动跳过）。
 		StartWatcher: func() error {
 			_, err := ensureWatcher()
 			return err
+		},
+		// 设备优先采集（设计 2026-12-17 §4.3）：未登录即以持久设备身份采集与浏览本机数据。
+		ResolveHost:    client.ResolveTargetHost,
+		LoadDeviceAuth: client.LoadDeviceAuth,
+		EnsureEnrolled: func(ctx context.Context, host string) (string, string, error) {
+			catalogEnabled := true
+			if settings, serr := client.LoadSettings(); serr == nil {
+				catalogEnabled = settings.CatalogEnabled()
+			}
+			deviceInfo := client.DefaultDeviceInfo(agents.Detected(), catalogEnabled)
+			return client.EnsureDeviceEnrolled(ctx, host, deviceInfo)
+		},
+		BindDevice:     client.DeviceBind,
+		UnbindDevice:   client.DeviceUnbind,
+		ClearUserToken: client.ClearUserToken,
+		SaveServerHost: func(h string) error {
+			return client.SaveServerConfig(client.ServerConfig{Host: h})
 		},
 		OnReady: func(url string) {
 			fmt.Printf("lumen：%s（Ctrl+C 退出）\n", url)
@@ -178,7 +195,8 @@ func cmdUi(args []string) error {
 
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
-	// 打开客户端就保证采集在跑（已登录时）；未登录时登录成功会再调一次。
+	// 打开客户端即确保后台采集在跑（已配置目标服务器即可按持久设备身份自动采集；
+	// 尚未配置服务器地址时暂不拉起，等在界面配置服务器或登录后再拉起）。
 	if _, err := ensureWatcher(); err != nil {
 		fmt.Fprintln(os.Stderr, "lumen:", err)
 	}

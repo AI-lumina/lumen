@@ -120,6 +120,22 @@ type Opts struct {
 	// 见 cmd/lumen 的 ensureWatcher）；失败只记日志，不影响登录本身。nil 表示不拉起。
 	StartWatcher func() error
 
+	// ── 设备优先采集（设计 2026-12-17 §4.3）──
+	// ResolveHost 返回本机当前应连接的服务器地址（server.json → LUMEN_UI_DEFAULT_HOST → defaults.json）。
+	ResolveHost func() string
+	// LoadDeviceAuth 读取指定 host 的持久设备 ID 与设备令牌；未注册返回 ErrNoToken。
+	LoadDeviceAuth func(host string) (deviceID, deviceToken string, err error)
+	// EnsureEnrolled 确保本机在该 host 完成免登录设备注册并返回 (deviceID, deviceToken)。
+	EnsureEnrolled func(ctx context.Context, host string) (deviceID, deviceToken string, err error)
+	// BindDevice 用 userToken + deviceToken 将本机设备绑定到登录用户并返回认领的历史会话数。
+	BindDevice func(ctx context.Context, host, userToken, deviceToken string) (claimed int, err error)
+	// UnbindDevice 将本机设备解绑回未绑定设备态。
+	UnbindDevice func(ctx context.Context, host, authToken, deviceToken string) error
+	// ClearUserToken 仅清除本机用户登录 token，保留 server.json 中的 host 与设备凭据。
+	ClearUserToken func(host string) error
+	// SaveServerHost 仅持久化 server.json 中的 host（未登录时修改服务器地址用）。
+	SaveServerHost func(host string) error
+
 	// ── 会话同步到本地（与 `lumen pull` 同一条实现链）──
 	// PullPreview 给目录建议与同步状态，PullCodex 执行同步；nil 时端点答
 	// 500 not_configured（cmd 层接 internal/pull，测试注入假件）。
@@ -224,7 +240,7 @@ func New(opts Opts) *Console {
 		"/api/update/dismiss":  {http.MethodPost, c.handleUpdateDismiss},
 		"/api/update/settings": {http.MethodPost, c.handleUpdateSettings},
 	}
-	c.proxy = newServerProxy(opts.LoadAuth)
+	c.proxy = newServerProxy()
 	c.static = staticAssets{fsys: webdist.FS(), built: webdist.Built()}
 	return c
 }
@@ -242,6 +258,7 @@ type localEndpoint struct {
 
 const (
 	shellInfoPath   = "/api/shell"
+	shellServerPath = "/api/shell/server"
 	shellLoginPath  = "/api/shell/login"
 	shellLogoutPath = "/api/shell/logout"
 	authLoginPath   = "/api/auth/password/login"
@@ -255,7 +272,7 @@ func LocalAPIPaths() []string {
 	return append([]string{
 		"/api/status", "/api/hooks", "/api/hooks/install", "/api/hooks/remove",
 		"/api/sync", "/api/sync/run", "/api/sync/config", "/api/sync/off",
-		"/api/open-team-web", shellInfoPath, shellLoginPath, shellLogoutPath,
+		"/api/open-team-web", shellInfoPath, shellServerPath, shellLoginPath, shellLogoutPath,
 		"/api/ui-theme",
 		"/api/pull/preview", "/api/pull",
 		"/api/local/experts", "/api/local/experts/import",
@@ -464,6 +481,74 @@ func (c *Console) exchangeToken(w http.ResponseWriter, r *http.Request) {
 
 // ─── /api 分流 ──────────────────────────────────────────────────────────────
 
+// deviceModeEnabled 判断是否启用了设备优先采集模式；未注入设备相关钩子（如既有单测）时
+// 保持老口径：未登录直接返回 401 not_logged_in。
+func (c *Console) deviceModeEnabled() bool {
+	return c.opts.LoadDeviceAuth != nil || c.opts.EnsureEnrolled != nil || c.opts.ResolveHost != nil
+}
+
+// configuredHost 返回配置层解析出的目标服务器地址（ResolveHost → DefaultHost），不读取 LoadAuth。
+func (c *Console) configuredHost() string {
+	if c.opts.ResolveHost != nil {
+		if h := strings.TrimSpace(c.opts.ResolveHost()); h != "" {
+			return h
+		}
+	}
+	return c.defaultHost()
+}
+
+// currentTargetHost 返回本机当前应连接的服务器地址：优先已登录 LoadAuth 的 host，
+// 其次 configuredHost（server.json → LUMEN_UI_DEFAULT_HOST → defaults.json）。
+func (c *Console) currentTargetHost() string {
+	if c.opts.LoadAuth != nil {
+		if h, _, err := c.opts.LoadAuth(); err == nil {
+			if h = strings.TrimSpace(h); h != "" {
+				return h
+			}
+		}
+	}
+	return c.configuredHost()
+}
+
+// resolveProxyTarget 解析透传到服务端的目标地址与认证令牌：
+//  1. 优先使用用户登录态 (LoadAuth)；
+//  2. 未启用设备优先模式时回退 401 not_logged_in（兼容既有测试）；
+//  3. 否则解析目标 host（configuredHost，不重复调 LoadAuth）并读取/注册本机持久 deviceToken。
+func (c *Console) resolveProxyTarget(ctx context.Context) (host, token string, statusCode int, errCode, errMsg string) {
+	if c.opts.LoadAuth != nil {
+		if h, tok, err := c.opts.LoadAuth(); err == nil && h != "" && tok != "" {
+			return h, tok, 0, "", ""
+		}
+	}
+	if !c.deviceModeEnabled() {
+		return "", "", http.StatusUnauthorized, "not_logged_in", ""
+	}
+	host = c.configuredHost()
+	if host == "" {
+		return "", "", http.StatusBadRequest, "server_not_configured", "尚未配置服务器地址"
+	}
+	if c.opts.LoadDeviceAuth != nil {
+		if _, devTok, err := c.opts.LoadDeviceAuth(host); err == nil && devTok != "" {
+			return host, devTok, 0, "", ""
+		}
+	}
+	if c.opts.EnsureEnrolled != nil {
+		eCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		_, devTok, err := c.opts.EnsureEnrolled(eCtx, host)
+		cancel()
+		if err == nil && devTok != "" {
+			return host, devTok, 0, "", ""
+		}
+		if err != nil {
+			if status, _, ok := client.APIErrorStatus(err); ok && status == http.StatusNotFound {
+				return "", "", http.StatusUnauthorized, "user_login_required", "服务端暂不支持免登录设备采集，请先登录"
+			}
+		}
+		return "", "", http.StatusBadGateway, "server_unreachable", "无法连接到服务器 " + host
+	}
+	return "", "", http.StatusBadGateway, "server_unreachable", "设备尚未就绪"
+}
+
 func (c *Console) handleAPI(w http.ResponseWriter, r *http.Request) {
 	if e, ok := c.local[r.URL.Path]; ok {
 		// method 为空 = GET / POST 都交给 handler 自己分流（目前只有 /api/ui-theme）。
@@ -480,6 +565,13 @@ func (c *Console) handleAPI(w http.ResponseWriter, r *http.Request) {
 			c.handleShellInfo(w, r)
 			return
 		}
+	case shellServerPath:
+		if r.Method != http.MethodPost {
+			http.NotFound(w, r)
+			return
+		}
+		c.handleShellServer(w, r)
+		return
 	case shellLoginPath, authLoginPath:
 		if r.Method == http.MethodPost {
 			c.handleShellLogin(w, r)
@@ -491,12 +583,12 @@ func (c *Console) handleAPI(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	if _, _, err := c.opts.LoadAuth(); err != nil {
-		// 没有可用的登录态：按服务端的口径回 401，界面的请求层会带用户去登录页。
-		writeErr(w, http.StatusUnauthorized, "not_logged_in")
+	host, token, statusCode, errCode, errMsg := c.resolveProxyTarget(r.Context())
+	if statusCode != 0 {
+		writeErrDetail(w, statusCode, errCode, errMsg)
 		return
 	}
-	c.proxy.ServeHTTP(w, r)
+	c.proxy.ServeHTTP(w, r.WithContext(withProxyTarget(r.Context(), host, token)))
 }
 
 func writeJSON(w http.ResponseWriter, v any) {
@@ -556,12 +648,20 @@ type hooksBrief struct {
 	InstalledCount int `json:"installedCount"`
 }
 
+type deviceStatusInfo struct {
+	Ready bool   `json:"ready"`
+	ID    string `json:"id,omitempty"`
+	Bound bool   `json:"bound"`
+	Host  string `json:"host,omitempty"`
+}
+
 type statusResponse struct {
-	Login      loginInfo  `json:"login"`
-	Watch      watchInfo  `json:"watch"`
-	Sync       syncBrief  `json:"sync"`
-	Hooks      hooksBrief `json:"hooks"`
-	TeamWebURL string     `json:"teamWebURL"`
+	Login      loginInfo         `json:"login"`
+	Watch      watchInfo         `json:"watch"`
+	Sync       syncBrief         `json:"sync"`
+	Hooks      hooksBrief        `json:"hooks"`
+	TeamWebURL string            `json:"teamWebURL"`
+	Device     *deviceStatusInfo `json:"device,omitempty"`
 }
 
 func (c *Console) handleStatus(w http.ResponseWriter, r *http.Request) {
@@ -569,15 +669,40 @@ func (c *Console) handleStatus(w http.ResponseWriter, r *http.Request) {
 
 	// 登录态：LoadAuth 取 host/token，Me 验活并取用户名——任一步失败按未登录
 	// 显示（与 `lumen status` 的 guidedSetup 同一口径）。host 仍进 teamWebURL。
-	host, token, authErr := c.opts.LoadAuth()
-	if authErr == nil && host != "" {
-		res.TeamWebURL = host
-		ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
-		u, meErr := c.opts.Me(ctx, host, token)
-		cancel()
-		if meErr == nil && u != nil {
-			res.Login = loginInfo{LoggedIn: true, Username: u.Username, Host: host}
+	var targetHost string
+	if c.opts.LoadAuth != nil {
+		host, token, authErr := c.opts.LoadAuth()
+		if authErr == nil && host != "" {
+			targetHost = host
+			res.TeamWebURL = host
+			if c.opts.Me != nil {
+				ctx, cancel := context.WithTimeout(r.Context(), 5*time.Second)
+				u, meErr := c.opts.Me(ctx, host, token)
+				cancel()
+				if meErr == nil && u != nil {
+					res.Login = loginInfo{LoggedIn: true, Username: u.Username, Host: host}
+				}
+			}
 		}
+	}
+	if targetHost == "" {
+		targetHost = c.configuredHost()
+	}
+	if res.TeamWebURL == "" && targetHost != "" {
+		res.TeamWebURL = targetHost
+	}
+	if c.deviceModeEnabled() {
+		dev := &deviceStatusInfo{
+			Host:  targetHost,
+			Bound: res.Login.LoggedIn,
+		}
+		if targetHost != "" && c.opts.LoadDeviceAuth != nil {
+			if devID, devTok, err := c.opts.LoadDeviceAuth(targetHost); err == nil && devTok != "" {
+				dev.Ready = true
+				dev.ID = devID
+			}
+		}
+		res.Device = dev
 	}
 
 	res.Watch.Running = c.watcherRunning()
