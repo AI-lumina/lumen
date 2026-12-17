@@ -234,6 +234,7 @@ func (u *shellUpdater) checkReplaced() bool {
 		return false
 	}
 	if u.replacedExternally {
+		u.state = updateStateReady
 		u.mu.Unlock()
 		return true
 	}
@@ -270,10 +271,10 @@ func (u *shellUpdater) checkReplaced() bool {
 	return true
 }
 
-// triggerCheck 发起一次异步检查（必要时接着下载）。若已在 checking/downloading/restarting 则幂等忽略。
+// triggerCheck 发起一次异步检查（必要时接着下载）。若已在 checking/downloading/restarting 或已外部替换则幂等忽略。
 func (u *shellUpdater) triggerCheck(parentCtx context.Context, forceDownload, direct, byClock bool) bool {
 	u.mu.Lock()
-	if u.state == updateStateChecking || u.state == updateStateDownloading || u.restarting {
+	if u.state == updateStateChecking || u.state == updateStateDownloading || u.restarting || u.replacedExternally {
 		u.mu.Unlock()
 		return false
 	}
@@ -282,8 +283,6 @@ func (u *shellUpdater) triggerCheck(parentCtx context.Context, forceDownload, di
 	u.retry = false
 	u.network = false
 	u.mirror = ""
-	u.done = 0
-	u.total = 0
 	u.step = ""
 	u.rate = nil
 	u.mu.Unlock()
@@ -635,6 +634,7 @@ func (c *Console) handleUpdateCheck(w http.ResponseWriter, r *http.Request) {
 	if bgCtx == nil {
 		bgCtx = context.Background()
 	}
+	c.updater.checkReplaced()
 	c.updater.triggerCheck(bgCtx, req.Download, req.Direct, false)
 	writeJSON(w, c.updater.snapshot())
 }

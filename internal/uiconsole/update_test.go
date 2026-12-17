@@ -180,6 +180,20 @@ func TestUpdateCheckDownloadReadyAndDismissUnauthenticated(t *testing.T) {
 	if !afterDismiss.Quiet {
 		t.Fatalf("dismiss 后 quiet 应为 true：%+v", afterDismiss)
 	}
+	if afterDismiss.Done <= 0 || afterDismiss.Total <= 0 {
+		t.Fatalf("ready 态 done/total 应大于 0：%+v", afterDismiss)
+	}
+
+	// ready 态再次触发同版本检查：恢复 ready 且不丢失已下载的 done/total
+	code, _, _ = f.do(t, http.MethodPost, "/api/update/check", nil, true)
+	if code != http.StatusOK {
+		t.Fatalf("ready 态复检期望 200，得到 %d", code)
+	}
+	recheckSnap := waitUpdateState(t, f, "ready")
+	if recheckSnap.Done != afterDismiss.Done || recheckSnap.Total != afterDismiss.Total {
+		t.Fatalf("ready 态复检不应清零 done/total：before=(%d,%d) after=(%d,%d)",
+			afterDismiss.Done, afterDismiss.Total, recheckSnap.Done, recheckSnap.Total)
+	}
 }
 
 func TestUpdateManualDownloadWhenAutoDownloadOff(t *testing.T) {
@@ -384,6 +398,25 @@ func TestUpdateExternalReplaceDetected(t *testing.T) {
 	case <-readyCh:
 	case <-time.After(2 * time.Second):
 		t.Fatal("外部替换探测未触发 OnUpdateReady 回调")
+	}
+
+	// 外部替换后再触发检查，不能被覆盖成 checking 卡死，必须保持 ready + replacedExternally=true
+	code, data, _ := f.do(t, http.MethodPost, "/api/update/check", nil, true)
+	if code != http.StatusOK {
+		t.Fatalf("外部替换后 POST /api/update/check 期望 200，得到 %d：%s", code, data)
+	}
+	var afterCheck UpdateSnapshot
+	if err := json.Unmarshal(data, &afterCheck); err != nil {
+		t.Fatal(err)
+	}
+	if afterCheck.State != "ready" || !afterCheck.ReplacedExternally {
+		t.Fatalf("外部替换后再检查应保持 ready + replacedExternally=true，得到 %+v", afterCheck)
+	}
+	// 再次查询确认不会异步变成 checking 或其它状态
+	time.Sleep(50 * time.Millisecond)
+	finalSnap := getUpdateSnapshot(t, f)
+	if finalSnap.State != "ready" || !finalSnap.ReplacedExternally {
+		t.Fatalf("外部替换后最终快照应保持 ready + replacedExternally=true，得到 %+v", finalSnap)
 	}
 }
 
