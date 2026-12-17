@@ -10,17 +10,19 @@ import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api, apiPost, ApiError } from "../api";
 import TopNav from "../components/TopNav";
 import ConfirmButton from "../components/ConfirmButton";
-import { ReleaseNotesMarkdown } from "../components/UpdateBanner";
+import {
+  AvailableHint,
+  ReleaseNotesMarkdown,
+  UpdateProgressBar,
+} from "../components/UpdateBanner";
 import { formatDateTime } from "../lib/format";
 import {
   describeUpdateState,
-  downloadPercent,
   fetchUpdate,
   formatBytes,
-  formatSpeed,
-  formatStep,
   formatVersionTag,
   pollIntervalMs,
+  safeExternalUrl,
   saveUpdateSettings,
   triggerUpdateCheck,
   triggerUpdateRestart,
@@ -314,7 +316,6 @@ function updateBadgeClass(u: UpdateSnapshot): string {
 function UpdateSection() {
   const queryClient = useQueryClient();
   const [actionErr, setActionErr] = useState<string | null>(null);
-  const [restartingLocal, setRestartingLocal] = useState(false);
   const [restartStarted, setRestartStarted] = useState(false);
   const [notesOpen, setNotesOpen] = useState(false);
 
@@ -324,34 +325,64 @@ function UpdateSection() {
   const [form, setForm] = useState<UpdateSettings>({
     autoCheck: true,
     autoDownload: true,
-    everyMinutes: 60,
+    everyMinutes: 360,
     mirror: "",
     proxy: "",
   });
   const [settingsErr, setSettingsErr] = useState<string | null>(null);
   const [settingsSaved, setSettingsSaved] = useState(false);
 
+  const restartMut = useMutation({
+    mutationFn: () => triggerUpdateRestart(),
+    onMutate: () => setActionErr(null),
+    onSuccess: () => {
+      setRestartStarted(true);
+      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+    },
+    onError: (e) => {
+      setRestartStarted(false);
+      setActionErr(describe(e));
+      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+    },
+  });
+
   const q = useQuery({
     queryKey: UPDATE_QUERY_KEY,
     queryFn: fetchUpdate,
     refetchInterval: (query) =>
-      pollIntervalMs(query.state.data?.state, query.state.data?.restarting || restartingLocal),
+      pollIntervalMs(
+        query.state.data?.state,
+        query.state.data?.restarting || restartMut.isPending || restartStarted,
+      ),
     retry: false,
   });
 
   const u = q.data;
 
-  // 未编辑状态下，与服务端快照同步设置初值。
+  // 快照不再处于 ready 且后端未在重启时，复位局部重启态，避免异常场景下一直锁死按钮。
   useEffect(() => {
-    if (!u || settingsDirty) return;
+    if (restartStarted && !restartMut.isPending && u && u.state !== "ready" && !u.restarting) {
+      setRestartStarted(false);
+    }
+  }, [restartStarted, restartMut.isPending, u]);
+
+  // 未编辑状态下，按 5 个原始配置字段同步表单初值（不受无关快照轮询字段影响）。
+  const sAutoCheck = u?.settings.autoCheck;
+  const sAutoDownload = u?.settings.autoDownload;
+  const sEveryMinutes = u?.settings.everyMinutes;
+  const sMirror = u?.settings.mirror;
+  const sProxy = u?.settings.proxy;
+
+  useEffect(() => {
+    if (sAutoCheck === undefined || settingsDirty) return;
     setForm({
-      autoCheck: u.settings.autoCheck,
-      autoDownload: u.settings.autoDownload,
-      everyMinutes: u.settings.everyMinutes,
-      mirror: u.settings.mirror,
-      proxy: u.settings.proxy,
+      autoCheck: sAutoCheck,
+      autoDownload: sAutoDownload ?? true,
+      everyMinutes: sEveryMinutes ?? 360,
+      mirror: sMirror ?? "",
+      proxy: sProxy ?? "",
     });
-  }, [u, settingsDirty]);
+  }, [sAutoCheck, sAutoDownload, sEveryMinutes, sMirror, sProxy, settingsDirty]);
 
   const checkMut = useMutation({
     mutationFn: (opts?: { download?: boolean; direct?: boolean }) => triggerUpdateCheck(opts),
@@ -385,37 +416,28 @@ function UpdateSection() {
     onError: (e) => setSettingsErr(describe(e)),
   });
 
-  async function onRestart() {
-    setActionErr(null);
-    setRestartingLocal(true);
-    try {
-      await triggerUpdateRestart();
-      setRestartStarted(true);
-      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
-    } catch (e) {
-      setRestartingLocal(false);
-      setActionErr(describe(e));
-      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
-    }
+  const isRestarting = restartMut.isPending || restartStarted || !!u?.restarting;
+
+  function onRestart() {
+    if (isRestarting) return;
+    restartMut.mutate();
   }
 
   function toggleSettings() {
+    const next = !settingsOpen;
     setSettingsErr(null);
     setSettingsSaved(false);
-    setSettingsOpen((prev) => {
-      const next = !prev;
-      if (next && u) {
-        setForm({
-          autoCheck: u.settings.autoCheck,
-          autoDownload: u.settings.autoDownload,
-          everyMinutes: u.settings.everyMinutes,
-          mirror: u.settings.mirror,
-          proxy: u.settings.proxy,
-        });
-        setSettingsDirty(false);
-      }
-      return next;
-    });
+    setSettingsOpen(next);
+    setSettingsDirty(false);
+    if (next && u) {
+      setForm({
+        autoCheck: u.settings.autoCheck,
+        autoDownload: u.settings.autoDownload,
+        everyMinutes: u.settings.everyMinutes,
+        mirror: u.settings.mirror,
+        proxy: u.settings.proxy,
+      });
+    }
   }
 
   function updateFormField<K extends keyof UpdateSettings>(key: K, value: UpdateSettings[K]) {
@@ -436,7 +458,6 @@ function UpdateSection() {
     });
   }
 
-  const isRestarting = restartingLocal || restartStarted || !!u?.restarting;
   const checkDisabled =
     checkMut.isPending ||
     isRestarting ||
@@ -445,9 +466,15 @@ function UpdateSection() {
 
   const currentTag = formatVersionTag(u?.current);
   const latestTag = formatVersionTag(u?.latest);
-  const pct = downloadPercent(u?.done, u?.total);
-  const stepText = formatStep(u?.step);
-  const speedText = formatSpeed(u?.speed);
+  const releaseUrl = safeExternalUrl(u?.url);
+  const stateShownErr =
+    u?.state === "blocked" ? u.blocked?.error || u.error : u?.error;
+  const topErr =
+    actionErr && actionErr !== stateShownErr
+      ? actionErr
+      : !actionErr && q.isError
+        ? describe(q.error)
+        : null;
 
   return (
     <Card
@@ -476,59 +503,49 @@ function UpdateSection() {
         </>
       }
     >
-      <ErrorLine msg={actionErr ?? (q.isError ? describe(q.error) : null)} />
+      <ErrorLine msg={topErr} />
 
       {/* 状态说明、最新版本与上次检查时间 */}
       <div className="flex flex-wrap items-center gap-x-4 gap-y-1 text-sm text-zinc-300">
-        {u && (
-          <span>
-            {u.state === "ready" && u.replacedExternally
-              ? "磁盘程序已由外部更新，重启客户端即可生效。"
-              : u.state === "ready" && latestTag
-                ? `新版本 ${latestTag} 已下载并校验通过，重启客户端即可生效。`
-                : u.state === "found" && latestTag
-                  ? `发现新版本 ${latestTag}，点击下方按钮开始下载。`
-                  : u.state === "latest"
-                    ? "当前已是最新版本。"
-                    : u.state === "checking"
-                      ? "正在向 GitHub 查询最新版本…"
-                      : u.state === "downloading" && latestTag
-                        ? `正在下载新版本 ${latestTag}…`
-                        : u.state === "idle"
-                          ? "点击右上角「检查更新」查看是否有新版本。"
-                          : describeUpdateState(u)}
-          </span>
+        {!u ? (
+          q.isPending ? (
+            <span className="text-xs text-zinc-500">正在读取版本信息…</span>
+          ) : null
+        ) : (
+          <>
+            <span>
+              {u.state === "ready" && u.replacedExternally
+                ? "磁盘程序已由外部更新，重启客户端即可生效。"
+                : u.state === "ready" && latestTag
+                  ? `新版本 ${latestTag} 已下载并校验通过，重启客户端即可生效。`
+                  : u.state === "found" && latestTag
+                    ? `发现新版本 ${latestTag}，点击下方按钮开始下载。`
+                    : u.state === "latest"
+                      ? "当前已是最新版本。"
+                      : u.state === "checking"
+                        ? "正在向 GitHub 查询最新版本…"
+                        : u.state === "downloading" && latestTag
+                          ? `正在下载新版本 ${latestTag}…`
+                          : u.state === "idle"
+                            ? "点击右上角「检查更新」查看是否有新版本。"
+                            : describeUpdateState(u)}
+            </span>
+            {latestTag && latestTag !== currentTag && (
+              <span className="text-xs text-zinc-400">
+                最新版本：<span className="font-mono text-emerald-300">{latestTag}</span>
+              </span>
+            )}
+            <span className="text-xs text-zinc-500">
+              {u.checkedAt ? `上次检查：${formatDateTime(u.checkedAt)}` : "尚未检查过更新"}
+            </span>
+          </>
         )}
-        {latestTag && latestTag !== currentTag && (
-          <span className="text-xs text-zinc-400">
-            最新版本：<span className="font-mono text-emerald-300">{latestTag}</span>
-          </span>
-        )}
-        <span className="text-xs text-zinc-500">
-          {u?.checkedAt ? `上次检查：${formatDateTime(u.checkedAt)}` : "尚未检查过更新"}
-        </span>
       </div>
 
       {/* available 原因说明（source / not-writable） */}
       {u?.state === "available" && (
-        <div className="mt-3 rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2.5 text-xs leading-5 text-amber-300">
-          {u.stuck === "source" ? (
-            <div>
-              当前为源码构建版本（非正式发行包），无法自动替换更新。请前往 GitHub 发布页手动下载安装最新版本。
-            </div>
-          ) : u.stuck === "not-writable" ? (
-            <>
-              <div>当前程序所在目录没有写入权限，无法自动替换更新。</div>
-              {u.stuckDir && (
-                <div className="mt-1 break-all font-mono text-[11px] text-amber-300/90">
-                  目录：{u.stuckDir}
-                </div>
-              )}
-              <div className="mt-1">请将程序移至可写目录，或前往 GitHub 发布页手动下载覆盖。</div>
-            </>
-          ) : (
-            <div>当前环境暂不支持自动替换更新，请前往 GitHub 发布页手动下载最新版本。</div>
-          )}
+        <div className="mt-3">
+          <AvailableHint stuck={u.stuck} stuckDir={u.stuckDir} />
         </div>
       )}
 
@@ -552,27 +569,13 @@ function UpdateSection() {
 
       {/* 下载中进度条 */}
       {u?.state === "downloading" && (
-        <div className="mt-3 rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-          <div className="flex items-center justify-between text-xs text-zinc-300">
-            <span>{stepText || "正在下载"}</span>
-            <span className="font-mono">{u.total > 0 ? `${pct}%` : "…"}</span>
-          </div>
-          <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-            <div
-              className="h-full rounded-full bg-emerald-400 transition-all duration-200"
-              style={{ width: `${u.total > 0 ? pct : 100}%` }}
-            />
-          </div>
-          <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-400">
-            <span>
-              {u.total > 0
-                ? `${formatBytes(u.done)} / ${formatBytes(u.total)}`
-                : u.done > 0
-                  ? formatBytes(u.done)
-                  : "准备中…"}
-            </span>
-            {speedText && <span className="font-mono">{speedText}</span>}
-          </div>
+        <div className="mt-3">
+          <UpdateProgressBar
+            done={u.done}
+            total={u.total}
+            step={u.step}
+            speed={u.speed}
+          />
         </div>
       )}
 
@@ -615,13 +618,13 @@ function UpdateSection() {
       )}
 
       {/* 主行动按钮栏 */}
-      {u && (u.state === "ready" || u.state === "found" || u.url || u.notes) && (
+      {u && (u.state === "ready" || u.state === "found" || releaseUrl || u.notes) && (
         <div className="mt-4 flex flex-wrap items-center gap-2">
           {u.state === "ready" && (
             <button
               type="button"
               disabled={isRestarting}
-              onClick={() => void onRestart()}
+              onClick={onRestart}
               className="rounded-md border border-emerald-700 bg-emerald-950/60 px-3 py-1.5 text-sm font-medium text-emerald-300 transition-colors hover:border-emerald-400 disabled:opacity-50"
             >
               {isRestarting ? "正在重启，请稍候…" : "立即重启更新"}
@@ -641,9 +644,9 @@ function UpdateSection() {
                   : "下载更新"}
             </button>
           )}
-          {u.url && (
+          {releaseUrl && (
             <a
-              href={u.url}
+              href={releaseUrl}
               target="_blank"
               rel="noopener noreferrer"
               className={btn}
@@ -655,6 +658,7 @@ function UpdateSection() {
             <button
               type="button"
               className={btn}
+              aria-expanded={notesOpen}
               onClick={() => setNotesOpen((v) => !v)}
             >
               {notesOpen ? "收起更新说明" : "查看更新说明"}
@@ -674,6 +678,7 @@ function UpdateSection() {
       <div className="mt-5 border-t border-zinc-800/80 pt-3">
         <button
           type="button"
+          aria-expanded={settingsOpen}
           onClick={toggleSettings}
           className="text-xs font-medium text-zinc-400 transition-colors hover:text-zinc-200"
         >

@@ -143,6 +143,21 @@ export function formatVersionTag(v?: string): string {
   return m ? `v${m[1]}` : trimmed;
 }
 
+/** 校验外链 URL：仅放行 http:// 与 https://，阻止 javascript:/data:/file: 及相对路径。 */
+export function safeExternalUrl(raw?: string): string | null {
+  const trimmed = (raw ?? "").trim();
+  if (!trimmed) return null;
+  try {
+    const u = new URL(trimmed);
+    if (u.protocol === "https:" || u.protocol === "http:") {
+      return u.href;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
 /** 状态中文标签。 */
 export function describeUpdateState(s: UpdateSnapshot): string {
   if (s.restarting) return "正在重启更新";

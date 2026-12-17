@@ -1,8 +1,8 @@
 // 桌面壳顶栏自更新胶囊与确认弹窗：仅在桌面壳（inShell）下渲染，非壳形态直接
 // 返回 null，不发任何请求。复用 UPDATE_QUERY_KEY 与「本机」版本卡片共享缓存。
 
-import { useEffect, useState } from "react";
-import type { AnchorHTMLAttributes, ReactNode } from "react";
+import { useEffect, useId, useRef, useState } from "react";
+import type { AnchorHTMLAttributes } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import ReactMarkdown from "react-markdown";
 import remarkGfm from "remark-gfm";
@@ -17,6 +17,7 @@ import {
   formatStep,
   formatVersionTag,
   pollIntervalMs,
+  safeExternalUrl,
   shouldShowPill,
   triggerUpdateCheck,
   triggerUpdateRestart,
@@ -39,10 +40,18 @@ const NOTES_MD_CLASS =
   "[&_pre_code]:bg-transparent [&_pre_code]:p-0 [&_pre_code]:text-zinc-300 " +
   "[&_blockquote]:border-l-2 [&_blockquote]:border-zinc-700 [&_blockquote]:pl-3 [&_blockquote]:text-zinc-400";
 
-function ExternalLink(props: AnchorHTMLAttributes<HTMLAnchorElement>) {
-  const { href, children, ...rest } = props;
+type MarkdownAnchorProps = AnchorHTMLAttributes<HTMLAnchorElement> & {
+  node?: unknown;
+};
+
+function ExternalLink(props: MarkdownAnchorProps) {
+  const { href, children, node: _node, ...rest } = props;
+  const safe = safeExternalUrl(href);
+  if (!safe) {
+    return <span>{children}</span>;
+  }
   return (
-    <a href={href} target="_blank" rel="noopener noreferrer" {...rest}>
+    <a href={safe} target="_blank" rel="noopener noreferrer" {...rest}>
       {children}
     </a>
   );
@@ -50,13 +59,96 @@ function ExternalLink(props: AnchorHTMLAttributes<HTMLAnchorElement>) {
 
 const MD_COMPONENTS = { a: ExternalLink };
 
-/** 安全渲染 Release Notes（禁用原始 HTML，所有外链在新标签页打开）。 */
+/** 安全渲染 Release Notes（禁用原始 HTML，仅放行 http/https 外链并在新标签页打开）。 */
 export function ReleaseNotesMarkdown({ notes }: { notes: string }) {
   return (
     <div className={NOTES_MD_CLASS}>
       <ReactMarkdown remarkPlugins={REMARK_PLUGINS} components={MD_COMPONENTS}>
         {notes}
       </ReactMarkdown>
+    </div>
+  );
+}
+
+/** 共用下载进度条组件（顶栏弹窗与本机版本卡片复用）。 */
+export function UpdateProgressBar({
+  done,
+  total,
+  step,
+  speed,
+}: {
+  done: number;
+  total: number;
+  step?: string;
+  speed?: number;
+}) {
+  const pct = downloadPercent(done, total);
+  const stepText = formatStep(step);
+  const speedText = formatSpeed(speed);
+  const determinate = total > 0;
+
+  return (
+    <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
+      <div className="flex items-center justify-between text-xs text-zinc-300">
+        <span>{stepText || "正在下载"}</span>
+        <span className="font-mono">{determinate ? `${pct}%` : "…"}</span>
+      </div>
+      <div
+        role="progressbar"
+        aria-label={stepText || "更新下载进度"}
+        aria-valuemin={0}
+        aria-valuemax={100}
+        aria-valuenow={determinate ? pct : undefined}
+        className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800"
+      >
+        {determinate ? (
+          <div
+            className="h-full rounded-full bg-emerald-400 transition-all duration-200"
+            style={{ width: `${pct}%` }}
+          />
+        ) : (
+          <div className="h-full w-1/3 animate-pulse rounded-full bg-emerald-400/80" />
+        )}
+      </div>
+      <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-400">
+        <span>
+          {determinate
+            ? `${formatBytes(done)} / ${formatBytes(total)}`
+            : done > 0
+              ? formatBytes(done)
+              : "准备中…"}
+        </span>
+        {speedText && <span className="font-mono">{speedText}</span>}
+      </div>
+    </div>
+  );
+}
+
+/** 共用 available 不可自动替换原因说明（顶栏弹窗与本机版本卡片复用）。 */
+export function AvailableHint({ stuck, stuckDir }: { stuck: string; stuckDir?: string }) {
+  if (stuck === "source") {
+    return (
+      <div className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2.5 text-xs leading-5 text-amber-300">
+        当前运行的是源码构建版本（非正式发行包），无法自动替换更新。请前往 GitHub 发布页手动下载安装最新版本。
+      </div>
+    );
+  }
+  if (stuck === "not-writable") {
+    return (
+      <div className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2.5 text-xs leading-5 text-amber-300">
+        <div>当前程序所在目录没有写入权限，无法自动替换更新。</div>
+        {stuckDir && (
+          <div className="mt-1 break-all font-mono text-[11px] text-amber-300/90">
+            目录：{stuckDir}
+          </div>
+        )}
+        <div className="mt-1">请将程序移至当前用户可写目录，或前往 GitHub 发布页手动下载覆盖。</div>
+      </div>
+    );
+  }
+  return (
+    <div className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2.5 text-xs leading-5 text-amber-300">
+      当前环境不支持自动替换更新，请前往 GitHub 发布页手动下载最新版本。
     </div>
   );
 }
@@ -82,32 +174,19 @@ function pillLabel(s: UpdateSnapshot): string {
   return ver ? `发现 ${ver}` : "发现新版本";
 }
 
-function renderAvailableHint(s: UpdateSnapshot): ReactNode {
-  if (s.stuck === "source") {
-    return (
-      <div className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2.5 text-xs leading-5 text-amber-300">
-        当前运行的是源码构建版本（非正式发行包），无法自动替换更新。请前往 GitHub 发布页手动下载安装最新版本。
-      </div>
-    );
+function getModalTitle(data: UpdateSnapshot, latestTag: string): string {
+  switch (data.state) {
+    case "ready":
+      return latestTag ? `新版本 ${latestTag} 已就绪` : "新版本已就绪";
+    case "downloading":
+      return latestTag ? `正在下载 ${latestTag}` : "正在下载更新";
+    case "error":
+      return "更新出错";
+    case "blocked":
+      return latestTag ? `新版本 ${latestTag} 启动被阻止` : "新版本启动被阻止";
+    default:
+      return latestTag ? `发现新版本 ${latestTag}` : "发现新版本";
   }
-  if (s.stuck === "not-writable") {
-    return (
-      <div className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2.5 text-xs leading-5 text-amber-300">
-        <div>当前程序所在目录没有写入权限，无法自动替换更新。</div>
-        {s.stuckDir && (
-          <div className="mt-1 break-all font-mono text-[11px] text-amber-300/90">
-            目录：{s.stuckDir}
-          </div>
-        )}
-        <div className="mt-1">请将程序移至当前用户可写目录，或前往 GitHub 发布页手动下载覆盖。</div>
-      </div>
-    );
-  }
-  return (
-    <div className="rounded-lg border border-amber-800 bg-amber-950/40 px-3 py-2.5 text-xs leading-5 text-amber-300">
-      当前环境不支持自动替换更新，请前往 GitHub 发布页手动下载最新版本。
-    </div>
-  );
 }
 
 export default function UpdateBanner() {
@@ -117,24 +196,56 @@ export default function UpdateBanner() {
 
 function ShellUpdateBanner() {
   const queryClient = useQueryClient();
+  const titleId = useId();
+  const pillRef = useRef<HTMLButtonElement | null>(null);
+  const dialogRef = useRef<HTMLDivElement | null>(null);
+  const prevOpenRef = useRef(false);
+
   const [open, setOpen] = useState(false);
-  const [restartingLocal, setRestartingLocal] = useState(false);
   const [restartStarted, setRestartStarted] = useState(false);
   const [restartErr, setRestartErr] = useState<string | null>(null);
   const [actionErr, setActionErr] = useState<string | null>(null);
+
+  const restartMut = useMutation({
+    mutationFn: () => triggerUpdateRestart(),
+    onMutate: () => {
+      setRestartErr(null);
+      setActionErr(null);
+    },
+    onSuccess: () => {
+      setRestartStarted(true);
+      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+    },
+    onError: (err) => {
+      setRestartStarted(false);
+      setRestartErr(describeError(err));
+      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+    },
+  });
 
   const q = useQuery({
     queryKey: UPDATE_QUERY_KEY,
     queryFn: fetchUpdate,
     refetchInterval: (query) =>
-      pollIntervalMs(query.state.data?.state, query.state.data?.restarting || restartingLocal),
+      pollIntervalMs(
+        query.state.data?.state,
+        query.state.data?.restarting || restartMut.isPending || restartStarted,
+      ),
     retry: false,
   });
 
   const data = q.data;
-  const isRestarting = restartingLocal || restartStarted || !!data?.restarting;
+  const isRestarting = restartMut.isPending || restartStarted || !!data?.restarting;
   const showPill = shouldShowPill(data);
 
+  // 快照不再处于 ready 且后端未在重启时，复位局部重启态，防止异常/测试场景锁死弹窗。
+  useEffect(() => {
+    if (restartStarted && !restartMut.isPending && data && data.state !== "ready" && !data.restarting) {
+      setRestartStarted(false);
+    }
+  }, [restartStarted, restartMut.isPending, data]);
+
+  // Escape 关闭（重启中禁止关闭）。
   useEffect(() => {
     if (!open) return;
     function onKeyDown(e: KeyboardEvent) {
@@ -146,8 +257,18 @@ function ShellUpdateBanner() {
     return () => window.removeEventListener("keydown", onKeyDown);
   }, [open, isRestarting]);
 
-  const downloadMut = useMutation({
-    mutationFn: () => triggerUpdateCheck({ download: true }),
+  // 无障碍焦点管理：打开时聚焦弹窗，关闭时归还焦点给触发胶囊按钮。
+  useEffect(() => {
+    if (open && !prevOpenRef.current) {
+      dialogRef.current?.focus();
+    } else if (!open && prevOpenRef.current) {
+      pillRef.current?.focus();
+    }
+    prevOpenRef.current = open;
+  }, [open]);
+
+  const checkMut = useMutation({
+    mutationFn: (opts?: { download?: boolean; direct?: boolean }) => triggerUpdateCheck(opts),
     onMutate: () => setActionErr(null),
     onSuccess: (snap) => {
       queryClient.setQueryData(UPDATE_QUERY_KEY, snap);
@@ -166,53 +287,46 @@ function ShellUpdateBanner() {
     onError: (err) => setActionErr(describeError(err)),
   });
 
-  async function onRestart() {
+  function onRestart() {
+    if (isRestarting) return;
+    restartMut.mutate();
+  }
+
+  function openModal() {
     setRestartErr(null);
     setActionErr(null);
-    setRestartingLocal(true);
-    try {
-      await triggerUpdateRestart();
-      setRestartStarted(true);
-      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
-    } catch (err) {
-      setRestartingLocal(false);
-      setRestartErr(describeError(err));
-      void queryClient.invalidateQueries({ queryKey: UPDATE_QUERY_KEY });
+    if (!data?.restarting && !restartMut.isPending) {
+      setRestartStarted(false);
     }
+    setOpen(true);
   }
 
   if (!data || (!showPill && !open)) return null;
 
   const currentTag = formatVersionTag(data.current);
   const latestTag = formatVersionTag(data.latest);
-  const pct = downloadPercent(data.done, data.total);
-  const stepText = formatStep(data.step);
-  const speedText = formatSpeed(data.speed);
+  const releaseUrl = safeExternalUrl(data.url);
+  const shownStateErr =
+    data.state === "error"
+      ? data.error
+      : data.state === "blocked"
+        ? data.blocked?.error || data.error
+        : "";
 
   const pillCls =
     data.state === "ready"
       ? "rounded-full border border-emerald-700 bg-emerald-950/60 px-2.5 py-1 text-xs font-medium text-emerald-300 transition-colors hover:border-emerald-400"
       : "rounded-full border border-zinc-700 bg-zinc-900 px-2.5 py-1 text-xs text-zinc-200 transition-colors hover:border-zinc-500 hover:text-zinc-100";
 
-  const modalTitle =
-    data.state === "ready"
-      ? latestTag
-        ? `新版本 ${latestTag} 已就绪`
-        : "新版本已就绪"
-      : latestTag
-        ? `发现新版本 ${latestTag}`
-        : "发现新版本";
+  const modalTitle = getModalTitle(data, latestTag);
 
   return (
     <>
       {showPill && (
         <button
+          ref={pillRef}
           type="button"
-          onClick={() => {
-            setRestartErr(null);
-            setActionErr(null);
-            setOpen(true);
-          }}
+          onClick={openModal}
           className={pillCls}
         >
           {pillLabel(data)}
@@ -222,20 +336,25 @@ function ShellUpdateBanner() {
       {open && (
         <div
           className="fixed inset-0 z-50 flex items-center justify-center bg-black/70 p-4"
-          onClick={() => {
-            if (!isRestarting) setOpen(false);
+          onMouseDown={(e) => {
+            if (!isRestarting && e.target === e.currentTarget) {
+              setOpen(false);
+            }
           }}
         >
           <div
+            ref={dialogRef}
+            tabIndex={-1}
             role="dialog"
             aria-modal="true"
-            aria-label={modalTitle}
-            className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-xl"
-            onClick={(e) => e.stopPropagation()}
+            aria-labelledby={titleId}
+            className="w-full max-w-lg rounded-xl border border-zinc-800 bg-zinc-900 p-5 shadow-xl outline-none"
           >
             <div className="flex items-start justify-between gap-3">
               <div>
-                <h2 className="text-base font-semibold text-zinc-100">{modalTitle}</h2>
+                <h2 id={titleId} className="text-base font-semibold text-zinc-100">
+                  {modalTitle}
+                </h2>
                 <div className="mt-1 flex flex-wrap items-center gap-2 text-xs text-zinc-400">
                   {currentTag && latestTag ? (
                     <span className="font-mono">
@@ -264,45 +383,67 @@ function ShellUpdateBanner() {
 
             <div className="mt-4 space-y-3">
               {data.state === "downloading" && (
-                <div className="rounded-lg border border-zinc-800 bg-zinc-950/60 p-3">
-                  <div className="flex items-center justify-between text-xs text-zinc-300">
-                    <span>{stepText || "正在下载"}</span>
-                    <span className="font-mono">{data.total > 0 ? `${pct}%` : "…"}</span>
-                  </div>
-                  <div className="mt-2 h-1.5 w-full overflow-hidden rounded-full bg-zinc-800">
-                    <div
-                      className="h-full rounded-full bg-emerald-400 transition-all duration-200"
-                      style={{ width: `${data.total > 0 ? pct : 100}%` }}
-                    />
-                  </div>
-                  <div className="mt-1.5 flex items-center justify-between text-[11px] text-zinc-400">
-                    <span>
-                      {data.total > 0
-                        ? `${formatBytes(data.done)} / ${formatBytes(data.total)}`
-                        : data.done > 0
-                          ? formatBytes(data.done)
-                          : "准备中…"}
-                    </span>
-                    {speedText && <span className="font-mono">{speedText}</span>}
+                <UpdateProgressBar
+                  done={data.done}
+                  total={data.total}
+                  step={data.step}
+                  speed={data.speed}
+                />
+              )}
+
+              {data.state === "available" && (
+                <AvailableHint stuck={data.stuck} stuckDir={data.stuckDir} />
+              )}
+
+              {data.state === "blocked" && (
+                <div className="rounded-lg border border-red-900 bg-red-950/50 px-3 py-2.5 text-xs leading-5 text-red-300">
+                  {(data.blocked?.error || data.error) && (
+                    <div className="break-words">{data.blocked?.error || data.error}</div>
+                  )}
+                  <div className="mt-1.5 text-zinc-300">
+                    在 Windows 上这通常与 <strong className="font-medium text-zinc-100">Smart App Control</strong>{" "}
+                    或系统应用控制策略拦截有关，请前往 GitHub 发布页手动下载运行。
                   </div>
                 </div>
               )}
-
-              {data.state === "available" && renderAvailableHint(data)}
 
               {data.state === "error" && data.error && (
-                <div className="rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-xs text-red-300">
-                  {data.error}
+                <div className="rounded-md border border-red-900 bg-red-950/50 px-3 py-2.5 text-xs text-red-300">
+                  <div className="break-words">{data.error}</div>
+                  {(data.retry || data.mirror) && (
+                    <div className="mt-2.5 flex flex-wrap items-center gap-2">
+                      {data.retry && (
+                        <button
+                          type="button"
+                          disabled={checkMut.isPending}
+                          onClick={() => checkMut.mutate({ download: true })}
+                          className="rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-200 transition-colors hover:border-zinc-500 hover:text-zinc-100 disabled:opacity-50"
+                        >
+                          重试
+                        </button>
+                      )}
+                      {data.mirror && (
+                        <button
+                          type="button"
+                          disabled={checkMut.isPending}
+                          onClick={() => checkMut.mutate({ download: true, direct: true })}
+                          className="rounded-md border border-zinc-700 px-2.5 py-1 text-xs text-zinc-200 transition-colors hover:border-zinc-500 hover:text-zinc-100 disabled:opacity-50"
+                        >
+                          改直连 GitHub 重试
+                        </button>
+                      )}
+                    </div>
+                  )}
                 </div>
               )}
 
-              {restartErr && (
+              {restartErr && restartErr !== shownStateErr && (
                 <div className="rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-xs text-red-300">
                   {restartErr}
                 </div>
               )}
 
-              {actionErr && (
+              {actionErr && actionErr !== shownStateErr && (
                 <div className="rounded-md border border-red-900 bg-red-950/50 px-3 py-2 text-xs text-red-300">
                   {actionErr}
                 </div>
@@ -320,10 +461,10 @@ function ShellUpdateBanner() {
                 </div>
               )}
 
-              {data.url && (
+              {releaseUrl && (
                 <div>
                   <a
-                    href={data.url}
+                    href={releaseUrl}
                     target="_blank"
                     rel="noopener noreferrer"
                     className="text-xs text-sky-400 underline hover:text-sky-300"
@@ -337,14 +478,16 @@ function ShellUpdateBanner() {
             <div className="mt-5 flex flex-wrap items-center justify-end gap-2">
               {!isRestarting && data.state !== "downloading" && (
                 <>
-                  <button
-                    type="button"
-                    disabled={dismissMut.isPending}
-                    onClick={() => dismissMut.mutate()}
-                    className="mr-auto rounded-md border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 transition-colors hover:border-zinc-600 hover:text-zinc-200 disabled:opacity-50"
-                  >
-                    {dismissMut.isPending ? "处理中…" : "24 小时内不再提示"}
-                  </button>
+                  {Boolean(data.latest) && (
+                    <button
+                      type="button"
+                      disabled={dismissMut.isPending}
+                      onClick={() => dismissMut.mutate()}
+                      className="mr-auto rounded-md border border-zinc-800 px-2.5 py-1.5 text-xs text-zinc-400 transition-colors hover:border-zinc-600 hover:text-zinc-200 disabled:opacity-50"
+                    >
+                      {dismissMut.isPending ? "处理中…" : "24 小时内不再提示"}
+                    </button>
+                  )}
                   <button
                     type="button"
                     onClick={() => setOpen(false)}
@@ -368,11 +511,11 @@ function ShellUpdateBanner() {
               {data.state === "found" && !isRestarting && (
                 <button
                   type="button"
-                  disabled={downloadMut.isPending}
-                  onClick={() => downloadMut.mutate()}
+                  disabled={checkMut.isPending}
+                  onClick={() => checkMut.mutate({ download: true })}
                   className="rounded-md bg-zinc-100 px-3 py-1.5 text-sm font-medium text-zinc-900 hover:brightness-110 disabled:opacity-50"
                 >
-                  {downloadMut.isPending ? "正在启动下载…" : "下载更新"}
+                  {checkMut.isPending ? "正在启动下载…" : "下载更新"}
                 </button>
               )}
 
@@ -380,7 +523,7 @@ function ShellUpdateBanner() {
                 <button
                   type="button"
                   disabled={isRestarting}
-                  onClick={() => void onRestart()}
+                  onClick={onRestart}
                   className="rounded-md border border-emerald-700 bg-emerald-950/60 px-3 py-1.5 text-sm font-medium text-emerald-300 transition-colors hover:border-emerald-400 disabled:opacity-50"
                 >
                   {isRestarting

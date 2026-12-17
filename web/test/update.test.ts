@@ -169,25 +169,32 @@ describe("update 纯函数辅助", () => {
     expect(describeUpdateState(makeSnapshot({ state: "blocked" }))).toBe("新版本启动被阻止");
     expect(describeUpdateState(makeSnapshot({ state: "error" }))).toBe("更新出错");
   });
+  test("safeExternalUrl：仅放行 http/https 外链，拦截危险协议与非法输入", async () => {
+    const { safeExternalUrl } = await import("../src/lib/update");
+
+    expect(safeExternalUrl("https://github.com/AI-lumina/lumen/releases/tag/v0.3.0")).toBe(
+      "https://github.com/AI-lumina/lumen/releases/tag/v0.3.0",
+    );
+    expect(safeExternalUrl("  http://127.0.0.1:8080/release  ")).toBe(
+      "http://127.0.0.1:8080/release",
+    );
+
+    expect(safeExternalUrl("javascript:alert(1)")).toBeNull();
+    expect(safeExternalUrl("JaVaScRiPt:alert(1)")).toBeNull();
+    expect(safeExternalUrl("data:text/html,<script>alert(1)</script>")).toBeNull();
+    expect(safeExternalUrl("file:///C:/Windows/win.ini")).toBeNull();
+    expect(safeExternalUrl("/releases/v0.3.0")).toBeNull();
+    expect(safeExternalUrl("releases/v0.3.0")).toBeNull();
+    expect(safeExternalUrl("")).toBeNull();
+    expect(safeExternalUrl("   ")).toBeNull();
+    expect(safeExternalUrl(undefined)).toBeNull();
+  });
 });
 
 describe("update API 封装契约", () => {
   test("五个 /api/update* 端点的路径、方法与请求体", async () => {
     const calls: { url: string; method: string; body?: string }[] = [];
-    const g = globalThis as unknown as {
-      document: unknown;
-      window: unknown;
-      fetch: unknown;
-    };
-    g.document = { documentElement: { dataset: { lumenShell: "1" } } };
-    g.window = {
-      location: {
-        pathname: "/local",
-        search: "",
-        assign: () => {},
-        replace: () => {},
-      },
-    };
+    const origFetch = g.fetch;
     let nextBody: unknown = makeSnapshot({ state: "latest" });
     g.fetch = async (input: string, init?: RequestInit) => {
       calls.push({
@@ -201,23 +208,27 @@ describe("update API 封装契约", () => {
       });
     };
 
-    const mod = await import("../src/lib/update");
-    expect(mod.UPDATE_QUERY_KEY).toEqual(["local", "update"]);
+    try {
+      const mod = await import("../src/lib/update");
+      expect(mod.UPDATE_QUERY_KEY).toEqual(["local", "update"]);
 
-    await mod.fetchUpdate();
-    await mod.triggerUpdateCheck();
-    await mod.triggerUpdateCheck({ download: true, direct: true });
-    nextBody = { ok: true };
-    await mod.triggerUpdateRestart();
-    await mod.dismissUpdatePill();
-    nextBody = makeSnapshot({ state: "idle" });
-    await mod.saveUpdateSettings({
-      autoCheck: false,
-      autoDownload: false,
-      everyMinutes: 360,
-      mirror: "https://ghfast.top/",
-      proxy: "direct",
-    });
+      await mod.fetchUpdate();
+      await mod.triggerUpdateCheck();
+      await mod.triggerUpdateCheck({ download: true, direct: true });
+      nextBody = { ok: true };
+      await mod.triggerUpdateRestart();
+      await mod.dismissUpdatePill();
+      nextBody = makeSnapshot({ state: "idle" });
+      await mod.saveUpdateSettings({
+        autoCheck: false,
+        autoDownload: false,
+        everyMinutes: 360,
+        mirror: "https://ghfast.top/",
+        proxy: "direct",
+      });
+    } finally {
+      g.fetch = origFetch;
+    }
 
     expect(calls).toEqual([
       { url: "/api/update", method: "GET", body: undefined },
