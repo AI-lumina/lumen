@@ -25,6 +25,7 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path"
 	"path/filepath"
 	"strings"
 	"time"
@@ -63,12 +64,13 @@ func lumenMCPSpec(exePath string) share.MCPSpec {
 }
 
 // isOwnLumenEntry 判断既有条目是不是 lumen 自己写的：stdio、命令的文件名是
-// lumen（.exe 后缀与大小写不敏感，Windows 路径习惯）、参数恰是 ["mcp"]。
+// lumen（兼容 Windows 反斜杠与 POSIX 正斜杠路径，.exe 后缀与大小写不敏感）、参数恰是 ["mcp"]。
 func isOwnLumenEntry(e share.MCPSpec) bool {
 	if e.Transport != share.TransportStdio {
 		return false
 	}
-	base := strings.TrimSuffix(strings.ToLower(filepath.Base(e.Command)), ".exe")
+	normalized := strings.ReplaceAll(strings.TrimSpace(e.Command), "\\", "/")
+	base := strings.TrimSuffix(strings.ToLower(path.Base(normalized)), ".exe")
 	if base != mcpName {
 		return false
 	}

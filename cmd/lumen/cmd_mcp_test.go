@@ -321,6 +321,10 @@ func TestMCPUtilityPredicates(t *testing.T) {
 	if !isOwnLumenEntry(own) {
 		t.Fatal("lumen.exe + [mcp] 应视为自己的")
 	}
+	ownMac := share.MCPSpec{Name: "lumen", Transport: share.TransportStdio, Command: "/Applications/Lumen.app/Contents/MacOS/lumen", Args: []string{"mcp"}}
+	if !isOwnLumenEntry(ownMac) {
+		t.Fatal("macOS .app 内 lumen + [mcp] 应视为自己的")
+	}
 	for _, e := range []share.MCPSpec{
 		{Transport: share.TransportStdio, Command: `C:\x\my-lumen.exe`, Args: []string{"mcp"}},
 		{Transport: share.TransportStdio, Command: "C:\\x\\lumen.exe", Args: []string{"serve"}},
