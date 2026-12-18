@@ -2,6 +2,8 @@ name: Release macOS Client
 
 on:
   push:
+    branches:
+      - 'feat/macos-client'
     tags:
       - 'v*'
   workflow_dispatch:
