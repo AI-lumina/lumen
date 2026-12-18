@@ -273,29 +273,52 @@ func openBrowserConsole(url string) {
 }
 
 // appBrowserCandidates 返回 --app 模式的浏览器候选路径（按优先级）：
-// LUMEN_UI_BROWSER 显式指定 → 常见安装位置的 Edge → Chrome。全空 = 没有候选。
+// LUMEN_UI_BROWSER 显式指定 → 常见安装位置的 Edge/Chrome/Brave。全空 = 没有候选。
 func appBrowserCandidates() []string {
-	if p := strings.TrimSpace(os.Getenv("LUMEN_UI_BROWSER")); p != "" && strings.EqualFold(p, "default") {
-		return nil
-	}
-	var out []string
-	if p := strings.TrimSpace(os.Getenv("LUMEN_UI_BROWSER")); p != "" {
+	home, _ := os.UserHomeDir()
+	return appBrowserCandidatesFor(runtime.GOOS, home, os.Getenv)
+}
+
+func appBrowserCandidatesFor(goos, home string, getenv func(string) string) []string {
+	if p := strings.TrimSpace(getenv("LUMEN_UI_BROWSER")); p != "" {
+		if strings.EqualFold(p, "default") {
+			return nil
+		}
 		return []string{p}
 	}
-	locations := []string{
-		filepath.Join(os.Getenv("ProgramFiles(x86)"), `Microsoft\Edge\Application\msedge.exe`),
-		filepath.Join(os.Getenv("ProgramFiles"), `Microsoft\Edge\Application\msedge.exe`),
-		filepath.Join(os.Getenv("LOCALAPPDATA"), `Google\Chrome\Application\chrome.exe`),
-		filepath.Join(os.Getenv("ProgramFiles"), `Google\Chrome\Application\chrome.exe`),
-		filepath.Join(os.Getenv("ProgramFiles(x86)"), `Google\Chrome\Application\chrome.exe`),
-	}
-	for _, p := range locations {
-		if p == "" || p == filepath.Join("", "") {
-			continue // 环境变量未设时 filepath.Join 会产出以分隔符开头的路径
+
+	var locations []string
+	switch goos {
+	case "windows":
+		for _, pair := range [][2]string{
+			{getenv("ProgramFiles(x86)"), `Microsoft\Edge\Application\msedge.exe`},
+			{getenv("ProgramFiles"), `Microsoft\Edge\Application\msedge.exe`},
+			{getenv("LOCALAPPDATA"), `Google\Chrome\Application\chrome.exe`},
+			{getenv("ProgramFiles"), `Google\Chrome\Application\chrome.exe`},
+			{getenv("ProgramFiles(x86)"), `Google\Chrome\Application\chrome.exe`},
+		} {
+			if strings.TrimSpace(pair[0]) == "" {
+				continue
+			}
+			locations = append(locations, filepath.Join(pair[0], pair[1]))
 		}
-		out = append(out, p)
+	case "darwin":
+		roots := []string{"/Applications"}
+		if strings.TrimSpace(home) != "" {
+			roots = append(roots, filepath.Join(home, "Applications"))
+		}
+		apps := [][2]string{
+			{"Google Chrome.app", "Google Chrome"},
+			{"Microsoft Edge.app", "Microsoft Edge"},
+			{"Brave Browser.app", "Brave Browser"},
+		}
+		for _, root := range roots {
+			for _, app := range apps {
+				locations = append(locations, filepath.Join(root, app[0], "Contents", "MacOS", app[1]))
+			}
+		}
 	}
-	return out
+	return locations
 }
 
 // openAppWindow 用 Edge/Chrome 的 --app 模式把控制台开成独立窗口（无地址栏、

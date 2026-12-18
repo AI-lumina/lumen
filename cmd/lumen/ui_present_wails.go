@@ -26,7 +26,6 @@ import (
 	_ "embed"
 	"fmt"
 	"os"
-	"path/filepath"
 	"strconv"
 	"strings"
 	"sync"
@@ -151,17 +150,13 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 		return err
 	}
 
-	// WebView2 的用户数据目录显式设到 %LOCALAPPDATA%\lumen\webview2（Wails 的
-	// 缺省是 %APPDATA%\<二进制名>，目录名带 .exe 不好看；magpie 同样显式自设）。
-	app := application.New(application.Options{
+	appOpts := application.Options{
 		Name:        "lumen",
 		Description: "lumen",
 		Icon:        uiTrayIcon,
-		Windows: application.WindowsOptions{
-			WebviewUserDataPath:   filepath.Join(os.Getenv("LOCALAPPDATA"), "lumen", "webview2"),
-			AdditionalBrowserArgs: debugBrowserArgs(),
-		},
-	})
+	}
+	applyPlatformAppOptions(&appOpts)
+	app := application.New(appOpts)
 
 	// 主窗口：默认就是可见的，app.Run 起来即出现；无 X/Y 时 InitialPosition 零值
 	// 就是 WindowCentered（居中）。
@@ -202,6 +197,8 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 		})
 	}
 
+	configurePlatformApp(app, showMain, requestQuit)
+
 	menu := app.NewMenu()
 	menu.Add("打开主窗口").OnClick(func(*application.Context) { showMain() })
 	menu.Add("退出").OnClick(func(*application.Context) { requestQuit() })
@@ -210,7 +207,7 @@ func presentUI(ctx context.Context, opts uiconsole.Opts, browser, _ bool) error 
 	tray.SetIcon(uiTrayIcon)
 	tray.SetTooltip("lumen")
 	tray.SetMenu(menu)
-	tray.OnClick(func() { showMain() })
+	bindPlatformTrayClick(tray, showMain)
 	uiMu.Lock()
 	trayRef = tray
 	uiMu.Unlock()
