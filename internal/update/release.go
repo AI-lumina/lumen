@@ -102,6 +102,9 @@ func assetCandidates(tag, goos, goarch string) []string {
 		}
 		add("lumen-windows-amd64.exe")
 	}
+	if goos == "darwin" && tag != "" {
+		add("lumen-" + tag + "-darwin-universal.zip")
+	}
 	if tag != "" {
 		add(fmt.Sprintf("lumen-%s-%s-%s.zip", tag, goos, goarch))
 	}

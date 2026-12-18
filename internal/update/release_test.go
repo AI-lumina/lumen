@@ -946,3 +946,33 @@ func TestLatestRedactsProxyCredentials(t *testing.T) {
 		}
 	})
 }
+
+func TestSelectAssetDarwinUniversalPreferred(t *testing.T) {
+	hash := strings.Repeat("b", 64)
+	rel := &Release{
+		Version: "0.4.0",
+		Tag:     "v0.4.0",
+		Assets: map[string]Asset{
+			"lumen-v0.4.0-darwin-universal.zip": {URL: "https://example.com/u.zip", SHA256: hash},
+			"lumen-v0.4.0-darwin-arm64.zip":     {URL: "https://example.com/arm64.zip", SHA256: hash},
+			"lumen-v0.4.0-darwin-amd64.zip":     {URL: "https://example.com/amd64.zip", SHA256: hash},
+		},
+	}
+
+	for _, arch := range []string{"arm64", "amd64"} {
+		a, ok := rel.SelectAsset("darwin", arch)
+		if !ok {
+			t.Fatalf("SelectAsset(darwin, %s) not found", arch)
+		}
+		if a.Name != "lumen-v0.4.0-darwin-universal.zip" {
+			t.Fatalf("SelectAsset(darwin, %s) = %q, want universal zip", arch, a.Name)
+		}
+	}
+
+	// 无 universal 资产时自动回退到单架构 zip
+	delete(rel.Assets, "lumen-v0.4.0-darwin-universal.zip")
+	a, ok := rel.SelectAsset("darwin", "arm64")
+	if !ok || a.Name != "lumen-v0.4.0-darwin-arm64.zip" {
+		t.Fatalf("fallback arm64 got (%+v, %v)", a, ok)
+	}
+}

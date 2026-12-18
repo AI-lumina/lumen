@@ -73,11 +73,16 @@ func StageBinaryFor(ctx context.Context, rel *Release, exe, goos, goarch string)
 	if !ok {
 		return "", fmt.Errorf("版本 %s 未提供适用于 %s/%s 的安装包", rel.Version, goos, goarch)
 	}
+	isZip := strings.HasSuffix(strings.ToLower(asset.Name), ".zip")
+	if isZip && goos == "darwin" {
+		if bundleRoot, relExe, ok := AppBundleRoot(exe); ok {
+			return stageAppBundleFor(ctx, asset, bundleRoot, relExe)
+		}
+	}
 	stagePath, err := binaryStagePath(exe)
 	if err != nil {
 		return "", err
 	}
-	isZip := strings.HasSuffix(strings.ToLower(asset.Name), ".zip")
 	if !isZip {
 		if err := downloadFile(ctx, asset, stagePath); err != nil {
 			_ = os.Remove(stagePath)
@@ -203,10 +208,13 @@ func dropEmptyStage(staged string) {
 	}
 }
 
-// RemoveOld 清理上次更新遗留的 .old / .old-* 及 .blocked / .blocked-* 文件。
+// RemoveOld 清理上次更新遗留的 .old / .old-* 及 .blocked / .blocked-* 文件（及 macOS .app 旧包目录）。
 func RemoveOld(exe string) {
 	if strings.TrimSpace(exe) == "" {
 		return
+	}
+	if bundleRoot, _, ok := AppBundleRoot(exe); ok {
+		removeOldBundle(bundleRoot)
 	}
 	dir := filepath.Dir(exe)
 	base := filepath.Base(exe)
@@ -235,6 +243,9 @@ func RemoveOld(exe string) {
 func RemoveStaleStage(exe string) {
 	if strings.TrimSpace(exe) == "" {
 		return
+	}
+	if bundleRoot, relExe, ok := AppBundleRoot(exe); ok {
+		removeStaleBundleStage(bundleRoot, exe, relExe)
 	}
 	dirs := []string{filepath.Join(filepath.Dir(exe), besideStageDir)}
 	if d := cacheStageFor(exe); d != "" {

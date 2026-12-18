@@ -321,9 +321,17 @@ func runUpdate(flags updateFlags) error {
 		}
 	}
 
-	if runtime.GOOS == "windows" {
+	switch runtime.GOOS {
+	case "windows":
 		if localAppData := os.Getenv("LOCALAPPDATA"); localAppData != "" {
 			installed := filepath.Join(localAppData, "Programs", "lumen", "lumen.exe")
+			if _, err := os.Stat(installed); err == nil && !samePath(exe, installed) {
+				fmt.Printf("提示：检测到另一份安装副本 %s，如需同步更新请运行该路径的 lumen update 或重新执行 lumen install。\n", installed)
+			}
+		}
+	case "darwin":
+		if home, herr := os.UserHomeDir(); herr == nil && home != "" {
+			installed := filepath.Join(home, "Applications", "Lumen.app", "Contents", "MacOS", "lumen")
 			if _, err := os.Stat(installed); err == nil && !samePath(exe, installed) {
 				fmt.Printf("提示：检测到另一份安装副本 %s，如需同步更新请运行该路径的 lumen update 或重新执行 lumen install。\n", installed)
 			}

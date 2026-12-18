@@ -75,11 +75,15 @@ func InstallBinaryAside(staged, exe string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("待安装的新版本文件不可用：%w", err)
 	}
-	if fi.IsDir() || fi.Size() <= 0 {
-		if !fi.IsDir() {
-			_ = os.Remove(staged)
-			dropEmptyStage(staged)
+	if fi.IsDir() {
+		if bundleRoot, relExe, ok := AppBundleRoot(exe); ok {
+			return installAppBundleAside(staged, bundleRoot, relExe)
 		}
+		return "", errors.New("待安装的新版本文件为空或无效，已取消替换")
+	}
+	if fi.Size() <= 0 {
+		_ = os.Remove(staged)
+		dropEmptyStage(staged)
 		return "", errors.New("待安装的新版本文件为空或无效，已取消替换")
 	}
 
@@ -316,6 +320,11 @@ func markerWritten(path string) bool {
 }
 
 func putBack(exe, old string) error {
+	if fi, err := os.Stat(old); err == nil && fi.IsDir() {
+		if bundleRoot, _, ok := AppBundleRoot(exe); ok {
+			return putBackAppBundle(bundleRoot, old)
+		}
+	}
 	var err error
 	for i := 0; ; i++ {
 		if err = removeFile(exe); err == nil || os.IsNotExist(err) {
