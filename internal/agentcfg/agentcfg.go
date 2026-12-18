@@ -79,7 +79,7 @@ func (c *Config) Fill() error {
 			continue
 		}
 		if a.HomeEnv != "" {
-			if v := os.Getenv(a.HomeEnv); v != "" {
+			if v := strings.TrimSpace(os.Getenv(a.HomeEnv)); v != "" {
 				c.Homes[a.ID] = v
 				continue
 			}
@@ -227,7 +227,7 @@ func (c Config) homeOf(agent string) string {
 		return ""
 	}
 	if spec.HomeEnv != "" {
-		if v := os.Getenv(spec.HomeEnv); v != "" {
+		if v := strings.TrimSpace(os.Getenv(spec.HomeEnv)); v != "" {
 			return v
 		}
 	}

@@ -63,6 +63,16 @@ func cmdInstall(_ []string) error {
 		fmt.Println("已安装到：", target)
 	}
 
+	// 同步刷新已装 lumen MCP 的客户端命令路径指向稳定路径，避免原下载包删除后路径失效。
+	if refreshed, failed := refreshInstalledMCPPaths(target); len(refreshed) > 0 || len(failed) > 0 {
+		if len(refreshed) > 0 {
+			fmt.Printf("已将 %s 的 lumen MCP 路径更新为稳定路径：%s\n", strings.Join(refreshed, "、"), target)
+		}
+		if len(failed) > 0 {
+			fmt.Fprintf(os.Stderr, "提示：以下客户端的 lumen MCP 路径未能自动更新（可手动重跑 lumen mcp install）：%s\n", strings.Join(failed, "；"))
+		}
+	}
+
 	// 2) HKCU Run 自启动（/f 幂等覆盖）
 	runData := fmt.Sprintf(`"%s" watch --quiet --detach`, target) // --detach：登录拉起不弹控制台窗口
 	if out, err := exec.Command("reg", "add", runKeyPath, "/v", runValueName,

@@ -1,6 +1,7 @@
 package agentcfg
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -32,6 +33,10 @@ func readClaudeMCP(path string) ([]share.MCPSpec, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isBlankJSON(data) {
+		return []share.MCPSpec{}, nil
+	}
+	data = bytes.TrimPrefix(data, utf8BOM)
 	var top struct {
 		MCPServers map[string]claudeMCP `json:"mcpServers"`
 	}

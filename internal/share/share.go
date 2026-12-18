@@ -110,6 +110,9 @@ type MCPSpec struct {
 	Env       map[string]string `json:"env,omitempty"`
 	URL       string            `json:"url,omitempty"`
 	Headers   map[string]string `json:"headers,omitempty"`
+	// Disabled 仅反映本机配置里的禁用状态（enabled=false / disabled=true），不参与
+	// wire 传输与 Canonical / ContentSHA 计算。
+	Disabled bool `json:"-"`
 }
 
 // Canonical 返回定义的规范化 JSON：map 的键排序，空字段省略，不转义 HTML 字符。

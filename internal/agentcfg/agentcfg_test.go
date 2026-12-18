@@ -119,3 +119,30 @@ func TestReadMCPEdgeCases(t *testing.T) {
 		t.Error("config.toml 坏了应当报错")
 	}
 }
+
+func TestCodexHomeEnvOverride(t *testing.T) {
+	home, _ := setUpHome(t)
+	customCodex := filepath.Join(home, "custom-codex-home")
+	mkdir(t, customCodex)
+	t.Setenv("CODEX_HOME", "  "+customCodex+"  ")
+
+	var cfg Config
+	if err := cfg.Fill(); err != nil {
+		t.Fatal(err)
+	}
+	if !samePath(cfg.Home("codex"), customCodex) {
+		t.Fatalf("codex home = %q, want %q", cfg.Home("codex"), customCodex)
+	}
+	if !samePath(cfg.CodexDir, customCodex) {
+		t.Fatalf("CodexDir = %q, want %q", cfg.CodexDir, customCodex)
+	}
+	paths := cfg.MCMPaths("codex")
+	wantPath := filepath.Join(customCodex, "config.toml")
+	if len(paths) != 1 || !samePath(paths[0], wantPath) {
+		t.Fatalf("MCMPaths(codex) = %v, want %q", paths, wantPath)
+	}
+	detected := cfg.Detected()
+	if len(detected) != 1 || detected[0] != "codex" {
+		t.Fatalf("Detected = %v, want [codex]", detected)
+	}
+}

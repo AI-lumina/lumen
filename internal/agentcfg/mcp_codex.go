@@ -13,7 +13,7 @@ import (
 )
 
 // codexMCP 是 config.toml 里 [mcp_servers.<name>] 的一个条目。Codex 专有的字段
-// （cwd、enabled、各类超时与工具开关）不读。
+// （cwd、各类超时与工具开关）不读；enabled/disabled 用于状态检测识别禁用项。
 type codexMCP struct {
 	Command           string            `toml:"command"`
 	Args              []string          `toml:"args"`
@@ -23,6 +23,8 @@ type codexMCP struct {
 	BearerTokenEnvVar string            `toml:"bearer_token_env_var"`
 	HTTPHeaders       map[string]string `toml:"http_headers"`
 	EnvHTTPHeaders    map[string]string `toml:"env_http_headers"`
+	Enabled           *bool             `toml:"enabled"`
+	Disabled          *bool             `toml:"disabled"`
 }
 
 // readCodexMCP 读取 ~/.codex/config.toml 的 [mcp_servers.*]（设计文档 §3.2）。
@@ -48,11 +50,12 @@ func readCodexMCP(path string) ([]share.MCPSpec, error) {
 	for _, name := range slices.Sorted(maps.Keys(cfg.MCPServers)) {
 		m := cfg.MCPServers[name]
 		spec := share.MCPSpec{
-			Name:    name,
-			Args:    slices.Clone(m.Args),
-			Env:     maps.Clone(m.Env),
-			Headers: maps.Clone(m.HTTPHeaders),
-			URL:     m.URL,
+			Name:     name,
+			Args:     slices.Clone(m.Args),
+			Env:      maps.Clone(m.Env),
+			Headers:  maps.Clone(m.HTTPHeaders),
+			URL:      m.URL,
+			Disabled: (m.Enabled != nil && !*m.Enabled) || (m.Disabled != nil && *m.Disabled),
 		}
 		// 有 url 是 streamable HTTP，有 command 是 stdio；都没有的条目跳过。
 		switch {

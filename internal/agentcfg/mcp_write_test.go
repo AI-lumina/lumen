@@ -222,3 +222,120 @@ func TestClaudeLockBlocksConcurrentWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 }
+
+func TestJSONMCPEmptyAndCorruptedFiles(t *testing.T) {
+	// 0 字节、纯空白、UTF-8 BOM 空文件：读返回空切片、写按 "{}" 初始化、删返回 false 无错。
+	for _, tc := range []struct {
+		name string
+		raw  []byte
+	}{
+		{"zero-bytes", []byte{}},
+		{"whitespace-only", []byte(" \t\r\n ")},
+		{"utf8-bom-empty", []byte{0xEF, 0xBB, 0xBF, '\n'}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			home := t.TempDir()
+			agyDir := filepath.Join(home, ".gemini", "config")
+			if err := os.MkdirAll(agyDir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			cfgPath := filepath.Join(agyDir, "mcp_config.json")
+			if err := os.WriteFile(cfgPath, tc.raw, 0o644); err != nil {
+				t.Fatal(err)
+			}
+			c := Config{UserHome: home}
+			if err := c.Fill(); err != nil {
+				t.Fatal(err)
+			}
+			entries, err := c.ReadMCP("agy")
+			if err != nil || len(entries) != 0 {
+				t.Fatalf("ReadMCP 空文件 = (%v, %v), want ([], nil)", entries, err)
+			}
+			changed, err := DeleteMCP(c, "agy", "lumen", "")
+			if err != nil || changed {
+				t.Fatalf("DeleteMCP 空文件 = (%v, %v), want (false, nil)", changed, err)
+			}
+			spec := share.MCPSpec{Name: "lumen", Transport: share.TransportStdio, Command: "C:\\bin\\lumen.exe", Args: []string{"mcp"}}
+			if err := WriteMCP(c, "agy", "lumen", spec, ""); err != nil {
+				t.Fatalf("WriteMCP 空文件失败：%v", err)
+			}
+			got, err := c.ReadMCP("agy")
+			if err != nil || len(got) != 1 || got[0].Command != spec.Command {
+				t.Fatalf("写后读回不对：(%+v, %v)", got, err)
+			}
+		})
+	}
+
+	// 残缺 JSON：读写均报错且保留原文件不动。
+	home := t.TempDir()
+	agyDir := filepath.Join(home, ".gemini", "config")
+	if err := os.MkdirAll(agyDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfgPath := filepath.Join(agyDir, "mcp_config.json")
+	broken := `{"mcpServers": {`
+	if err := os.WriteFile(cfgPath, []byte(broken), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	c := Config{UserHome: home}
+	if err := c.Fill(); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := c.ReadMCP("agy"); err == nil {
+		t.Fatal("残缺 JSON 的 ReadMCP 必须报错")
+	}
+	spec := share.MCPSpec{Name: "lumen", Transport: share.TransportStdio, Command: "C:\\bin\\lumen.exe", Args: []string{"mcp"}}
+	if err := WriteMCP(c, "agy", "lumen", spec, ""); err == nil {
+		t.Fatal("残缺 JSON 的 WriteMCP 必须报错")
+	}
+	after, _ := os.ReadFile(cfgPath)
+	if string(after) != broken {
+		t.Fatalf("残缺文件被破坏：%q", after)
+	}
+}
+
+func TestReadMCPDisabledFlags(t *testing.T) {
+	home := t.TempDir()
+	c := Config{UserHome: home}
+	if err := c.Fill(); err != nil {
+		t.Fatal(err)
+	}
+	// Codex enabled = false
+	if err := os.MkdirAll(c.Home("codex"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.Home("codex"), "config.toml"), []byte(`
+[mcp_servers.lumen]
+command = "C:\\bin\\lumen.exe"
+args = ["mcp"]
+enabled = false
+`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	codexEntries, err := c.ReadMCP("codex")
+	if err != nil || len(codexEntries) != 1 || !codexEntries[0].Disabled {
+		t.Fatalf("codex enabled=false 未识别：(%+v, %v)", codexEntries, err)
+	}
+	// Disabled 不影响 ContentSHA
+	active := codexEntries[0]
+	active.Disabled = false
+	if codexEntries[0].ContentSHA() != active.ContentSHA() {
+		t.Fatalf("Disabled 不应影响 ContentSHA：%s vs %s", codexEntries[0].ContentSHA(), active.ContentSHA())
+	}
+
+	// Antigravity disabled = true
+	if err := os.MkdirAll(c.Home("agy"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(c.Home("agy"), "mcp_config.json"), []byte(`{
+  "mcpServers": {
+    "lumen": {"command": "C:\\bin\\lumen.exe", "args": ["mcp"], "disabled": true}
+  }
+}`), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	agyEntries, err := c.ReadMCP("agy")
+	if err != nil || len(agyEntries) != 1 || !agyEntries[0].Disabled {
+		t.Fatalf("agy disabled=true 未识别：(%+v, %v)", agyEntries, err)
+	}
+}

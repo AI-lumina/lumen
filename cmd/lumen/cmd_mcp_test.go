@@ -7,35 +7,51 @@ package main
 import (
 	"bytes"
 	"encoding/json"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"lumen/internal/agentcfg"
+	"lumen/internal/configedit"
 	"lumen/internal/share"
 )
 
 // mcpTestOpts 造一个隔离的注入面：home 里有 .claude 与 .codex 目录（探测按
-// 目录存在判定），ExePath 是伪路径，输出进 buffer。
+// 目录存在判定），ExePath 是存在的占位文件，输出进 buffer，握手探测默认成功。
 func mcpTestOpts(t *testing.T) (mcpInstallOpts, string, *bytes.Buffer) {
 	t.Helper()
 	home := t.TempDir()
+	for _, a := range agentcfg.Agents {
+		if a.HomeEnv != "" {
+			t.Setenv(a.HomeEnv, "")
+		}
+	}
 	for _, d := range []string{".claude", ".codex"} {
 		if err := os.MkdirAll(filepath.Join(home, d), 0o755); err != nil {
 			t.Fatal(err)
 		}
 	}
+	exePath := filepath.Join(home, "bin", "lumen.exe")
+	if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(exePath, []byte("fake-lumen"), 0o755); err != nil {
+		t.Fatal(err)
+	}
 	cfg := agentcfg.Config{
+		UserHome:   home,
 		ClaudeDir:  filepath.Join(home, ".claude"),
 		ClaudeJSON: filepath.Join(home, ".claude.json"),
 		CodexDir:   filepath.Join(home, ".codex"),
 	}
 	var buf bytes.Buffer
 	return mcpInstallOpts{
-		Config:  cfg,
-		ExePath: filepath.Join(home, "bin", "lumen.exe"),
-		Stdout:  &buf,
+		Config:   cfg,
+		ExePath:  exePath,
+		Stdout:   &buf,
+		ProbeMCP: func(string, []string) error { return nil },
 	}, home, &buf
 }
 
@@ -125,7 +141,7 @@ func TestMCPInstallWritesBoth(t *testing.T) {
 	}
 }
 
-func TestMCPInstallForeignConflictZeroWrite(t *testing.T) {
+func TestMCPInstallForeignConflictIsolated(t *testing.T) {
 	opts, home, _ := mcpTestOpts(t)
 	// 预置：claude 里有一个外来的 lumen 条目（命令名不是 lumen 的形式）。
 	claudeJSON := filepath.Join(home, ".claude.json")
@@ -134,20 +150,20 @@ func TestMCPInstallForeignConflictZeroWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := runMCPInstall(nil, opts); err == nil {
-		t.Fatal("外来同名条目应拒绝")
+		t.Fatal("外来同名条目应返回错误提示")
 	} else if !strings.Contains(err.Error(), "拒绝") || !strings.Contains(err.Error(), "claude") {
 		t.Fatalf("冲突信息不对：%v", err)
 	}
-	// 两份配置都没动：claude 逐字节原样，codex 没有生成 lumen 条目。
+	// 错误隔离：冲突的 claude.json 逐字节原样不动，而正常的 codex 照常安装成功。
 	raw, err := os.ReadFile(claudeJSON)
 	if err != nil || string(raw) != foreign {
 		t.Fatalf("claude.json 被改动：%s, %v", raw, err)
 	}
-	if toml := readCodexConfig(t, home); strings.Contains(toml, "lumen") {
-		t.Fatalf("codex 配置不应被写：\n%s", toml)
+	if toml := readCodexConfig(t, home); !strings.Contains(toml, "[mcp_servers.lumen]") {
+		t.Fatalf("正常的 codex 应被成功写入，不受 claude 冲突连坐：\n%s", toml)
 	}
 
-	// codex 侧的冲突同样拒绝（表头变体：带注释）。
+	// codex 侧的冲突同样只跳过 codex，不改其原文件，而 claude 照常写入。
 	opts2, home2, _ := mcpTestOpts(t)
 	codex := filepath.Join(home2, ".codex", "config.toml")
 	foreignTOML := "[mcp_servers.lumen] # my own\ncommand = \"/usr/bin/lumen\"\nargs = [\"serve\"]\n"
@@ -155,10 +171,14 @@ func TestMCPInstallForeignConflictZeroWrite(t *testing.T) {
 		t.Fatal(err)
 	}
 	if err := runMCPInstall(nil, opts2); err == nil {
-		t.Fatal("codex 外来条目应拒绝")
+		t.Fatal("codex 外来条目应返回错误提示")
 	}
 	if got := readCodexConfig(t, home2); got != foreignTOML {
 		t.Fatalf("config.toml 被改动：\n%s", got)
+	}
+	top := readClaudeJSON(t, home2)
+	if servers, _ := top["mcpServers"].(map[string]any); servers["lumen"] == nil {
+		t.Fatalf("正常的 claude 应已成功写入：%v", top)
 	}
 }
 
@@ -327,4 +347,161 @@ func TestMCPInstallNoAgents(t *testing.T) {
 	if err == nil || !strings.Contains(err.Error(), "--print") {
 		t.Fatalf("没有 agent 时应提示 --print：%v", err)
 	}
+}
+
+func TestMCPInstallAgyEmptyAndBrokenIsolation(t *testing.T) {
+	// 场景 1：agy 的 mcp_config.json 是 0 字节空文件 → 兼容按 {} 处理，agy 与 codex 均成功（无错）。
+	t.Run("agy-empty-file-succeeds", func(t *testing.T) {
+		opts, home, _ := mcpTestOpts(t)
+		agyDir := filepath.Join(home, ".gemini", "config")
+		if err := os.MkdirAll(agyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		agyCfg := filepath.Join(agyDir, "mcp_config.json")
+		if err := os.WriteFile(agyCfg, []byte{}, 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runMCPInstall(nil, opts); err != nil {
+			t.Fatalf("空 agy 配置应兼容成功，got err: %v", err)
+		}
+		if toml := readCodexConfig(t, home); !strings.Contains(toml, "[mcp_servers.lumen]") {
+			t.Fatalf("codex 未写入：\n%s", toml)
+		}
+		entries, err := opts.Config.ReadMCP("agy")
+		if err != nil || len(entries) != 1 || entries[0].Name != "lumen" {
+			t.Fatalf("agy 未写入：(%+v, %v)", entries, err)
+		}
+	})
+
+	// 场景 2：agy 的 mcp_config.json 是残缺 JSON → 保留 agy 原文件并报告 agy 失败，
+	// 但 codex / claude 照常成功写入。
+	t.Run("agy-broken-json-does-not-block-codex", func(t *testing.T) {
+		opts, home, out := mcpTestOpts(t)
+		agyDir := filepath.Join(home, ".gemini", "config")
+		if err := os.MkdirAll(agyDir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		agyCfg := filepath.Join(agyDir, "mcp_config.json")
+		broken := `{"mcpServers": {`
+		if err := os.WriteFile(agyCfg, []byte(broken), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		err := runMCPInstall(nil, opts)
+		if err == nil || !strings.Contains(err.Error(), "agy") {
+			t.Fatalf("应返回 agy 失败错误，got: %v", err)
+		}
+		// agy 原损坏文件逐字节保留
+		after, _ := os.ReadFile(agyCfg)
+		if string(after) != broken {
+			t.Fatalf("损坏的 agy 文件被修改：%q", after)
+		}
+		// codex 与 claude 照常成功
+		if toml := readCodexConfig(t, home); !strings.Contains(toml, "[mcp_servers.lumen]") {
+			t.Fatalf("codex 未写入：\n%s", toml)
+		}
+		if !strings.Contains(out.String(), "codex") || !strings.Contains(out.String(), "未写入") {
+			t.Fatalf("汇总输出缺少成功/跳过信息：\n%s", out.String())
+		}
+	})
+}
+
+func TestMCPStatusTruthfulness(t *testing.T) {
+	// 1. 路径失效（exe 被删）
+	t.Run("missing-executable", func(t *testing.T) {
+		opts, _, out := mcpTestOpts(t)
+		if err := runMCPInstall(nil, opts); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Remove(opts.ExePath); err != nil {
+			t.Fatal(err)
+		}
+		out.Reset()
+		if err := runMCPStatus(opts); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "路径失效") {
+			t.Fatalf("exe 不存在时应显示路径失效：\n%s", out.String())
+		}
+		if strings.Contains(out.String(), "已安装（命令") {
+			t.Fatalf("exe 不存在时不该误报已安装：\n%s", out.String())
+		}
+	})
+
+	// 2. enabled = false（已禁用）
+	t.Run("disabled-in-codex", func(t *testing.T) {
+		opts, home, out := mcpTestOpts(t)
+		codexTOML := filepath.Join(home, ".codex", "config.toml")
+		content := "[mcp_servers.lumen]\ncommand = " + configedit.TOMLQuoteString(opts.ExePath) + "\nargs = [\"mcp\"]\nenabled = false\n"
+		if err := os.WriteFile(codexTOML, []byte(content), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := runMCPStatus(opts); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "codex") || !strings.Contains(out.String(), "已禁用") {
+			t.Fatalf("enabled=false 应显示已禁用：\n%s", out.String())
+		}
+	})
+
+	// 3. 握手失败
+	t.Run("handshake-failed", func(t *testing.T) {
+		opts, _, out := mcpTestOpts(t)
+		if err := runMCPInstall(nil, opts); err != nil {
+			t.Fatal(err)
+		}
+		opts.ProbeMCP = func(string, []string) error { return errors.New("boom") }
+		out.Reset()
+		if err := runMCPStatus(opts); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "握手失败") || !strings.Contains(out.String(), "boom") {
+			t.Fatalf("握手失败时应提示原因：\n%s", out.String())
+		}
+	})
+
+	// 4. 自定义 CODEX_HOME
+	t.Run("custom-codex-home", func(t *testing.T) {
+		home := t.TempDir()
+		for _, a := range agentcfg.Agents {
+			if a.HomeEnv != "" {
+				t.Setenv(a.HomeEnv, "")
+			}
+		}
+		customCodex := filepath.Join(home, "alt-codex")
+		if err := os.MkdirAll(customCodex, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		t.Setenv("CODEX_HOME", customCodex)
+		exePath := filepath.Join(home, "bin", "lumen.exe")
+		if err := os.MkdirAll(filepath.Dir(exePath), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(exePath, []byte("fake"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := agentcfg.Config{UserHome: home}
+		if err := cfg.Fill(); err != nil {
+			t.Fatal(err)
+		}
+		var out bytes.Buffer
+		opts := mcpInstallOpts{
+			Config:   cfg,
+			ExePath:  exePath,
+			Stdout:   &out,
+			ProbeMCP: func(string, []string) error { return nil },
+		}
+		if err := runMCPInstall(nil, opts); err != nil {
+			t.Fatalf("install with CODEX_HOME failed: %v", err)
+		}
+		if _, err := os.Stat(filepath.Join(customCodex, "config.toml")); err != nil {
+			t.Fatalf("未写入 CODEX_HOME/config.toml：%v", err)
+		}
+		out.Reset()
+		if err := runMCPStatus(opts); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(out.String(), "codex") || !strings.Contains(out.String(), "已安装") {
+			t.Fatalf("status 未识别 CODEX_HOME：\n%s", out.String())
+		}
+	})
 }

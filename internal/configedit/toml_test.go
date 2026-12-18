@@ -297,3 +297,44 @@ func TestTOMLRefusesWhenScanAmbiguous(t *testing.T) {
 		t.Fatal("want refusal on ambiguous delete")
 	}
 }
+
+func TestTOMLSingleQuotedTableKeys(t *testing.T) {
+	// Windows Codex 真实 config.toml 会在 [mcp_servers.lumen] 后追加单引号路径表头，
+	// 更新或删除 [mcp_servers.lumen] 绝不能吞掉后续表。
+	raw := `[mcp_servers.lumen]
+command = "C:\\old\\lumen.exe"
+args = ["mcp"]
+
+[projects.'C:\Users\2026\demo']
+trust_level = "trusted"
+
+[hooks.state.'C:\Users\2026\.codex\hooks.json:stop:0:0']
+trusted_hash = "sha256:abc"
+`
+	lines := []string{
+		`[mcp_servers.lumen]`,
+		`command = "C:\\new\\lumen.exe"`,
+		`args = ["mcp"]`,
+	}
+	out, err := SetTOMLTable([]byte(raw), []string{"mcp_servers", "lumen"}, lines)
+	if err != nil {
+		t.Fatalf("SetTOMLTable: %v", err)
+	}
+	s := string(out)
+	if !strings.Contains(s, `[projects.'C:\Users\2026\demo']`) ||
+		!strings.Contains(s, `[hooks.state.'C:\Users\2026\.codex\hooks.json:stop:0:0']`) ||
+		!strings.Contains(s, `C:\\new\\lumen.exe`) ||
+		strings.Contains(s, `C:\\old\\lumen.exe`) {
+		t.Fatalf("单引号后续表被破坏或旧值残留：\n%s", s)
+	}
+
+	// 单引号目标表头也能识别并替换，不会造成重复表名。
+	rawSingle := "[mcp_servers.'lumen']\ncommand = \"old\"\n\n[projects.'C:\\a\\b']\ntrust_level = \"trusted\"\n"
+	out2, err := SetTOMLTable([]byte(rawSingle), []string{"mcp_servers", "lumen"}, lines)
+	if err != nil {
+		t.Fatalf("单引号目标表替换失败：%v", err)
+	}
+	if !strings.Contains(string(out2), `[projects.'C:\a\b']`) || strings.Contains(string(out2), `"old"`) {
+		t.Fatalf("单引号目标表替换结果不对：\n%s", out2)
+	}
+}

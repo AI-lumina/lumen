@@ -210,7 +210,7 @@ var Agents = []AgentSpec{
 	},
 	{
 		ID: "codex", Name: "Codex",
-		HomeRel: ".codex",
+		HomeEnv: "CODEX_HOME", HomeRel: ".codex",
 		Skills: SkillsSpec{
 			Own:      []string{"skills"},
 			Shared:   []string{"~/.agents/skills"},
@@ -222,7 +222,7 @@ var Agents = []AgentSpec{
 			Evidence: EvidenceVerified,
 		},
 		Transports: []string{share.TransportStdio, share.TransportHTTP},
-		Note:       "保持现状：不读 CODEX_HOME；无 sse",
+		Note:       "认 CODEX_HOME；无 sse",
 	},
 	{
 		ID: "codex-internal", Name: "Codex (internal build)",

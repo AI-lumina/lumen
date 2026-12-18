@@ -53,14 +53,20 @@ func tomlHeaderKey(line string) ([]string, bool) {
 }
 
 // matchTOMLCloser 从 s[open:] 找与行首括号配对的闭括号，返回闭括号之后的
-// 下标；找不到返回 -1。引号段（基本字符串，转义感知，沿用 scanBasicString）
-// 整体跳过，引号里的 ] 或 ]] 不参与配对。
+// 下标；找不到返回 -1。引号段（双引号基本字符串与单引号字面量字符串）整体跳过，
+// 引号里的 ] 或 ]] 不参与配对。
 func matchTOMLCloser(s string, open int, array bool) int {
 	i := open
 	for i < len(s) {
 		switch c := s[i]; {
 		case c == '"':
 			end, err := scanBasicString(s, i)
+			if err != nil {
+				return -1
+			}
+			i = end
+		case c == '\'':
+			end, err := scanLiteralString(s, i)
 			if err != nil {
 				return -1
 			}
@@ -76,7 +82,7 @@ func matchTOMLCloser(s string, open int, array bool) int {
 	return -1
 }
 
-// splitTOMLKey 把表头点分键切成段：裸键 [A-Za-z0-9_-]+ 或基本字符串 "…"。
+// splitTOMLKey 把表头点分键切成段：裸键 [A-Za-z0-9_-]+、基本字符串 "…" 或字面量字符串 '…'。
 func splitTOMLKey(s string) ([]string, error) {
 	var parts []string
 	i := 0
@@ -96,6 +102,13 @@ func splitTOMLKey(s string) ([]string, error) {
 			}
 			parts = append(parts, unq)
 			i = skipTOMLWS(s, end)
+		} else if s[i] == '\'' {
+			end, err := scanLiteralString(s, i)
+			if err != nil {
+				return nil, err
+			}
+			parts = append(parts, s[i+1:end-1])
+			i = skipTOMLWS(s, end)
 		} else {
 			j := i
 			for j < len(s) && isBareChar(s[j]) {
@@ -105,7 +118,7 @@ func splitTOMLKey(s string) ([]string, error) {
 				return nil, fmt.Errorf("toml: 键里有意外字符 %q", s[i])
 			}
 			parts = append(parts, s[i:j])
-			i = j
+			i = skipTOMLWS(s, j)
 		}
 		if i >= len(s) {
 			return parts, nil
@@ -139,6 +152,17 @@ func scanBasicString(s string, start int) (int, error) {
 		}
 	}
 	return 0, fmt.Errorf("toml: 字符串未闭合")
+}
+
+// scanLiteralString 返回从 start（指向开单引号）的 TOML 字面量字符串结束位置（闭单引号之后）。
+// TOML 字面量字符串不做反斜杠转义（Windows 路径常见，如 [projects.'C:\Users\foo']）。
+func scanLiteralString(s string, start int) (int, error) {
+	for i := start + 1; i < len(s); i++ {
+		if s[i] == '\'' {
+			return i + 1, nil
+		}
+	}
+	return 0, fmt.Errorf("toml: 字面量字符串未闭合")
 }
 
 func unquoteBasic(s string) (string, error) {

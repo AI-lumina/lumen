@@ -1,6 +1,7 @@
 package agentcfg
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -12,6 +13,14 @@ import (
 	"lumen/internal/configedit"
 	"lumen/internal/share"
 )
+
+var utf8BOM = []byte{0xEF, 0xBB, 0xBF}
+
+// isBlankJSON 报告字节切片（去掉可选 UTF-8 BOM 后）是否为空或仅含空白字符。
+// 空配置文件按空对象 "{}" 处理；非空但语法损坏的文件仍由上层报错并原样保留。
+func isBlankJSON(raw []byte) bool {
+	return len(bytes.TrimSpace(bytes.TrimPrefix(raw, utf8BOM))) == 0
+}
 
 // MCP 的格式族渲染与读回（计划 §3）。13 个族共用一套 JSON/YAML/TOML 机制：
 // 族内差异用 AgentSpec.MCP 的开关表达，不给 25 家各写一份。
@@ -132,13 +141,18 @@ func writeJSONMCP(path string, ms MCPSpec, agent, name string, spec share.MCPSpe
 	if err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
-	if errors.Is(err, os.ErrNotExist) {
+	if errors.Is(err, os.ErrNotExist) || isBlankJSON(raw) {
 		raw = []byte("{}")
+	} else {
+		raw = bytes.TrimPrefix(raw, utf8BOM)
 	}
 	if ms.JSONC || ms.JSON5 {
 		raw, err = configedit.SanitizeJSONC(raw)
 		if err != nil {
 			return fmt.Errorf("%s：%w", filepath.Base(path), err)
+		}
+		if isBlankJSON(raw) {
+			raw = []byte("{}")
 		}
 	}
 	entry, err := renderMCPEntry(ms.Format, spec)
@@ -164,10 +178,17 @@ func deleteJSONMCP(path string, ms MCPSpec, agent, name string, backupDir string
 	if err != nil {
 		return false, err
 	}
+	if isBlankJSON(raw) {
+		return false, nil
+	}
+	raw = bytes.TrimPrefix(raw, utf8BOM)
 	if ms.JSONC || ms.JSON5 {
 		raw, err = configedit.SanitizeJSONC(raw)
 		if err != nil {
 			return false, fmt.Errorf("%s：%w", filepath.Base(path), err)
+		}
+		if isBlankJSON(raw) {
+			return false, nil
 		}
 	}
 	out, changed, err := configedit.DelJSONMemberAt(raw, mcpKey(ms), name)
@@ -185,10 +206,17 @@ func readJSONMCP(path string, ms MCPSpec) ([]share.MCPSpec, error) {
 	if err != nil {
 		return nil, err
 	}
+	if isBlankJSON(raw) {
+		return []share.MCPSpec{}, nil
+	}
+	raw = bytes.TrimPrefix(raw, utf8BOM)
 	if ms.JSONC || ms.JSON5 {
 		raw, err = configedit.SanitizeJSONC(raw)
 		if err != nil {
 			return nil, fmt.Errorf("%s：%w", filepath.Base(path), err)
+		}
+		if isBlankJSON(raw) {
+			return []share.MCPSpec{}, nil
 		}
 	}
 	var doc map[string]any
@@ -223,7 +251,10 @@ func navigate(doc map[string]any, path []string) map[string]any {
 }
 
 func parseMCPEntry(format MCPFormat, name string, m map[string]any) share.MCPSpec {
-	p := share.MCPSpec{Name: name}
+	p := share.MCPSpec{
+		Name:     name,
+		Disabled: isDisabledMap(m),
+	}
 	switch format {
 	case MCPOpenCode:
 		switch str(m["type"]) {
@@ -436,7 +467,10 @@ func dshNameOK(name string) bool {
 
 // yamlMCP 把 YAML 块解析出的字段转成中立定义。
 func yamlMCP(name string, fields map[string]any) share.MCPSpec {
-	p := share.MCPSpec{Name: name}
+	p := share.MCPSpec{
+		Name:     name,
+		Disabled: isDisabledMap(fields),
+	}
 	switch str(fields["transport"]) {
 	case "sse":
 		p.Transport = share.TransportSSE
@@ -537,6 +571,10 @@ func parseYAMLBlock(lines []string) map[string]any {
 
 func parseYAMLScalar(s string) any {
 	switch {
+	case s == "true":
+		return true
+	case s == "false":
+		return false
 	case strings.HasPrefix(s, `"`):
 		var v string
 		if err := json.Unmarshal([]byte(s), &v); err == nil {
@@ -549,6 +587,17 @@ func parseYAMLScalar(s string) any {
 		}
 	}
 	return s
+}
+
+// isDisabledMap 识别常见禁用写法：disabled=true 或 enabled=false。
+func isDisabledMap(m map[string]any) bool {
+	if b, ok := m["disabled"].(bool); ok && b {
+		return true
+	}
+	if b, ok := m["enabled"].(bool); ok && !b {
+		return true
+	}
+	return false
 }
 
 func str(v any) string {
