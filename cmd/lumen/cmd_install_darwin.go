@@ -13,10 +13,10 @@ import (
 )
 
 // cmdInstall 实现 macOS 下的 lumen install（全程免 sudo，全部幂等）：
-// 1) .app 落位到 ~/Applications/Lumen.app（已在 ~/Applications 或 /Applications 则跳过）并建 ~/.local/bin/lumen 软链；
-//    裸二进制则复制到 ~/.local/bin/lumen
-// 2) 写入用户级 LaunchAgent（~/Library/LaunchAgents/com.lumen.watcher.plist）
-// 3) 通过 launchctl bootout + bootstrap 注册开机自启（RunAtLoad=true, KeepAlive=false）
+//  1. .app 落位到 ~/Applications/Lumen.app（已在 ~/Applications 或 /Applications 则跳过）并建 ~/.local/bin/lumen 软链；
+//     裸二进制则复制到 ~/.local/bin/lumen
+//  2. 写入用户级 LaunchAgent（~/Library/LaunchAgents/com.lumen.watcher.plist）
+//  3. 通过 launchctl bootout + bootstrap 注册开机自启（RunAtLoad=true, KeepAlive=false）
 func cmdInstall(_ []string) error {
 	self, err := os.Executable()
 	if err != nil {
