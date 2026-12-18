@@ -1,7 +1,7 @@
 # lumen 使用指南
 
 > **lumen 是什么**：agent 无关的团队协作底座——**git 管资源，服务端管任务与会话，设备端管落地与采集；agent 是可替换的执行器**。
-> 成员下载 `lumen.exe`，双击打开就是**完整的 lumen 客户端**：登录、项目看板、任务、共享资源、本机状态全在窗口里；后台自动把本机 agent 会话采上来、把团队资源装下去。成员在本机用自己的账号、自己选的 agent（Claude Code / Codex / ZCode / Cursor /……共 25 家）干活；浏览器打开服务端地址是**同一份界面**，只是不再是必经之路。
+> 成员下载 `lumen.exe`（Windows）或 `Lumen.app`（macOS Universal，同时支持 Apple Silicon 与 Intel），双击打开就是**完整的 lumen 客户端**：登录、项目看板、任务、共享资源、本机状态全在窗口里；后台自动把本机 agent 会话采上来、把团队资源装下去。成员在本机用自己的账号、自己选的 agent（Claude Code / Codex / ZCode / Cursor /……共 25 家）干活；浏览器打开服务端地址是**同一份界面**，只是不再是必经之路。
 >
 > 服务端的部署（二进制、Docker、宝塔）见 [DEPLOY.md](DEPLOY.md)；本文只讲**用**，以桌面客户端为主线。
 > 想了解设计取舍与架构，看 `docs/superpowers/` 下的设计文档。
@@ -53,19 +53,27 @@
 | 角色 | 要做什么 |
 |---|---|
 | **管理员**（用 `-seed-admin user:pass` 预置：空库时创建的首个用户自动是 admin；系统没有自助注册） | 部署服务端（见 DEPLOY.md）；在客户端「管理」页里建成员账号、按仓库逐人分配 ACL（权限矩阵）；需要时给成员补仓库可见性（见 §4.9） |
-| **成员** | 拿到服务端地址与账号后：下载 `lumen.exe`（Windows）→ **双击打开，在窗口里登录** → `lumen install`（开机自启，见 §3）。日常就在这个窗口里用（§4） |
+| **成员** | 拿到服务端地址与账号后：Windows 下载 `lumen.exe` / macOS 下载 `lumen-<版本>-darwin-universal.zip` 解压 `Lumen.app` → **双击打开，在窗口里登录** → `lumen install`（开机自启，见 §3）。日常就在这个窗口里用（§4） |
 
 服务端一侧没有本指南之外的步骤；升级会自动执行数据库迁移，无需手工操作。
 
 ## 3. 成员快速开始
 
 ```bash
-# 1) 打开 lumen：双击 lumen.exe，或在终端里敲——窗口里填服务器地址 + 用户名 + 密码登录
+# 1) 打开 lumen：Windows 双击 lumen.exe / macOS 双击 Lumen.app，或在终端里敲——窗口里填服务器地址 + 用户名 + 密码登录
 lumen ui
 
 # 2) 安装为开机自启的守护进程（采集 + 分享循环 + 对账 + hook drain 常驻）
+#    Windows：落位到 %LOCALAPPDATA%\Programs\lumen\lumen.exe 并写 HKCU Run
+#    macOS：  落位到 ~/Applications/Lumen.app、建 ~/.local/bin/lumen 软链并注册 LaunchAgent
 lumen install
 ```
+
+> **macOS 首次打开提示（未公证应用）**：macOS 发行包采用 ad-hoc 签名，首次从浏览器下载解压后可能被系统 Gatekeeper 拦截（提示「无法验证开发者」或「已损坏」）。任选一种方式放行一次即可：
+> 1. **终端一条命令**（推荐）：在解压目录执行 `xattr -dr com.apple.quarantine Lumen.app`，再双击打开；
+> 2. **系统设置放行**：先尝试双击一次，随后打开「系统设置 → 隐私与安全性」，点击底部「仍要打开」。
+>
+> 安装开机自启与命令行工具：`./Lumen.app/Contents/MacOS/lumen install`（会自动装入 `~/Applications/Lumen.app` 并在 `~/.local/bin/lumen` 建软链，无需 `sudo`）。
 
 在窗口里登录**等于 `lumen login`**：这台设备就算登录好了，后台采集直接可用，不需要再去终端走设备码流程。只有命令行环境（或在窗口里登录不了）时才用后者：
 
@@ -471,7 +479,7 @@ MCP 的分发只走两条路：团队仓库对账（§6 的 `mcp/*.yaml`）与 `
 }
 ```
 
-查找顺序：环境变量 `LUMEN_DEFAULT_HOST` → 设备配置目录（`LUMEN_CONFIG_DIR` 或 `%APPDATA%\lumen`）下的 `defaults.json` → 安装目录里 `lumen.exe` 旁边的 `defaults.json` → 没有就留空手填。发行包自带一份（本地包是本机、服务器包是团队地址）；`lumen install` 会把源目录旁的这份拷到安装目录，**目标已存在则不覆盖**（设备上改过的配置优先）。
+查找顺序：环境变量 `LUMEN_DEFAULT_HOST` → 设备配置目录（`LUMEN_CONFIG_DIR` 或 Windows `%APPDATA%\lumen` / macOS `~/Library/Application Support/lumen`）下的 `defaults.json` → 可执行文件旁边的 `defaults.json` →（macOS `.app` 形态）`Lumen.app` 同级 `defaults.json` → `Lumen.app/Contents/Resources/defaults.json` → 没有就留空手填。发行包自带一份（本地包是本机、服务器包是团队地址）；`lumen install` 会把源目录的默认配置拷到目标配置位置，**目标已存在则不覆盖**（设备上改过的配置优先）。
 
 **`settings.json`**（`LUMEN_CONFIG_DIR` 目录下，人类可编辑）：
 
@@ -535,6 +543,9 @@ lumen 每次启动都换一枚本机令牌，这个窗口是上一次留下的�
 
 **Q：双击 lumen.exe 时闪一下黑色的终端窗口？**
 发行包的 `lumen.exe` 仍是控制台程序，资源管理器会先给它开一个终端；它发现自己是被双击启动的，就立刻转成不带终端的后台启动再退出，所以只闪一下。想完全不闪，给快捷方式加参数 `ui --detach`，或从终端用 `lumen ui --detach`。
+
+**Q：macOS 首次打开 `Lumen.app` 提示「无法验证开发者」或「已损坏」？**
+当前 macOS 发行包采用 ad-hoc 签名（未做 Apple Developer ID 公证），从浏览器下载会带隔离属性。在解压目录运行 `xattr -dr com.apple.quarantine Lumen.app` 后再双击打开，或在「系统设置 → 隐私与安全性」点击「仍要打开」即可。如果把 `Lumen.app` 放在只读目录导致客户端内无法原地自更新，将其移至 `~/Applications/Lumen.app`（或执行 `./Lumen.app/Contents/MacOS/lumen install`）即可正常自更新。
 
 **Q：同步到本地的会话，在 Codex 里找不到 / 模型跟我平时用的不一样？**
 同步进来的会话在 Codex 里就是一条普通会话（来源标着 lumen）；Codex 开着也会自动扫到，不用重启——列表里还没出现就重新进一次会话列表，或直接 `codex resume <会话 id>`。同步只带对话：模型、沙箱、审批策略、系统指令都取你**本机** Codex 的配置，所以看到的模型可能和原作者的不一样——这是有意的，原作者的运行环境不该跟着会话走。工作目录必须是本机已有的目录。设了 `$CODEX_HOME` 的话会话写到那里（Codex 从那里读）；但本机采集目前不读 `$CODEX_HOME`，这种情况下同步出来的会话不会被再次上传。

@@ -1,0 +1,112 @@
+name: Release macOS Client
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      with_local:
+        description: '额外产出本地自测包（含 lumen-server-darwin 与 defaults-local.json）'
+        required: false
+        default: false
+        type: boolean
+
+permissions:
+  contents: write
+
+jobs:
+  build-macos:
+    runs-on: macos-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Setup Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Setup Bun
+        uses: oven-sh/setup-bun@v2
+
+      - name: Build macOS Universal package
+        env:
+          NPM_CONFIG_REGISTRY: https://registry.npmjs.org
+        run: |
+          ARGS=()
+          if [ "${{ inputs.with_local }}" = "true" ]; then
+            ARGS+=(--with-local)
+          fi
+          bash scripts/release-macos.sh "${ARGS[@]}"
+
+      - name: Verify package artifacts
+        run: |
+          set -euo pipefail
+          VERSION="$(git describe --tags --always --dirty)"
+          ZIP="dist/lumen-${VERSION}-darwin-universal.zip"
+          SHA="dist/lumen-${VERSION}-darwin.sha256"
+
+          (cd dist && shasum -a 256 -c "lumen-${VERSION}-darwin.sha256")
+
+          VERIFY_DIR="$(mktemp -d)"
+          trap 'rm -rf "$VERIFY_DIR"' EXIT
+          unzip -q "$ZIP" -d "$VERIFY_DIR"
+
+          test -d "${VERIFY_DIR}/Lumen.app"
+          test -f "${VERIFY_DIR}/defaults.json"
+          test -f "${VERIFY_DIR}/Lumen.app/Contents/Resources/defaults.json"
+
+          LIPO_OUT="$(lipo -info "${VERIFY_DIR}/Lumen.app/Contents/MacOS/lumen")"
+          echo "lipo: ${LIPO_OUT}"
+          echo "${LIPO_OUT}" | grep -q "arm64"
+          echo "${LIPO_OUT}" | grep -q "x86_64"
+
+          codesign --verify --deep --strict "${VERIFY_DIR}/Lumen.app"
+          "${VERIFY_DIR}/Lumen.app/Contents/MacOS/lumen" --version
+
+      - name: Upload workflow artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lumen-macos-universal
+          path: |
+            dist/lumen-*-darwin-universal.zip
+            dist/lumen-*-darwin.sha256
+            dist-local/lumen-*-darwin-universal-local.zip
+            dist-local/lumen-*-darwin.sha256
+          if-no-files-found: error
+
+      - name: Attach assets to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          ZIP="dist/lumen-${TAG}-darwin-universal.zip"
+          DARWIN_SHA="dist/lumen-${TAG}-darwin.sha256"
+          if [ ! -f "$ZIP" ] || [ ! -f "$DARWIN_SHA" ]; then
+            echo "未找到对应标签产物：${ZIP}" >&2
+            exit 1
+          fi
+          if ! gh release view "$TAG" >/dev/null 2>&1; then
+            echo "Release ${TAG} 尚未创建，已保留 Workflow Artifact 供后续发布。"
+            exit 0
+          fi
+
+          gh release upload "$TAG" "$ZIP" "$DARWIN_SHA" --clobber
+
+          # 合并写入统一校验清单 lumen-<tag>.sha256（保留已有 Windows/Linux 条目，供自更新自动校验）。
+          TMP_SUMS="$(mktemp -d)"
+          trap 'rm -rf "$TMP_SUMS"' EXIT
+          MERGED="${TMP_SUMS}/lumen-${TAG}.sha256"
+          if gh release download "$TAG" -p "lumen-${TAG}.sha256" -D "$TMP_SUMS" >/dev/null 2>&1; then
+            grep -v "lumen-${TAG}-darwin-universal.zip" "$MERGED" > "${MERGED}.base" || true
+            cat "${MERGED}.base" "$DARWIN_SHA" > "$MERGED"
+          else
+            cp "$DARWIN_SHA" "$MERGED"
+          fi
+          gh release upload "$TAG" "$MERGED" --clobber
