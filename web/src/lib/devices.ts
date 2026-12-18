@@ -2,12 +2,12 @@ import type { AdminDeviceMember, AdminDeviceRow, UserRef } from "../types";
 
 export type DeviceStatusFilter = "all" | "online" | "offline";
 export type DeviceBindFilter = "all" | "bound" | "unbound";
-export type AdminTab = "users" | "devices" | "acl" | "window";
+export type AdminTab = "users" | "departments" | "devices" | "acl" | "window";
 
 export const UNBOUND_MEMBER_FILTER = "__unbound__";
 
 export function parseAdminTab(raw: string | null | undefined): AdminTab {
-  if (raw === "devices" || raw === "acl" || raw === "window") return raw;
+  if (raw === "departments" || raw === "devices" || raw === "acl" || raw === "window") return raw;
   return "users";
 }
 

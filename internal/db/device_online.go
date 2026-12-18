@@ -40,6 +40,8 @@ type AdminDeviceRow struct {
 	ID                      string        `json:"id"`
 	User                    *task.UserRef `json:"user"`
 	Bound                   bool          `json:"bound"`
+	DepartmentID            *string       `json:"departmentId,omitempty"`
+	DepartmentPath          string        `json:"departmentPath,omitempty"`
 	Name                    string        `json:"name"`
 	Platform                string        `json:"platform"`
 	Version                 string        `json:"version"`
@@ -148,21 +150,22 @@ type onlineSpan struct {
 }
 
 type adminDeviceRaw struct {
-	id         string
-	user       *task.UserRef
-	name       string
-	platform   string
-	version    string
-	agents     []string
-	lastSeenAt int64
-	createdAt  int64
+	id           string
+	user         *task.UserRef
+	departmentID *string
+	name         string
+	platform     string
+	version      string
+	agents       []string
+	lastSeenAt   int64
+	createdAt    int64
 }
 
 func scanAdminDeviceRaw(sc func(...any) error) (*adminDeviceRaw, error) {
 	var r adminDeviceRaw
-	var uid, uname, udisplay sql.NullString
+	var uid, uname, udisplay, deptID sql.NullString
 	var agentsJSON string
-	err := sc(&r.id, &uid, &uname, &udisplay,
+	err := sc(&r.id, &uid, &uname, &udisplay, &deptID,
 		&r.name, &r.platform, &r.version, &agentsJSON, &r.lastSeenAt, &r.createdAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
@@ -176,6 +179,10 @@ func scanAdminDeviceRaw(sc func(...any) error) (*adminDeviceRaw, error) {
 			Username:    uname.String,
 			DisplayName: udisplay.String,
 		}
+	}
+	if deptID.Valid && deptID.String != "" {
+		v := deptID.String
+		r.departmentID = &v
 	}
 	r.agents = []string{}
 	if err := json.Unmarshal([]byte(agentsJSON), &r.agents); err != nil {
@@ -303,6 +310,7 @@ func (d *DB) ListAdminDevices(win UsageWindow) (*AdminDevicesOverview, error) {
 	todayWin := NewUsageWindow(1, time.UnixMilli(nowMs))
 
 	devRows, err := d.Query(`SELECT d.id, u.id, u.username, u.display_name,
+		COALESCE(CASE WHEN d.user_id IS NOT NULL THEN u.department_id ELSE d.department_id END, ''),
 		d.name, d.platform, d.version, d.agents, d.last_seen_at, d.created_at
 		FROM devices d LEFT JOIN users u ON u.id = d.user_id`)
 	if err != nil {
@@ -360,8 +368,17 @@ func (d *DB) ListAdminDevices(win UsageWindow) (*AdminDevicesOverview, error) {
 	var summary AdminDeviceSummary
 	summary.TotalDevices = len(rawDevices)
 
+	deptPaths, err := d.DepartmentPathMap()
+	if err != nil {
+		return nil, err
+	}
+
 	for _, raw := range rawDevices {
 		row, winIvs, todayIvs := buildDeviceRow(raw, spansByDev[raw.id], win, todayWin, nowMs, thresholdMs)
+		row.DepartmentID = raw.departmentID
+		if raw.departmentID != nil {
+			row.DepartmentPath = deptPaths[*raw.departmentID]
+		}
 		devices = append(devices, row)
 		if row.Online {
 			summary.OnlineDevices++
@@ -456,6 +473,7 @@ func (d *DB) GetAdminDeviceOnline(deviceID string, win UsageWindow, limit int) (
 	todayWin := NewUsageWindow(1, time.UnixMilli(nowMs))
 
 	raw, err := scanAdminDeviceRaw(d.QueryRow(`SELECT d.id, u.id, u.username, u.display_name,
+		COALESCE(CASE WHEN d.user_id IS NOT NULL THEN u.department_id ELSE d.department_id END, ''),
 		d.name, d.platform, d.version, d.agents, d.last_seen_at, d.created_at
 		FROM devices d LEFT JOIN users u ON u.id = d.user_id
 		WHERE d.id=?`, deviceID).Scan)
@@ -489,6 +507,12 @@ func (d *DB) GetAdminDeviceOnline(deviceID string, win UsageWindow, limit int) (
 	}
 
 	devRow, _, _ := buildDeviceRow(*raw, spans, win, todayWin, nowMs, thresholdMs)
+	devRow.DepartmentID = raw.departmentID
+	if raw.departmentID != nil {
+		if deptPaths, err := d.DepartmentPathMap(); err == nil {
+			devRow.DepartmentPath = deptPaths[*raw.departmentID]
+		}
+	}
 	daily := buildDailyOnline(spans, win, nowMs, thresholdMs)
 
 	// 上下线时段流水：筛选与 [win.From, win.To] 有交集的时段，倒序返回最多 limit 条。

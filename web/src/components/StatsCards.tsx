@@ -6,6 +6,11 @@ import { useState } from "react";
 import { useQuery } from "@tanstack/react-query";
 import { api, isLoginRequiredError, isServerNotConfiguredError } from "../api";
 import { formatCost, formatTokens } from "../lib/format";
+import {
+  appendSessionScopeQuery,
+  sessionScopeQueryKey,
+  type SessionScopeState,
+} from "../lib/session-scope";
 
 // 与 internal/api/stats_handlers.go 的 wire 类型一一对应
 interface StatModel {
@@ -126,15 +131,25 @@ function MiniTable({
   );
 }
 
-export default function StatsCards({ folder }: { folder: string | null }) {
+export default function StatsCards({
+  folder,
+  scopeState,
+  loggedIn = true,
+}: {
+  folder: string | null;
+  scopeState?: SessionScopeState;
+  loggedIn?: boolean;
+}) {
   const [days, setDays] = useState<7 | 30>(7);
   const [view, setView] = useState<ViewKind>("mine");
+  const scopeKey = scopeState ? sessionScopeQueryKey(scopeState, loggedIn) : "all";
 
   const q = useQuery({
-    queryKey: ["/api/stats/overview", days, folder],
+    queryKey: ["/api/stats/overview", days, folder, scopeKey],
     queryFn: () => {
       const qs = new URLSearchParams({ days: String(days) });
       if (folder !== null) qs.set("folder", folder);
+      if (scopeState) appendSessionScopeQuery(qs, scopeState, loggedIn);
       return api<StatsOverview>(`/api/stats/overview?${qs.toString()}`);
     },
     retry: (count, err) =>

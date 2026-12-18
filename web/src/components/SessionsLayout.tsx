@@ -6,7 +6,7 @@ import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } fro
 import { useQuery } from "@tanstack/react-query";
 import { Outlet, useNavigate, useOutletContext, useParams, useSearchParams } from "react-router-dom";
 import { api, fetchMeOptional, isLoginRequiredError, isServerNotConfiguredError } from "../api";
-import type { FolderGroup, RepoRow, TranscriptRow } from "../types";
+import type { FolderGroup, RepoRow, TranscriptRow, TranscriptScopes } from "../types";
 import { folderName } from "../lib/folder";
 import {
   loadExpandedFolders,
@@ -14,8 +14,17 @@ import {
   sessionMenuCapabilities,
   toggleExpandedSet,
 } from "../lib/session-tree";
+import {
+  appendSessionScopeQuery,
+  applySessionScopeToSearchParams,
+  parseSessionScope,
+  sessionScopeQueryKey,
+  shouldShowScopeSwitcher,
+  type SessionScopeState,
+} from "../lib/session-scope";
 import TopNav from "./TopNav";
 import FolderSidebar from "./FolderSidebar";
+import ScopePicker from "./ScopePicker";
 import ContextMenu, { type ContextMenuItem } from "./ContextMenu";
 import type { ShareTarget } from "./ShareDialog";
 
@@ -117,6 +126,10 @@ export interface SessionsWorkspaceContext {
   folderNames: ReadonlyMap<string, string>;
   totalSessions: number;
   foldersError: unknown;
+  scopeState: SessionScopeState;
+  scopeKey: string;
+  scopes: TranscriptScopes | undefined;
+  setScopeState: (next: SessionScopeState) => void;
   repo: string;
   setRepo: (v: string) => void;
   repos: RepoRow[];
@@ -181,9 +194,43 @@ export default function SessionsLayout() {
   const shouldRetry = (count: number, err: Error) =>
     !isLoginRequiredError(err) && !isServerNotConfiguredError(err) && count < 2;
 
+  const scopesQ = useQuery({
+    queryKey: ["transcript-scopes"],
+    queryFn: ({ signal }) => api<TranscriptScopes>("/api/transcripts/scopes", { signal }),
+    retry: shouldRetry,
+  });
+  const scopes = scopesQ.data;
+  const scopeState = useMemo(
+    () => parseSessionScope(searchParams, scopes),
+    [searchParams, scopes],
+  );
+  const scopeKey = sessionScopeQueryKey(scopeState, loggedIn);
+  const showScopeSwitcher = loggedIn && shouldShowScopeSwitcher(scopes);
+
+  const setScopeState = useCallback(
+    (next: SessionScopeState) => {
+      const nextSp = applySessionScopeToSearchParams(searchParams, next, true);
+      if (activeTranscriptId !== null) {
+        const qs = nextSp.toString();
+        navigate(qs ? `/?${qs}` : "/");
+      } else {
+        setSearchParams(nextSp, { replace: false });
+      }
+    },
+    [searchParams, activeTranscriptId, navigate, setSearchParams],
+  );
+
   const foldersQ = useQuery({
-    queryKey: ["folders"],
-    queryFn: ({ signal }) => api<{ folders: FolderGroup[] }>("/api/transcripts/folders", { signal }),
+    queryKey: ["folders", scopeKey],
+    queryFn: ({ signal }) => {
+      const qs = new URLSearchParams();
+      appendSessionScopeQuery(qs, scopeState, loggedIn);
+      const qStr = qs.toString();
+      return api<{ folders: FolderGroup[] }>(
+        qStr ? `/api/transcripts/folders?${qStr}` : "/api/transcripts/folders",
+        { signal },
+      );
+    },
     retry: shouldRetry,
   });
   const folders = useMemo(() => foldersQ.data?.folders ?? [], [foldersQ.data]);
@@ -247,8 +294,11 @@ export default function SessionsLayout() {
   const selectFolder = useCallback(
     (key: string | null) => {
       if (activeTranscriptId !== null) {
-        if (key === null) navigate("/");
-        else navigate(`/?folder=${encodeURIComponent(key)}`);
+        const nextSp = new URLSearchParams(searchParams);
+        if (key === null) nextSp.delete("folder");
+        else nextSp.set("folder", key);
+        const qStr = nextSp.toString();
+        navigate(qStr ? `/?${qStr}` : "/");
         if (key !== null) ensureFolderExpanded(key);
         return;
       }
@@ -263,7 +313,7 @@ export default function SessionsLayout() {
       );
       if (key !== null) ensureFolderExpanded(key);
     },
-    [activeTranscriptId, navigate, setSearchParams, ensureFolderExpanded],
+    [activeTranscriptId, searchParams, navigate, setSearchParams, ensureFolderExpanded],
   );
 
   const handleToggleFolder = useCallback(
@@ -332,7 +382,8 @@ export default function SessionsLayout() {
           disabled: activeTranscriptId === row.id,
           onSelect: () => {
             setMobileDrawerOpen(false);
-            navigate(`/t/${row.id}`);
+            const qs = searchParams.toString();
+            navigate(qs ? `/t/${row.id}?${qs}` : `/t/${row.id}`);
           },
         },
         {
@@ -445,6 +496,10 @@ export default function SessionsLayout() {
       folderNames,
       totalSessions,
       foldersError: foldersQ.error,
+      scopeState,
+      scopeKey,
+      scopes,
+      setScopeState,
       repo,
       setRepo,
       repos,
@@ -468,6 +523,10 @@ export default function SessionsLayout() {
       folderNames,
       totalSessions,
       foldersQ.error,
+      scopeState,
+      scopeKey,
+      scopes,
+      setScopeState,
       repo,
       repos,
       repoNames,
@@ -483,6 +542,11 @@ export default function SessionsLayout() {
       sidebarOpen,
     ],
   );
+
+  const scopeSlot =
+    showScopeSwitcher && scopes ? (
+      <ScopePicker scopes={scopes} state={scopeState} onChange={setScopeState} />
+    ) : null;
 
   return (
     <div className="mx-auto max-w-[1440px] px-4 py-6">
@@ -535,6 +599,9 @@ export default function SessionsLayout() {
             repo={repo}
             search={search}
             meName={meName}
+            loggedIn={loggedIn}
+            scopeState={scopeState}
+            scopeSlot={scopeSlot}
             loading={foldersQ.isLoading}
             error={sidebarError}
             onSelectAll={() => selectFolder(null)}
@@ -583,6 +650,9 @@ export default function SessionsLayout() {
               repo={repo}
               search={search}
               meName={meName}
+              loggedIn={loggedIn}
+              scopeState={scopeState}
+              scopeSlot={scopeSlot}
               loading={foldersQ.isLoading}
               error={sidebarError}
               onSelectAll={() => {

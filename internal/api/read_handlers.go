@@ -32,8 +32,51 @@ func (s *Server) handleListRepos(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, 200, map[string]any{"repos": repos})
 }
 
+// parseTranscriptScopeFilter 从查询串解析多维视角筛选参数；
+// 如传入 project 会校验调用者项目可见性（不可见返回 errScopeProjectNotFound）。
+var (
+	errScopeBadRequest      = errors.New("bad_scope")
+	errScopeProjectNotFound = errors.New("project_not_found")
+)
+
+func (s *Server) parseTranscriptScopeFilter(r *http.Request, userID string) (db.TranscriptScopeFilter, error) {
+	q := r.URL.Query()
+	var f db.TranscriptScopeFilter
+	scope := q.Get("scope")
+	switch scope {
+	case "", "all", "mine", "shared":
+		f.Scope = scope
+	default:
+		return f, errScopeBadRequest
+	}
+	if q.Get("mine") == "1" {
+		f.Scope = "mine"
+	}
+	if dept := q.Get("department"); dept != "" {
+		f.DepartmentID = &dept
+	}
+	if ownerUser := q.Get("ownerUser"); ownerUser != "" {
+		f.OwnerUserID = &ownerUser
+	}
+	if ownerDevice := q.Get("ownerDevice"); ownerDevice != "" {
+		f.OwnerDeviceID = &ownerDevice
+	}
+	if project := q.Get("project"); project != "" {
+		seen, err := s.DB.CanSeeProject(userID, project)
+		if err != nil {
+			return f, err
+		}
+		if !seen {
+			return f, errScopeProjectNotFound
+		}
+		f.ProjectID = &project
+	}
+	return f, nil
+}
+
 // handleListTranscripts 分页列出当前用户可见的 transcripts。
 // query: repo（repo id，可选）、folder（cwd，可选；空值 = 未归类）、mine（1 = 只列本人）、
+// scope（all|mine|shared）、department（部门 id 或 __unassigned__）、ownerUser、ownerDevice、
 // project（项目 id，可选：只列归属该项目的会话，行上带在本项目里已挂到的任务）、
 // cursor（keyset 游标）、limit（1..100，默认 20）。
 func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
@@ -82,21 +125,20 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user := UserFrom(r)
-	var projectID *string
-	if project := q.Get("project"); project != "" {
-		// 归属项目的会话只给看得到项目的人：行上还带着项目里的任务，不能让圈外人按项目 id 枚举。
-		seen, err := s.DB.CanSeeProject(user.ID, project)
-		if err != nil {
-			writeCollabErr(w, err)
-			return
-		}
-		if !seen {
-			writeErr(w, 404, "not_found")
-			return
-		}
-		projectID = &project
+	filter, err := s.parseTranscriptScopeFilter(r, user.ID)
+	if errors.Is(err, errScopeBadRequest) {
+		writeErr(w, 400, "bad_request")
+		return
 	}
-	rows, err := s.DB.ListVisibleTranscripts(user.ID, repoID, folder, projectID, q.Get("mine") == "1", q.Get("cursor"), limit)
+	if errors.Is(err, errScopeProjectNotFound) {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if err != nil {
+		writeCollabErr(w, err)
+		return
+	}
+	rows, err := s.DB.ListVisibleTranscriptsScoped(user.ID, repoID, folder, filter, q.Get("cursor"), limit)
 	if errors.Is(err, db.ErrBadCursor) {
 		writeErr(w, 400, "bad_request")
 		return
@@ -105,12 +147,12 @@ func (s *Server) handleListTranscripts(w http.ResponseWriter, r *http.Request) {
 		writeErr(w, 500, "internal")
 		return
 	}
-	if projectID != nil && len(rows) > 0 {
+	if filter.ProjectID != nil && len(rows) > 0 {
 		ids := make([]string, 0, len(rows))
 		for _, row := range rows {
 			ids = append(ids, row.ID)
 		}
-		links, err := s.DB.TaskLinksInProject(*projectID, ids)
+		links, err := s.DB.TaskLinksInProject(*filter.ProjectID, ids)
 		if err != nil {
 			writeErr(w, 500, "internal")
 			return
@@ -139,22 +181,69 @@ func (s *Server) handleTranscriptTasks(w http.ResponseWriter, r *http.Request) {
 }
 
 // handleListFolders 列出当前用户可见会话的工作目录分组（会话页左侧项目栏）。
-// 按最后活动倒序；NULL/” cwd 合并为未归类（key 为空串）。设备态仅列出本设备未归属会话目录。
+// 按最后活动倒序；NULL/” cwd 合并为未归类（key 为空串）。支持与 /api/transcripts 相同的视角过滤参数。
 func (s *Server) handleListFolders(w http.ResponseWriter, r *http.Request) {
-	var (
-		folders []db.FolderGroup
-		err     error
-	)
 	if dev := DeviceFrom(r); dev != nil {
-		folders, err = s.DB.ListDeviceFolders(dev.ID)
-	} else {
-		folders, err = s.DB.ListVisibleFolders(UserFrom(r).ID)
+		folders, err := s.DB.ListDeviceFolders(dev.ID)
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		writeJSON(w, 200, map[string]any{"folders": folders})
+		return
 	}
+	user := UserFrom(r)
+	filter, err := s.parseTranscriptScopeFilter(r, user.ID)
+	if errors.Is(err, errScopeBadRequest) {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	if errors.Is(err, errScopeProjectNotFound) {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if err != nil {
+		writeCollabErr(w, err)
+		return
+	}
+	folders, err := s.DB.ListVisibleFoldersScoped(user.ID, filter)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
 	}
 	writeJSON(w, 200, map[string]any{"folders": folders})
+}
+
+// handleListTranscriptScopes GET /api/transcripts/scopes：返回会话工作台视角切换器所需的
+// 部门树、可见成员、未绑定设备与协作项目计数摘要；设备态返回本机极简空视角。
+func (s *Server) handleListTranscriptScopes(w http.ResponseWriter, r *http.Request) {
+	if dev := DeviceFrom(r); dev != nil {
+		folders, err := s.DB.ListDeviceFolders(dev.ID)
+		if err != nil {
+			writeErr(w, 500, "internal")
+			return
+		}
+		total := 0
+		for _, f := range folders {
+			total += int(f.Sessions)
+		}
+		writeJSON(w, 200, db.TranscriptScopes{
+			MineSessions:         total,
+			TotalSessions:        total,
+			ManagedDepartmentIDs: []string{},
+			Departments:          []db.ScopeDepartment{},
+			Users:                []db.ScopeUser{},
+			UnboundDevices:       []db.ScopeDevice{},
+			Projects:             []db.ScopeProject{},
+		})
+		return
+	}
+	out, err := s.DB.ListTranscriptScopes(UserFrom(r).ID)
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	writeJSON(w, 200, out)
 }
 
 // commitJSON 是详情页侧栏的 commit 视图。

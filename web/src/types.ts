@@ -172,7 +172,82 @@ export interface AdminUserRow {
   displayName: string;
   email: string | null;
   role: "admin" | "member";
+  departmentId?: string | null;
+  departmentPath?: string;
   createdAt: number; // unix 毫秒
+}
+
+// ---- 多级树形部门（internal/db/departments.go、internal/api/department_handlers.go）----
+
+export interface DepartmentNode {
+  id: string;
+  parentId: string | null;
+  name: string;
+  path: string;
+  depth: number;
+  sortOrder: number;
+  directUsers: number;
+  totalUsers: number;
+  directUnboundDevices: number;
+  totalUnboundDevices: number;
+  managers: UserRef[];
+  createdAt: number;
+  updatedAt: number;
+}
+
+export interface DepartmentsResponse {
+  departments: DepartmentNode[];
+  managedDepartmentIds: string[];
+}
+
+// GET /api/transcripts/scopes → 会话工作台视角切换器汇总（internal/db/transcript_scopes.go）
+export interface ScopeDepartment {
+  id: string;
+  parentId: string | null;
+  name: string;
+  path: string;
+  depth: number;
+  sessions: number;
+  members: number;
+  unboundDevices: number;
+}
+
+export interface ScopeUser {
+  id: string;
+  username: string;
+  displayName: string;
+  departmentId?: string | null;
+  departmentPath?: string;
+  sessions: number;
+  lastActivity: number;
+}
+
+export interface ScopeDevice {
+  id: string;
+  name: string;
+  platform: string;
+  departmentId?: string | null;
+  departmentPath?: string;
+  sessions: number;
+  lastActivity: number;
+}
+
+export interface ScopeProject {
+  id: string;
+  name: string;
+  sessions: number;
+}
+
+export interface TranscriptScopes {
+  mineSessions: number;
+  sharedSessions: number;
+  totalSessions: number;
+  unassignedSessions: number;
+  managedDepartmentIds: string[];
+  departments: ScopeDepartment[];
+  users: ScopeUser[];
+  unboundDevices: ScopeDevice[];
+  projects: ScopeProject[];
 }
 
 // GET /api/admin/acl → handleAdminGetACL（aclUserRow / aclRepoRow，grants 为 [uid,rid] 对）
@@ -728,11 +803,13 @@ export interface AttachmentRejection {
 // ---- 统计页（internal/db/usage_stats.go；设计 2026-12-10 usage-stats §8）----
 // 比率类字段在分母为 0 时是 null（Go 侧是指针）；omitempty 省掉的键是 undefined。
 
-export type UsageScopeKind = "me" | "team" | "project";
+export type UsageScopeKind = "me" | "team" | "department" | "project";
 
 // db.UsageMember：成员表的一行。「我的」也是同一行，只是没有 foldersLinked。
 export interface UsageMember {
   user: UserRef;
+  departmentId?: string | null;
+  departmentPath?: string;
   activeDays: number;
   sessions: number;
   prompts: number;
@@ -902,6 +979,8 @@ export interface AdminDeviceRow {
   id: string;
   user: UserRef | null;
   bound?: boolean;
+  departmentId?: string | null;
+  departmentPath?: string;
   name: string;
   platform: string;
   version: string;

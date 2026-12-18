@@ -17,29 +17,7 @@ type FolderGroup struct {
 // NULL 与 ” 合并进「未归类」（Path/Key 均为空串）；分组表达式必须和过滤
 // 条件一致，否则未归类会裂成两组。
 func (d *DB) ListVisibleFolders(userID string) ([]FolderGroup, error) {
-	// SELECT 里的 Mine 占位符排在 WHERE 之前，参数顺序必须先 userID 再 CanSeeArgs。
-	args := append([]any{userID}, CanSeeArgs(userID)...)
-	rows, err := d.Query(`SELECT COALESCE(t.cwd,'') AS folder, COUNT(*),
-		SUM(CASE WHEN t.user_id = ? THEN 1 ELSE 0 END),
-		COALESCE(SUM(t.total_tokens),0), COALESCE(MAX(t.updated_at),0)
-		FROM transcripts t
-		WHERE `+TranscriptCanSeeSQL+`
-		GROUP BY COALESCE(t.cwd,'')
-		ORDER BY MAX(t.updated_at) DESC, folder ASC`, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []FolderGroup{}
-	for rows.Next() {
-		var f FolderGroup
-		if err := rows.Scan(&f.Path, &f.Sessions, &f.Mine, &f.Tokens, &f.LastActivity); err != nil {
-			return nil, err
-		}
-		f.Key = f.Path
-		out = append(out, f)
-	}
-	return out, rows.Err()
+	return d.ListVisibleFoldersScoped(userID, TranscriptScopeFilter{})
 }
 
 // ListDeviceFolders 设备态按工作目录分组列出本设备未归属会话（t.device_id = ? AND t.user_id IS NULL），

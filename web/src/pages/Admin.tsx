@@ -4,22 +4,34 @@
 //   角色内联下拉（PUT role，乐观更新 + 失败回滚）、创建用户（409/400 展示）、
 //   行内重置密码小表单（客户端也校验 ≥8）、删除（confirm 后 DELETE，错误码透出）。
 
-import { useEffect, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { Link, useSearchParams } from "react-router-dom";
 import {
   api,
+  apiPost,
   ApiError,
   fetchMeOptional,
   isLoginRequiredError,
   isServerNotConfiguredError,
 } from "../api";
-import type { AdminUserRow, VisibilityWindowInfo } from "../types";
+import type {
+  AdminUserRow,
+  DepartmentNode,
+  DepartmentsResponse,
+  VisibilityWindowInfo,
+} from "../types";
 import { parseAdminTab, type AdminTab } from "../lib/devices";
+import {
+  UNASSIGNED_DEPT_ID,
+  collectSubtreeIds,
+  formatDeptSelectLabel,
+} from "../lib/departments";
 import { formatDateTime } from "../lib/format";
 import { inShell } from "../shell";
 import AclMatrix from "../components/AclMatrix";
+import AdminDepartmentsTab from "../components/AdminDepartmentsTab";
 import AdminDevicesTab from "../components/AdminDevicesTab";
 import TopNav from "../components/TopNav";
 import LoginPrompt from "../components/LoginPrompt";
@@ -93,6 +105,9 @@ export default function Admin() {
         <TabButton active={tab === "users"} onClick={() => setTab("users")}>
           用户
         </TabButton>
+        <TabButton active={tab === "departments"} onClick={() => setTab("departments")}>
+          部门
+        </TabButton>
         <TabButton active={tab === "devices"} onClick={() => setTab("devices")}>
           客户端
         </TabButton>
@@ -106,6 +121,8 @@ export default function Admin() {
 
       {tab === "users" ? (
         <UsersTab />
+      ) : tab === "departments" ? (
+        <AdminDepartmentsTab />
       ) : tab === "devices" ? (
         <AdminDevicesTab />
       ) : tab === "acl" ? (
@@ -171,11 +188,20 @@ function UsersTab() {
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
   const [resettingId, setResettingId] = useState<string | null>(null);
+  const [deptFilter, setDeptFilter] = useState<string>("");
+  const [search, setSearch] = useState<string>("");
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [batchDeptId, setBatchDeptId] = useState<string>("");
 
   const q = useQuery({
     queryKey: ["admin-users"],
     queryFn: () => api<{ users: AdminUserRow[] }>("/api/admin/users"),
   });
+  const deptsQ = useQuery({
+    queryKey: ["departments"],
+    queryFn: () => api<DepartmentsResponse>("/api/departments"),
+  });
+  const departments = deptsQ.data?.departments ?? [];
 
   // 角色修改：乐观更新 + 失败回滚
   const roleMut = useMutation({
@@ -199,6 +225,46 @@ function UsersTab() {
     onSettled: () => qc.invalidateQueries({ queryKey: ["admin-users"] }),
   });
 
+  const deptMut = useMutation({
+    mutationFn: ({ id, departmentId }: { id: string; departmentId: string | null }) =>
+      api(`/api/admin/users/${id}/department`, {
+        method: "PUT",
+        body: JSON.stringify({ departmentId }),
+      }),
+    onSuccess: () => {
+      setError(null);
+      setNotice("成员部门已更新");
+    },
+    onError: (err) => {
+      setNotice(null);
+      setError(describeActionError(err));
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["admin-users"] });
+      void qc.invalidateQueries({ queryKey: ["departments"] });
+      void qc.invalidateQueries({ queryKey: ["transcript-scopes"] });
+    },
+  });
+
+  const batchDeptMut = useMutation({
+    mutationFn: ({ userIds, departmentId }: { userIds: string[]; departmentId: string | null }) =>
+      apiPost<{ updated: number }>("/api/admin/users/batch-department", { userIds, departmentId }),
+    onSuccess: (res) => {
+      setError(null);
+      setNotice(`已批量调整 ${res.updated} 位成员的部门`);
+      setSelectedIds(new Set());
+    },
+    onError: (err) => {
+      setNotice(null);
+      setError(describeActionError(err));
+    },
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["admin-users"] });
+      void qc.invalidateQueries({ queryKey: ["departments"] });
+      void qc.invalidateQueries({ queryKey: ["transcript-scopes"] });
+    },
+  });
+
   const deleteMut = useMutation({
     mutationFn: (id: string) => api(`/api/admin/users/${id}`, { method: "DELETE" }),
     onSuccess: () => {
@@ -209,8 +275,30 @@ function UsersTab() {
       setNotice(null);
       setError(describeActionError(err));
     },
-    onSettled: () => qc.invalidateQueries({ queryKey: ["admin-users"] }),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["admin-users"] });
+      void qc.invalidateQueries({ queryKey: ["departments"] });
+    },
   });
+
+  const users = q.data?.users ?? [];
+  const filteredUsers = useMemo(() => {
+    const kw = search.trim().toLowerCase();
+    const subtree =
+      deptFilter && deptFilter !== UNASSIGNED_DEPT_ID
+        ? collectSubtreeIds(departments, deptFilter)
+        : null;
+    return users.filter((u) => {
+      if (deptFilter === UNASSIGNED_DEPT_ID && u.departmentId) return false;
+      if (subtree && (!u.departmentId || !subtree.has(u.departmentId))) return false;
+      if (!kw) return true;
+      return (
+        u.username.toLowerCase().includes(kw) ||
+        u.displayName.toLowerCase().includes(kw) ||
+        (u.departmentPath ?? "").toLowerCase().includes(kw)
+      );
+    });
+  }, [users, departments, deptFilter, search]);
 
   function onDelete(u: AdminUserRow) {
     if (
@@ -220,6 +308,18 @@ function UsersTab() {
     }
     deleteMut.mutate(u.id);
   }
+
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  const allFilteredSelected =
+    filteredUsers.length > 0 && filteredUsers.every((u) => selectedIds.has(u.id));
 
   if (q.isLoading) {
     return <p className="py-16 text-center text-sm text-zinc-500">加载中…</p>;
@@ -232,11 +332,10 @@ function UsersTab() {
     );
   }
 
-  const users = q.data?.users ?? [];
-
   return (
     <div>
       <CreateUserForm
+        departments={departments}
         onCreated={() => {
           setError(null);
           setNotice("用户已创建");
@@ -246,6 +345,63 @@ function UsersTab() {
           setError(msg);
         }}
       />
+
+      {/* 筛选与批量调部门条 */}
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <input
+          type="search"
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索用户名 / 姓名 / 部门…"
+          className="w-52 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-1.5 text-xs text-zinc-200 outline-none focus:border-zinc-500"
+        />
+        <select
+          value={deptFilter}
+          onChange={(e) => setDeptFilter(e.target.value)}
+          className={`${SELECT_CLS} text-xs`}
+        >
+          <option value="">全部部门（{users.length} 人）</option>
+          <option value={UNASSIGNED_DEPT_ID}>
+            未分配部门（{users.filter((u) => !u.departmentId).length} 人）
+          </option>
+          {departments.map((d) => (
+            <option key={d.id} value={d.id}>
+              {formatDeptSelectLabel(d)}（{d.totalUsers}）
+            </option>
+          ))}
+        </select>
+
+        {selectedIds.size > 0 && (
+          <div className="ml-auto flex flex-wrap items-center gap-2 rounded-md border border-zinc-700 bg-zinc-900 px-2.5 py-1">
+            <span className="text-xs text-zinc-300">已选 {selectedIds.size} 人</span>
+            <select
+              value={batchDeptId}
+              onChange={(e) => setBatchDeptId(e.target.value)}
+              className="rounded border border-zinc-700 bg-zinc-950 px-2 py-1 text-xs text-zinc-200 outline-none"
+            >
+              <option value="">设为未分配</option>
+              {departments.map((d) => (
+                <option key={d.id} value={d.id}>
+                  {formatDeptSelectLabel(d)}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              disabled={batchDeptMut.isPending}
+              onClick={() =>
+                batchDeptMut.mutate({
+                  userIds: [...selectedIds],
+                  departmentId: batchDeptId || null,
+                })
+              }
+              className="rounded bg-emerald-600 px-2 py-1 text-xs font-medium text-white hover:bg-emerald-500 disabled:opacity-40"
+            >
+              {batchDeptMut.isPending ? "调整中…" : "批量调整部门"}
+            </button>
+          </div>
+        )}
+      </div>
 
       {/* 操作结果 / 错误提示 */}
       {error && (
@@ -259,27 +415,46 @@ function UsersTab() {
         </p>
       )}
 
-      <div className="overflow-hidden rounded-xl border border-zinc-800 bg-zinc-900/50">
+      <div className="overflow-x-auto rounded-xl border border-zinc-800 bg-zinc-900/50">
         <table className="w-full text-left text-sm">
           <thead>
             <tr className="border-b border-zinc-800 text-xs text-zinc-500">
+              <th className="w-9 px-3 py-2">
+                <input
+                  type="checkbox"
+                  checked={allFilteredSelected}
+                  onChange={(e) => {
+                    if (e.target.checked) {
+                      setSelectedIds(new Set(filteredUsers.map((u) => u.id)));
+                    } else {
+                      setSelectedIds(new Set());
+                    }
+                  }}
+                  aria-label="全选当前筛选成员"
+                  className="h-3.5 w-3.5 accent-zinc-100"
+                />
+              </th>
               <th className="px-4 py-2 font-medium">用户名</th>
+              <th className="px-4 py-2 font-medium">所属部门</th>
               <th className="px-4 py-2 font-medium">角色</th>
               <th className="px-4 py-2 font-medium">创建时间</th>
               <th className="px-4 py-2 font-medium">操作</th>
             </tr>
           </thead>
           <tbody>
-            {users.map((u) => (
+            {filteredUsers.map((u) => (
               <UserRow
                 key={u.id}
                 user={u}
-                rolePending={
-                  roleMut.isPending && roleMut.variables?.id === u.id
-                }
+                departments={departments}
+                checked={selectedIds.has(u.id)}
+                rolePending={roleMut.isPending && roleMut.variables?.id === u.id}
+                deptPending={deptMut.isPending && deptMut.variables?.id === u.id}
                 deletePending={deleteMut.isPending && deleteMut.variables === u.id}
                 resetting={resettingId === u.id}
+                onToggleCheck={() => toggleSelect(u.id)}
                 onRoleChange={(role) => roleMut.mutate({ id: u.id, role })}
+                onDeptChange={(departmentId) => deptMut.mutate({ id: u.id, departmentId })}
                 onResetStart={() => setResettingId(u.id)}
                 onDelete={() => onDelete(u)}
               />
@@ -288,8 +463,10 @@ function UsersTab() {
         </table>
       </div>
 
-      {users.length === 0 && (
-        <p className="py-8 text-center text-sm text-zinc-500">还没有用户</p>
+      {filteredUsers.length === 0 && (
+        <p className="py-8 text-center text-sm text-zinc-500">
+          {users.length === 0 ? "还没有用户" : "当前筛选下没有匹配的用户"}
+        </p>
       )}
 
       {/* 行内重置密码表单（渲染在对应行下方） */}
@@ -314,23 +491,42 @@ function UsersTab() {
 
 function UserRow({
   user,
+  departments,
+  checked,
   rolePending,
+  deptPending,
   deletePending,
   resetting,
+  onToggleCheck,
   onRoleChange,
+  onDeptChange,
   onResetStart,
   onDelete,
 }: {
   user: AdminUserRow;
+  departments: DepartmentNode[];
+  checked: boolean;
   rolePending: boolean;
+  deptPending: boolean;
   deletePending: boolean;
   resetting: boolean;
+  onToggleCheck: () => void;
   onRoleChange: (role: AdminUserRow["role"]) => void;
+  onDeptChange: (departmentId: string | null) => void;
   onResetStart: () => void;
   onDelete: () => void;
 }) {
   return (
     <tr className="border-b border-zinc-800 last:border-b-0">
+      <td className="px-3 py-2.5">
+        <input
+          type="checkbox"
+          checked={checked}
+          onChange={onToggleCheck}
+          aria-label={`选择 ${user.username}`}
+          className="h-3.5 w-3.5 accent-zinc-100"
+        />
+      </td>
       <td className="px-4 py-2.5">
         <div className="flex items-center gap-2">
           <span className="font-medium text-zinc-200">{user.username}</span>
@@ -338,6 +534,23 @@ function UserRow({
             <span className="text-xs text-zinc-500">{user.displayName}</span>
           )}
         </div>
+      </td>
+      <td className="px-4 py-2.5">
+        <select
+          value={user.departmentId ?? ""}
+          disabled={deptPending}
+          onChange={(e) => onDeptChange(e.target.value || null)}
+          title={user.departmentPath || "未分配部门"}
+          className={`${SELECT_CLS} max-w-52 text-xs`}
+          aria-label={`部门：${user.username}`}
+        >
+          <option value="">未分配</option>
+          {departments.map((d) => (
+            <option key={d.id} value={d.id}>
+              {formatDeptSelectLabel(d)}
+            </option>
+          ))}
+        </select>
       </td>
       <td className="px-4 py-2.5">
         <select
@@ -375,29 +588,37 @@ function UserRow({
 }
 
 function CreateUserForm({
+  departments,
   onCreated,
   onError,
 }: {
+  departments: DepartmentNode[];
   onCreated: () => void;
   onError: (msg: string) => void;
 }) {
   const qc = useQueryClient();
   const [username, setUsername] = useState("");
   const [password, setPassword] = useState("");
+  const [departmentId, setDepartmentId] = useState("");
   const [localError, setLocalError] = useState<string | null>(null);
 
   const mut = useMutation({
     mutationFn: () =>
       api<{ id: string }>("/api/admin/users", {
         method: "POST",
-        body: JSON.stringify({ username, password }),
+        body: JSON.stringify({
+          username,
+          password,
+          ...(departmentId ? { departmentId } : {}),
+        }),
       }),
     onSuccess: () => {
       setUsername("");
       setPassword("");
       setLocalError(null);
       onCreated();
-      qc.invalidateQueries({ queryKey: ["admin-users"] });
+      void qc.invalidateQueries({ queryKey: ["admin-users"] });
+      void qc.invalidateQueries({ queryKey: ["departments"] });
     },
     onError: (err) => {
       if (err instanceof ApiError && err.code === "conflict") {
@@ -449,9 +670,29 @@ function CreateUserForm({
           autoComplete="new-password"
           value={password}
           onChange={(e) => setPassword(e.target.value)}
-          className="w-48 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-500"
+          className="w-44 rounded-md border border-zinc-700 bg-zinc-950 px-3 py-2 text-sm outline-none focus:border-zinc-500"
         />
       </div>
+      {departments.length > 0 && (
+        <div>
+          <label htmlFor="new-dept" className="mb-1 block text-xs text-zinc-500">
+            所属部门（可选）
+          </label>
+          <select
+            id="new-dept"
+            value={departmentId}
+            onChange={(e) => setDepartmentId(e.target.value)}
+            className="max-w-52 rounded-md border border-zinc-700 bg-zinc-950 px-2.5 py-2 text-sm text-zinc-300 outline-none focus:border-zinc-500"
+          >
+            <option value="">暂不分配</option>
+            {departments.map((d) => (
+              <option key={d.id} value={d.id}>
+                {formatDeptSelectLabel(d)}
+              </option>
+            ))}
+          </select>
+        </div>
+      )}
       <button
         type="submit"
         disabled={mut.isPending}

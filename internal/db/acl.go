@@ -18,20 +18,12 @@ func (d *DB) RevokeRepoAccess(userID, repoID string) error {
 }
 
 // TranscriptCanSeeSQL 是会话可见性的唯一谓词（设计 §5.2）的 WHERE 片段，
-// 作用于别名为 t 的 transcripts 表；占位符依次为 userID 五次（用 CanSeeArgs 展开）。
+// 作用于别名为 t 的 transcripts 表；占位符依次为 userID 六次（用 CanSeeArgs 展开）。
 // 站点 admin 不受查看时间限制；普通用户的全部授权途径（本人 / repo_acl /「关联即同意」/
-// 本人分享）都要求会话「最后活动」落在管理员设置的时间之后。
+// 本人分享 / 部门负责人）都要求会话「最后活动」落在管理员设置的时间之后。
 //
-// 查看时间（管理员在管理页设置，app_meta 键 session_visibility_since_ms）对普通
-// 用户生效于所有授权途径——本人上传的旧会话也会被隐藏；未设置时 COALESCE 回 0，
-// 行为与设置前完全一致。子查询与 t 无关联，SQLite 每条语句只求值一次。
-//
-// 第四分支（协作设计 §7.2，D12）：会话关联到某个开了 link_consent 的项目的任务，且观看者是
-// 该项目的成员。项目没开时它恒为假，行为与加入协作之前完全一致。它只经成员身份生效。
-//
-// 第五分支：上传者主动分享（session_shares，见 0009 迁移）。session 作用域授权单个会话；
-// folder 作用域授权该上传者在这个 cwd 下的全部会话（含以后新增，” = 未归类）。
-// s.owner_id = t.user_id 保证分享只覆盖上传者自己的会话，同目录别人的会话不会被带出。
+// 第六分支（多级部门设计 2026-12-18 §4）：部门负责人（department_managers）自动拥有所负责部门
+// 及其全部子孙部门下成员会话与预归属未绑定设备会话的只读查看权。
 const TranscriptCanSeeSQL = `(EXISTS (SELECT 1 FROM users cu WHERE cu.id = ? AND cu.role = 'admin')
 	OR (t.updated_at >= COALESCE((SELECT CAST(value AS INTEGER) FROM app_meta
 		    WHERE key = 'session_visibility_since_ms'), 0)
@@ -46,10 +38,26 @@ const TranscriptCanSeeSQL = `(EXISTS (SELECT 1 FROM users cu WHERE cu.id = ? AND
 				WHERE s.owner_id = t.user_id
 				  AND (s.grantee_id = ? OR s.grantee_id IS NULL)
 				  AND ((s.scope = 'session' AND s.transcript_id = t.id)
-					OR (s.scope = 'folder' AND s.folder = COALESCE(t.cwd, '')))))))`
+					OR (s.scope = 'folder' AND s.folder = COALESCE(t.cwd, ''))))
+			OR EXISTS (
+				WITH RECURSIVE managed_depts(id) AS (
+					SELECT dm.department_id FROM department_managers dm WHERE dm.user_id = ?
+					UNION
+					SELECT c.id FROM departments c JOIN managed_depts m ON c.parent_id = m.id
+				)
+				SELECT 1 FROM managed_depts md
+				WHERE (t.user_id IS NOT NULL AND EXISTS (
+						SELECT 1 FROM users tu WHERE tu.id = t.user_id AND tu.department_id = md.id
+					))
+					OR (t.user_id IS NULL AND t.device_id IS NOT NULL AND EXISTS (
+						SELECT 1 FROM devices td WHERE td.id = t.device_id AND td.department_id = md.id
+					))
+			))))`
 
 // CanSeeArgs 展开谓词占位符。
-func CanSeeArgs(userID string) []any { return []any{userID, userID, userID, userID, userID} }
+func CanSeeArgs(userID string) []any {
+	return []any{userID, userID, userID, userID, userID, userID}
+}
 
 // CanSeeTranscript 判断 userID 能否看到行 ID 为 transcriptRowID 的 transcript。
 func (d *DB) CanSeeTranscript(userID, transcriptRowID string) bool {

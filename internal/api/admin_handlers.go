@@ -15,16 +15,23 @@ import (
 
 // adminUserRow 是 admin 列表的用户视图（不含 password_hash 等敏感列）。
 type adminUserRow struct {
-	ID          string  `json:"id"`
-	Username    string  `json:"username"`
-	DisplayName string  `json:"displayName"`
-	Email       *string `json:"email"`
-	Role        string  `json:"role"`
-	CreatedAt   int64   `json:"createdAt"` // unix 毫秒
+	ID             string  `json:"id"`
+	Username       string  `json:"username"`
+	DisplayName    string  `json:"displayName"`
+	Email          *string `json:"email"`
+	Role           string  `json:"role"`
+	DepartmentID   *string `json:"departmentId,omitempty"`
+	DepartmentPath string  `json:"departmentPath,omitempty"`
+	CreatedAt      int64   `json:"createdAt"` // unix 毫秒
 }
 
 func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
-	rows, err := s.DB.Query(`SELECT id, username, display_name, email, role, created_at FROM users ORDER BY created_at`)
+	deptPaths, err := s.DB.DepartmentPathMap()
+	if err != nil {
+		writeErr(w, 500, "internal")
+		return
+	}
+	rows, err := s.DB.Query(`SELECT id, username, display_name, email, role, department_id, created_at FROM users ORDER BY created_at`)
 	if err != nil {
 		writeErr(w, 500, "internal")
 		return
@@ -33,9 +40,15 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 	users := []adminUserRow{}
 	for rows.Next() {
 		var u adminUserRow
-		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Role, &u.CreatedAt); err != nil {
+		var deptID sql.NullString
+		if err := rows.Scan(&u.ID, &u.Username, &u.DisplayName, &u.Email, &u.Role, &deptID, &u.CreatedAt); err != nil {
 			writeErr(w, 500, "internal")
 			return
+		}
+		if deptID.Valid && deptID.String != "" {
+			v := deptID.String
+			u.DepartmentID = &v
+			u.DepartmentPath = deptPaths[v]
 		}
 		users = append(users, u)
 	}
@@ -49,13 +62,20 @@ func (s *Server) handleAdminListUsers(w http.ResponseWriter, r *http.Request) {
 func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 	r.Body = http.MaxBytesReader(w, r.Body, maxJSONBody)
 	var in struct {
-		Username    string `json:"username"`
-		Password    string `json:"password"`
-		DisplayName string `json:"displayName"`
+		Username     string  `json:"username"`
+		Password     string  `json:"password"`
+		DisplayName  string  `json:"displayName"`
+		DepartmentID *string `json:"departmentId"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&in); err != nil || in.Username == "" || len(in.Password) < 8 {
 		writeErr(w, 400, "bad_request")
 		return
+	}
+	if in.DepartmentID != nil && strings.TrimSpace(*in.DepartmentID) != "" {
+		if _, err := s.DB.GetDepartment(strings.TrimSpace(*in.DepartmentID)); err != nil {
+			writeDeptErr(w, err)
+			return
+		}
 	}
 	// 用户名唯一（idx_users_username）：预检查已存在 → 409。
 	if existing, _ := s.DB.GetUserByLogin(in.Username); existing != nil {
@@ -74,6 +94,12 @@ func (s *Server) handleAdminCreateUser(w http.ResponseWriter, r *http.Request) {
 		// 预检查与插入之间存在竞态窗口，UNIQUE 冲突仍会落到这里 → 409。
 		writeErr(w, 409, "conflict")
 		return
+	}
+	if in.DepartmentID != nil && strings.TrimSpace(*in.DepartmentID) != "" {
+		if err := s.DB.SetUserDepartment(u.ID, in.DepartmentID); err != nil {
+			writeDeptErr(w, err)
+			return
+		}
 	}
 	writeJSON(w, 200, map[string]any{"id": u.ID, "username": u.Username, "role": u.Role})
 }

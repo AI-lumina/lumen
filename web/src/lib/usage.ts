@@ -6,25 +6,39 @@ export type UsageDays = 7 | 30 | 90;
 export const USAGE_DAYS: UsageDays[] = [7, 30, 90];
 
 export interface UsageParams {
-  scope: "me" | "team" | "project";
+  scope: "me" | "team" | "department" | "project";
   project?: string;
+  department?: string;
   days: UsageDays;
   user?: string; // 按人筛选（管理范围）：只看这个成员。「我的」恒为本人，不设
 }
 
 // parseUsageParams 从网址里读范围、天数与按人筛选。缺省（没写或不合法）：站点管理员进「全站」，
-// 其他人进「我的」，天数 30——不报错，网址是可以手改的。选了别人的项目要等接口回 403/404 才知道
-// （前端不判断项目管理员），页面据此给出「回到我的」。
+// 其他人进「我的」，天数 30——不报错，网址是可以手改的。选了别人的项目/部门要等接口回 403/404 才知道，
+// 页面据此给出「回到我的」。
 export function parseUsageParams(search: string, isAdmin: boolean): UsageParams {
   const q = new URLSearchParams(search);
   const scope = q.get("scope");
   const project = q.get("project") ?? undefined;
+  const department = q.get("department") ?? undefined;
   const days = Number(q.get("days"));
   const byDefault = isAdmin ? "team" : "me";
+  const resolvedScope: UsageParams["scope"] =
+    scope === "me"
+      ? "me"
+      : scope === "team"
+        ? isAdmin
+          ? "team"
+          : "me"
+        : scope === "department" && department
+          ? "department"
+          : scope === "project" && project
+            ? "project"
+            : byDefault;
   const out: UsageParams = {
-    scope: scope === "me" ? "me" : scope === "team" ? (isAdmin ? "team" : "me")
-      : scope === "project" && project ? "project" : byDefault,
-    project: scope === "project" && project ? project : undefined,
+    scope: resolvedScope,
+    project: resolvedScope === "project" ? project : undefined,
+    department: resolvedScope === "department" ? department : undefined,
     days: days === 7 || days === 30 || days === 90 ? days : 30,
   };
   // 按人筛选只对管理范围有意义：「我的」恒为本人，网址里写了也不认。
@@ -36,6 +50,7 @@ export function parseUsageParams(search: string, isAdmin: boolean): UsageParams 
 export function usageQuery(p: UsageParams): string {
   const qs = new URLSearchParams({ scope: p.scope, days: String(p.days) });
   if (p.project) qs.set("project", p.project);
+  if (p.department) qs.set("department", p.department);
   if (p.user) qs.set("user", p.user);
   return qs.toString();
 }

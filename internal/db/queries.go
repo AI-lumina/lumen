@@ -93,60 +93,11 @@ func decodeTranscriptCursor(cursor string) (ms int64, id string, err error) {
 // 项目）；mine 为 true 时只列本人上传的；cursor 为上一页返回的 TranscriptCursor（空串 = 第一页）；
 // limit<=0 视为 20。谓词与 CanSeeTranscript 同构（acl.go 片段）。
 func (d *DB) ListVisibleTranscripts(userID string, repoID, folder, projectID *string, mine bool, cursor string, limit int) ([]TranscriptRow, error) {
-	if limit <= 0 {
-		limit = 20
-	}
-	q := `SELECT ` + transcriptCols + `, u.username, d.name
-		FROM transcripts t
-		LEFT JOIN users u ON u.id = t.user_id
-		LEFT JOIN devices d ON d.id = t.device_id
-		WHERE ` + TranscriptCanSeeSQL
-	args := CanSeeArgs(userID)
+	filter := TranscriptScopeFilter{ProjectID: projectID}
 	if mine {
-		q += ` AND t.user_id = ?`
-		args = append(args, userID)
+		filter.Scope = "mine"
 	}
-	if repoID != nil {
-		q += ` AND t.repo_id = ?`
-		args = append(args, *repoID)
-	}
-	if projectID != nil {
-		q += ` AND ` + projectFolderSQL
-		args = append(args, *projectID)
-	}
-	if folder != nil {
-		if *folder == "" {
-			q += ` AND (t.cwd IS NULL OR t.cwd = '')`
-		} else {
-			q += ` AND t.cwd = ?`
-			args = append(args, *folder)
-		}
-	}
-	if cursor != "" {
-		ms, id, err := decodeTranscriptCursor(cursor)
-		if err != nil {
-			return nil, err
-		}
-		q += ` AND (t.created_at < ? OR (t.created_at = ? AND t.id < ?))`
-		args = append(args, ms, ms, id)
-	}
-	q += ` ORDER BY t.created_at DESC, t.id DESC LIMIT ?`
-	args = append(args, limit)
-
-	rows, err := d.Query(q, args...)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	out := []TranscriptRow{}
-	for rows.Next() {
-		tr, err := scanTranscriptRowWithUser(rows.Scan)
-		if err != nil {
-			return nil, err
-		}
-		out = append(out, *tr)
-	}
-	return out, rows.Err()
+	return d.ListVisibleTranscriptsScoped(userID, repoID, folder, filter, cursor, limit)
 }
 
 // GetTranscriptForUser 按 CanSee 谓词取单条 transcript；不可见/不存在均返回 ErrNotFound。

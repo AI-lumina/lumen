@@ -2,6 +2,7 @@ package api
 
 import (
 	"database/sql"
+	"errors"
 	"net/http"
 	"strconv"
 	"time"
@@ -116,16 +117,32 @@ func (s *Server) handleStatsOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	user := UserFrom(r)
+	filter, err := s.parseTranscriptScopeFilter(r, user.ID)
+	if errors.Is(err, errScopeBadRequest) {
+		writeErr(w, 400, "bad_request")
+		return
+	}
+	if errors.Is(err, errScopeProjectNotFound) {
+		writeErr(w, 404, "not_found")
+		return
+	}
+	if err != nil {
+		writeCollabErr(w, err)
+		return
+	}
 	var cond string
 	var args []any
 	if user.Role == "admin" {
-		// 管理员全库可见，免去 5 分支 TranscriptCanSeeSQL 干扰索引选择。
+		// 管理员全库可见，免去 6 分支 TranscriptCanSeeSQL 干扰索引选择。
 		cond = `t.created_at > ?`
 		args = []any{windowStart}
 	} else {
 		cond = `t.created_at > ? AND ` + db.TranscriptCanSeeSQL
 		args = append([]any{windowStart}, db.CanSeeArgs(user.ID)...)
 	}
+	extraSQL, extraArgs := filter.AppendSQL(user.ID)
+	cond += extraSQL
+	args = append(args, extraArgs...)
 	if q.Has("folder") {
 		if folder := q.Get("folder"); folder == "" {
 			cond += ` AND (t.cwd IS NULL OR t.cwd = '')`

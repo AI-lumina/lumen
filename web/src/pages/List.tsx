@@ -4,7 +4,7 @@
 import { useEffect, useMemo, useRef } from "react";
 import type { MouseEvent } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Link, useSearchParams } from "react-router-dom";
+import { Link, useLocation, useSearchParams } from "react-router-dom";
 import { api, isLoginRequiredError, isServerNotConfiguredError } from "../api";
 import type { TranscriptRow } from "../types";
 import {
@@ -16,6 +16,7 @@ import {
 } from "../lib/format";
 import { folderName } from "../lib/folder";
 import { matchesTranscriptSearch } from "../lib/session-tree";
+import { appendSessionScopeQuery } from "../lib/session-scope";
 import StatsCards from "../components/StatsCards";
 import SourceBadge from "../components/SourceBadge";
 import LoginPrompt from "../components/LoginPrompt";
@@ -41,6 +42,7 @@ function MoreDotsIcon() {
 }
 
 export default function List() {
+  const location = useLocation();
   const [searchParams] = useSearchParams();
   const folder = searchParams.has("folder") ? (searchParams.get("folder") ?? "") : null;
   const { openLoginModal } = useLoginModal();
@@ -48,6 +50,9 @@ export default function List() {
     folders,
     folderNames,
     foldersError,
+    scopeState,
+    scopeKey,
+    loggedIn,
     repo,
     setRepo,
     repoNames,
@@ -68,9 +73,10 @@ export default function List() {
   const activeFolder = folder === null ? null : folders.find((f) => f.key === folderKey);
 
   const tq = useInfiniteQuery({
-    queryKey: ["transcripts", folder, repo],
+    queryKey: ["transcripts", scopeKey, folder, repo],
     queryFn: ({ pageParam, signal }) => {
       const qs = new URLSearchParams({ limit: String(PAGE_SIZE) });
+      appendSessionScopeQuery(qs, scopeState, loggedIn);
       if (folder !== null) qs.set("folder", folder);
       if (repo) qs.set("repo", repo);
       if (pageParam) qs.set("cursor", String(pageParam));
@@ -136,8 +142,8 @@ export default function List() {
         </p>
       )}
 
-      {/* 统计卡片区（跟随选中文件夹；个人/团队 + 7/30 天窗口 + daily 柱状图） */}
-      <StatsCards folder={folder} />
+      {/* 统计卡片区（跟随选中视角与文件夹；个人/团队 + 7/30 天窗口 + daily 柱状图） */}
+      <StatsCards folder={folder} scopeState={scopeState} loggedIn={loggedIn} />
 
       {folder !== null && (
         <div className="mb-3 flex flex-wrap items-baseline gap-2">
@@ -262,7 +268,7 @@ export default function List() {
             }}
             className="group flex items-stretch rounded-lg border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-zinc-600 [content-visibility:auto] [contain-intrinsic-size:auto_76px]"
           >
-            <Link to={`/t/${t.id}`} className="block min-w-0 flex-1 px-4 py-3">
+            <Link to={{ pathname: `/t/${t.id}`, search: location.search }} className="block min-w-0 flex-1 px-4 py-3">
               <div className="flex items-center justify-between gap-3">
                 <div className="flex min-w-0 items-center gap-2">
                   <SourceBadge source={t.source} />

@@ -3,10 +3,11 @@
 // 数据源：GET /api/admin/devices、GET /api/admin/devices/{id}/online（均需 admin 权限）。
 
 import { useMemo, useState } from "react";
-import { keepPreviousData, useQuery } from "@tanstack/react-query";
+import { keepPreviousData, useMutation, useQuery, useQueryClient } from "@tanstack/react-query";
 import { api } from "../api";
 import { formatDateTime } from "../lib/format";
 import { AGENT_LABEL } from "../lib/shares";
+import { formatDeptSelectLabel } from "../lib/departments";
 import {
   DEVICE_WINDOW_OPTIONS,
   UNBOUND_MEMBER_FILTER,
@@ -22,6 +23,8 @@ import type {
   AdminDeviceOnlineDetail,
   AdminDeviceRow,
   AdminDevicesOverview,
+  DepartmentNode,
+  DepartmentsResponse,
 } from "../types";
 
 type ViewMode = "devices" | "members";
@@ -62,12 +65,30 @@ export default function AdminDevicesTab() {
   const [expandedId, setExpandedId] = useState<string | null>(null);
   const [unboundSectionOpen, setUnboundSectionOpen] = useState<boolean>(true);
 
+  const qc = useQueryClient();
   const q = useQuery({
     queryKey: ["admin-devices", days],
     queryFn: ({ signal }) =>
       api<AdminDevicesOverview>(`/api/admin/devices?days=${days}`, { signal }),
     refetchInterval: 30_000,
     placeholderData: keepPreviousData,
+  });
+  const deptsQ = useQuery({
+    queryKey: ["departments"],
+    queryFn: () => api<DepartmentsResponse>("/api/departments"),
+  });
+  const departments = deptsQ.data?.departments ?? [];
+  const devDeptMut = useMutation({
+    mutationFn: ({ id, departmentId }: { id: string; departmentId: string | null }) =>
+      api(`/api/admin/devices/${id}/department`, {
+        method: "PUT",
+        body: JSON.stringify({ departmentId }),
+      }),
+    onSettled: () => {
+      void qc.invalidateQueries({ queryKey: ["admin-devices"] });
+      void qc.invalidateQueries({ queryKey: ["departments"] });
+      void qc.invalidateQueries({ queryKey: ["transcript-scopes"] });
+    },
   });
 
   const data = q.data;
@@ -311,6 +332,13 @@ export default function AdminDevicesTab() {
               showOwner
               expanded={expandedId === d.id}
               onToggle={() => toggleExpand(d.id)}
+              departments={departments}
+              deptPending={devDeptMut.isPending && devDeptMut.variables?.id === d.id}
+              onDeptChange={
+                d.user == null
+                  ? (departmentId) => devDeptMut.mutate({ id: d.id, departmentId })
+                  : undefined
+              }
             />
           ))}
         </div>
@@ -403,6 +431,11 @@ export default function AdminDevicesTab() {
                       showOwner={false}
                       expanded={expandedId === d.id}
                       onToggle={() => toggleExpand(d.id)}
+                      departments={departments}
+                      deptPending={devDeptMut.isPending && devDeptMut.variables?.id === d.id}
+                      onDeptChange={(departmentId) =>
+                        devDeptMut.mutate({ id: d.id, departmentId })
+                      }
                     />
                   ))}
                 </div>
@@ -446,6 +479,9 @@ function DeviceMonitorRow({
   showOwner,
   expanded,
   onToggle,
+  departments,
+  deptPending,
+  onDeptChange,
 }: {
   device: AdminDeviceRow;
   serverNow: number;
@@ -454,6 +490,9 @@ function DeviceMonitorRow({
   showOwner: boolean;
   expanded: boolean;
   onToggle: () => void;
+  departments?: DepartmentNode[];
+  deptPending?: boolean;
+  onDeptChange?: (departmentId: string | null) => void;
 }) {
   return (
     <div className="rounded-lg border border-zinc-800 bg-zinc-900/50 transition-colors hover:border-zinc-700">
@@ -489,6 +528,14 @@ function DeviceMonitorRow({
                   未绑定
                 </span>
               ))}
+            {device.departmentPath && (
+              <span
+                className="max-w-44 truncate rounded border border-zinc-800 bg-zinc-950 px-1.5 py-0.5 text-[11px] text-zinc-400"
+                title={device.departmentPath}
+              >
+                {device.departmentPath}
+              </span>
+            )}
           </div>
           <div className="mt-1 flex flex-wrap items-center gap-x-2 gap-y-0.5 text-xs text-zinc-500">
             <span>{device.platform}</span>
@@ -543,7 +590,32 @@ function DeviceMonitorRow({
         </div>
       </button>
 
-      {expanded && <DeviceOnlineDetailPanel deviceId={device.id} days={days} />}
+      {expanded && (
+        <>
+          {device.user == null && onDeptChange && departments && departments.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-zinc-800 bg-zinc-900/60 px-4 py-2 text-xs">
+              <span className="text-zinc-400">未绑定设备预归属部门：</span>
+              <select
+                value={device.departmentId ?? ""}
+                disabled={deptPending}
+                onChange={(e) => onDeptChange(e.target.value || null)}
+                className={selectCls}
+              >
+                <option value="">未分配部门</option>
+                {departments.map((dept) => (
+                  <option key={dept.id} value={dept.id}>
+                    {formatDeptSelectLabel(dept)}
+                  </option>
+                ))}
+              </select>
+              <span className="text-[11px] text-zinc-500">
+                设备登录后将自动跟随所绑定成员的部门。
+              </span>
+            </div>
+          )}
+          <DeviceOnlineDetailPanel deviceId={device.id} days={days} />
+        </>
+      )}
     </div>
   );
 }

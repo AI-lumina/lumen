@@ -58,12 +58,14 @@ const MemberTable = memo(function MemberTable({
   onPick: (target: DrillTarget) => void;
   picked: DrillTarget | null;
 }) {
+  const hasDept = rows.some((r) => Boolean(r.departmentPath));
   return (
     <div className="overflow-x-auto">
       <table className="w-full min-w-max text-left text-xs">
         <thead>
           <tr className="border-b border-zinc-800 text-zinc-500">
             <th className="px-2 py-1.5 font-medium">成员</th>
+            {hasDept && <th className="px-2 py-1.5 font-medium">部门</th>}
             {COLUMNS.map((c) => (
               <th key={c.key} className="px-2 py-1.5 font-medium">
                 <button
@@ -93,6 +95,14 @@ const MemberTable = memo(function MemberTable({
                   </span>
                 )}
               </td>
+              {hasDept && (
+                <td
+                  className="max-w-44 truncate px-2 py-1.5 text-zinc-400"
+                  title={row.departmentPath || "未分配部门"}
+                >
+                  {row.departmentPath || "—"}
+                </td>
+              )}
               {COLUMNS.map((c) => {
                 const target = drillOf(row, c.key);
                 return (

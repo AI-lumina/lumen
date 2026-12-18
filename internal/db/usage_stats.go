@@ -20,6 +20,8 @@ var ErrForbidden = errors.New("db: forbidden")
 
 type UsageMember struct {
 	User              task.UserRef `json:"user"`
+	DepartmentID      *string      `json:"departmentId,omitempty"`
+	DepartmentPath    string       `json:"departmentPath,omitempty"`
 	ActiveDays        int64        `json:"activeDays"`
 	Sessions          int64        `json:"sessions"`
 	Prompts           int64        `json:"prompts"`
@@ -118,11 +120,12 @@ type UsageOverview struct {
 
 // UsageScope 是统计页选定的范围（设计 §5）。三个查询共用这一份判定，别处不得另写条件。
 type UsageScope struct {
-	Kind      string // me | team | project | device
-	ProjectID string // 仅 project
-	UserID    string // 调用者
-	DeviceID  string // 仅 device
-	Member    string // 按人筛选（仅 team | project）：只看这个成员的数字；空 = 范围内全部人。me/device 恒不按人筛
+	Kind         string // me | team | department | project | device
+	ProjectID    string // 仅 project
+	DepartmentID string // 仅 department（含子孙部门）
+	UserID       string // 调用者
+	DeviceID     string // 仅 device
+	Member       string // 按人筛选（仅 team | department | project）：只看这个成员的数字；空 = 范围内全部人
 }
 
 // ResolveDeviceUsageScope 构造设备态统计范围：严格限定本设备未归属（user_id IS NULL）的会话。
@@ -130,13 +133,17 @@ func ResolveDeviceUsageScope(deviceID string) *UsageScope {
 	return &UsageScope{Kind: "device", DeviceID: deviceID}
 }
 
-// ResolveUsageScope 判定调用者能不能选这个范围：
-//
-//	ErrNotFound  scope=project 但调用者看不到这个项目（不存在，或不是成员）
-//	ErrForbidden scope=team 而调用者不是站点管理员；或 scope=project 而调用者只是项目普通成员
-//
-// 参数本身的合法性（scope 的取值、project 是否缺失）由 HTTP 层负责。已归档项目照常可看。
+// ResolveUsageScope 兼容原有签名（不含 department 范围）。
 func (d *DB) ResolveUsageScope(userID, scope, projectID string) (*UsageScope, error) {
+	return d.ResolveUsageScopeWithDept(userID, scope, projectID, "")
+}
+
+// ResolveUsageScopeWithDept 判定调用者能不能选这个范围：
+//
+//	ErrNotFound  scope=project 但调用者看不到这个项目；或 scope=department 但部门不存在
+//	ErrForbidden scope=team 而非站点管理员；scope=project 而非项目管理员；
+//	             scope=department 而既不是站点管理员也不是该部门（或其上级部门）负责人
+func (d *DB) ResolveUsageScopeWithDept(userID, scope, projectID, departmentID string) (*UsageScope, error) {
 	s := &UsageScope{Kind: scope, UserID: userID}
 	switch scope {
 	case "me":
@@ -149,6 +156,35 @@ func (d *DB) ResolveUsageScope(userID, scope, projectID string) (*UsageScope, er
 		if u.Role != "admin" {
 			return nil, ErrForbidden
 		}
+		return s, nil
+	case "department":
+		if _, err := d.GetDepartment(departmentID); err != nil {
+			if errors.Is(err, ErrDeptNotFound) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+		u, err := d.GetUser(userID)
+		if err != nil {
+			return nil, err
+		}
+		if u.Role != "admin" {
+			managed, err := d.ManagedDepartmentIDs(userID)
+			if err != nil {
+				return nil, err
+			}
+			allowed := false
+			for _, id := range managed {
+				if id == departmentID {
+					allowed = true
+					break
+				}
+			}
+			if !allowed {
+				return nil, ErrForbidden
+			}
+		}
+		s.DepartmentID = departmentID
 		return s, nil
 	case "project":
 		seen, err := d.CanSeeProject(userID, projectID)
@@ -198,6 +234,15 @@ func (s *UsageScope) sessionCond() (string, []any) {
 		return `t.user_id = ? AND ` + TranscriptCanSeeSQL, append([]any{s.UserID}, CanSeeArgs(s.UserID)...)
 	case "device":
 		return `t.device_id = ? AND t.user_id IS NULL`, []any{s.DeviceID}
+	case "department":
+		return s.byMember(`EXISTS (
+			WITH RECURSIVE sub_depts(id) AS (
+				SELECT id FROM departments WHERE id = ?
+				UNION ALL
+				SELECT c.id FROM departments c JOIN sub_depts s ON c.parent_id = s.id
+			)
+			SELECT 1 FROM sub_depts sd JOIN users du ON du.department_id = sd.id WHERE du.id = t.user_id
+		)`, []any{s.DepartmentID})
 	case "project":
 		return s.byMember(projectFolderSQL, []any{s.ProjectID})
 	}
@@ -218,6 +263,16 @@ func (s *UsageScope) taskScopeCond() (string, []any) {
 	switch s.Kind {
 	case "me":
 		return `k.deleted_at IS NULL AND ` + TaskCanSeeSQL, TaskCanSeeArgs(s.UserID)
+	case "department":
+		return `k.deleted_at IS NULL AND EXISTS (
+			WITH RECURSIVE sub_depts(id) AS (
+				SELECT id FROM departments WHERE id = ?
+				UNION ALL
+				SELECT c.id FROM departments c JOIN sub_depts s ON c.parent_id = s.id
+			)
+			SELECT 1 FROM sub_depts sd JOIN users du ON du.department_id = sd.id
+			WHERE du.id = k.assignee_id OR du.id = k.created_by
+		)`, []any{s.DepartmentID}
 	case "project":
 		return `k.deleted_at IS NULL AND k.project_id = ?`, []any{s.ProjectID}
 	}
@@ -266,11 +321,15 @@ func boolPtr(v bool) *bool          { return &v }
 
 // ---- 汇总 ----
 
-// usageMemberRows 取成员表的行：team 是全部用户，project 是项目现任成员（带关联目录数），
-// me 只有本人。按用户名升序；没有会话的成员也在。
+// usageMemberRows 取成员表的行：team 是全部用户，department 是该部门及子部门成员，
+// project 是项目现任成员（带关联目录数），me 只有本人。按用户名升序；没有会话的成员也在。
 func (d *DB) usageMemberRows(s *UsageScope) ([]UsageMember, error) {
+	deptPaths, err := d.DepartmentPathMap()
+	if err != nil {
+		return nil, err
+	}
 	if s.Kind == "project" {
-		rows, err := d.Query(`SELECT u.id, u.username, u.display_name,
+		rows, err := d.Query(`SELECT u.id, u.username, u.display_name, u.department_id,
 			(SELECT COUNT(*) FROM project_folders pf WHERE pf.project_id = pm.project_id AND pf.user_id = u.id)
 			FROM project_members pm JOIN users u ON u.id = pm.user_id
 			WHERE pm.project_id = ? ORDER BY u.username, u.id`, s.ProjectID)
@@ -281,18 +340,39 @@ func (d *DB) usageMemberRows(s *UsageScope) ([]UsageMember, error) {
 		out := []UsageMember{}
 		for rows.Next() {
 			var m UsageMember
+			var deptID sql.NullString
 			var folders int64
-			if err := rows.Scan(&m.User.ID, &m.User.Username, &m.User.DisplayName, &folders); err != nil {
+			if err := rows.Scan(&m.User.ID, &m.User.Username, &m.User.DisplayName, &deptID, &folders); err != nil {
 				return nil, err
+			}
+			if deptID.Valid && deptID.String != "" {
+				v := deptID.String
+				m.DepartmentID = &v
+				m.DepartmentPath = deptPaths[v]
 			}
 			m.FoldersLinked = int64Ptr(folders)
 			out = append(out, m)
 		}
 		return out, rows.Err()
 	}
-	q, args := `SELECT id, username, display_name FROM users ORDER BY username, id`, []any{}
-	if s.Kind == "me" {
-		q, args = `SELECT id, username, display_name FROM users WHERE id = ?`, []any{s.UserID}
+	var q string
+	var args []any
+	switch s.Kind {
+	case "me":
+		q, args = `SELECT id, username, display_name, department_id FROM users WHERE id = ?`, []any{s.UserID}
+	case "department":
+		q = `WITH RECURSIVE sub_depts(id) AS (
+			SELECT id FROM departments WHERE id = ?
+			UNION ALL
+			SELECT c.id FROM departments c JOIN sub_depts s ON c.parent_id = s.id
+		)
+		SELECT u.id, u.username, u.display_name, u.department_id
+		FROM users u
+		JOIN sub_depts sd ON sd.id = u.department_id
+		ORDER BY u.username, u.id`
+		args = []any{s.DepartmentID}
+	default:
+		q, args = `SELECT id, username, display_name, department_id FROM users ORDER BY username, id`, []any{}
 	}
 	rows, err := d.Query(q, args...)
 	if err != nil {
@@ -302,8 +382,14 @@ func (d *DB) usageMemberRows(s *UsageScope) ([]UsageMember, error) {
 	out := []UsageMember{}
 	for rows.Next() {
 		var m UsageMember
-		if err := rows.Scan(&m.User.ID, &m.User.Username, &m.User.DisplayName); err != nil {
+		var deptID sql.NullString
+		if err := rows.Scan(&m.User.ID, &m.User.Username, &m.User.DisplayName, &deptID); err != nil {
 			return nil, err
+		}
+		if deptID.Valid && deptID.String != "" {
+			v := deptID.String
+			m.DepartmentID = &v
+			m.DepartmentPath = deptPaths[v]
 		}
 		out = append(out, m)
 	}
@@ -384,6 +470,18 @@ func (d *DB) usageDailyStats(s *UsageScope, w UsageWindow, bs []usageTrendBucket
 			FROM transcript_daily_activity da
 			WHERE da.day >= ? AND da.day <= ? AND da.device_id = ? AND da.user_id = ''`
 		args = []any{fromDay, toDay, s.DeviceID}
+	case "department":
+		q = `WITH RECURSIVE sub_depts(id) AS (
+			SELECT id FROM departments WHERE id = ?
+			UNION ALL
+			SELECT c.id FROM departments c JOIN sub_depts s ON c.parent_id = s.id
+		)
+		SELECT da.day, da.user_id, da.transcript_id, da.is_active, da.work_ms
+		FROM transcript_daily_activity da
+		JOIN users du ON du.id = da.user_id
+		JOIN sub_depts sd ON sd.id = du.department_id
+		WHERE da.day >= ? AND da.day <= ?`
+		args = []any{s.DepartmentID, fromDay, toDay}
 	case "project":
 		q = `SELECT da.day, da.user_id, da.transcript_id, da.is_active, da.work_ms
 			FROM transcript_daily_activity da

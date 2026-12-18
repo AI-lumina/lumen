@@ -23,7 +23,7 @@ func (s *Server) usageParams(w http.ResponseWriter, r *http.Request) (*db.UsageS
 	}
 	days := usageDefaultDays
 	switch scope {
-	case "me", "team", "project":
+	case "me", "team", "department", "project":
 	default:
 		writeErr(w, 400, "bad_request")
 		return nil, db.UsageWindow{}, false
@@ -47,7 +47,11 @@ func (s *Server) usageParams(w http.ResponseWriter, r *http.Request) (*db.UsageS
 		writeErr(w, 400, "bad_request")
 		return nil, db.UsageWindow{}, false
 	}
-	sc, err := s.DB.ResolveUsageScope(UserFrom(r).ID, scope, q.Get("project"))
+	if scope == "department" && q.Get("department") == "" {
+		writeErr(w, 400, "bad_request")
+		return nil, db.UsageWindow{}, false
+	}
+	sc, err := s.DB.ResolveUsageScopeWithDept(UserFrom(r).ID, scope, q.Get("project"), q.Get("department"))
 	if err != nil {
 		writeCollabErr(w, err)
 		return nil, db.UsageWindow{}, false

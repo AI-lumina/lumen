@@ -38,6 +38,7 @@ func New(d *db.DB, secret string) *Server {
 			dual.Get("/repos", s.handleListRepos)
 			dual.Get("/transcripts", s.handleListTranscripts)
 			dual.Get("/transcripts/folders", s.handleListFolders)
+			dual.Get("/transcripts/scopes", s.handleListTranscriptScopes)
 			dual.Get("/transcripts/{id}", s.handleGetTranscript)
 			dual.Get("/stats/overview", s.handleStatsOverview)
 			// 统计页（AI 使用观察）：一页汇总 + 两个下钻列表。
@@ -76,6 +77,7 @@ func New(d *db.DB, secret string) *Server {
 			// 普通成员分享自己的会话：单会话/整文件夹，指定成员/全体成员。
 			// 与技能资源库的 /api/shares 分开命名，避免两套「分享」混淆。
 			prot.Get("/users/directory", s.handleUserDirectory)
+			prot.Get("/departments", s.handleListDepartments)
 			prot.Get("/session-shares", s.handleListSessionShares)
 			prot.Post("/session-shares", s.handleCreateSessionShare)
 			prot.Delete("/session-shares/{id}", s.handleDeleteSessionShare)
@@ -180,6 +182,13 @@ func New(d *db.DB, secret string) *Server {
 				admin.Get("/admin/users", s.handleAdminListUsers)
 				admin.Post("/admin/users", s.handleAdminCreateUser)
 				admin.Put("/admin/users/{id}/role", s.handleAdminSetRole)
+				admin.Put("/admin/users/{id}/department", s.handleAdminSetUserDepartment)
+				admin.Post("/admin/users/batch-department", s.handleAdminBatchSetUsersDepartment)
+				admin.Post("/admin/departments", s.handleAdminCreateDepartment)
+				admin.Post("/admin/departments/batch-paths", s.handleAdminBatchCreateDepartments)
+				admin.Patch("/admin/departments/{id}", s.handleAdminUpdateDepartment)
+				admin.Delete("/admin/departments/{id}", s.handleAdminDeleteDepartment)
+				admin.Put("/admin/departments/{id}/managers", s.handleAdminSetDepartmentManagers)
 				admin.Delete("/admin/transcripts/{id}", s.handleAdminDeleteTranscript)
 				admin.Get("/admin/acl", s.handleAdminGetACL)
 				admin.Put("/admin/acl", s.handleAdminPutACL)
@@ -189,6 +198,7 @@ func New(d *db.DB, secret string) *Server {
 				admin.Post("/admin/users/{id}/reset-password", s.handleAdminResetPassword)
 				admin.Delete("/admin/users/{id}", s.handleAdminDeleteUser)
 				admin.Get("/admin/devices", s.handleAdminListDevices)
+				admin.Put("/admin/devices/{id}/department", s.handleAdminSetDeviceDepartment)
 				admin.Get("/admin/devices/{id}/online", s.handleAdminDeviceOnline)
 				admin.Post("/admin/experts/{id}/approve", s.handleAdminExpertApprove)
 				admin.Post("/admin/experts/{id}/reject", s.handleAdminExpertReject)

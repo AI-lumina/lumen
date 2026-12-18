@@ -3,9 +3,9 @@
 // 点击会话直接进入详情（/t/:id），右键会话或文件夹可弹出上下文菜单（关联任务 / 分享等）。
 
 import { useMemo } from "react";
-import type { MouseEvent } from "react";
+import type { MouseEvent, ReactNode } from "react";
 import { useInfiniteQuery } from "@tanstack/react-query";
-import { Link } from "react-router-dom";
+import { Link, useLocation } from "react-router-dom";
 import { api, isLoginRequiredError, isServerNotConfiguredError } from "../api";
 import type { FolderGroup, TranscriptRow } from "../types";
 import { folderName, folderParent } from "../lib/folder";
@@ -17,6 +17,11 @@ import {
   transcriptAuthorLabel,
 } from "../lib/format";
 import { compactSourceMeta, matchesTranscriptSearch } from "../lib/session-tree";
+import {
+  appendSessionScopeQuery,
+  sessionScopeQueryKey,
+  type SessionScopeState,
+} from "../lib/session-scope";
 
 const FOLDER_PAGE_SIZE = 15;
 
@@ -89,6 +94,8 @@ function FolderSessionsList({
   search,
   folderNames,
   meName,
+  loggedIn,
+  scopeState,
   activeTranscriptId,
   onSelectSession,
   onSessionContextMenu,
@@ -98,17 +105,22 @@ function FolderSessionsList({
   search: string;
   folderNames: ReadonlyMap<string, string>;
   meName: string;
+  loggedIn: boolean;
+  scopeState: SessionScopeState;
   activeTranscriptId: string | null;
   onSelectSession?: () => void;
   onSessionContextMenu: (x: number, y: number, row: TranscriptRow) => void;
 }) {
+  const location = useLocation();
+  const scopeKey = sessionScopeQueryKey(scopeState, loggedIn);
   const q = useInfiniteQuery({
-    queryKey: ["transcripts", "folder-tree", folder.key, repo],
+    queryKey: ["transcripts", "folder-tree", scopeKey, folder.key, repo],
     queryFn: ({ pageParam, signal }) => {
       const qs = new URLSearchParams({
         limit: String(FOLDER_PAGE_SIZE),
         folder: folder.key,
       });
+      appendSessionScopeQuery(qs, scopeState, loggedIn);
       if (repo) qs.set("repo", repo);
       if (pageParam) qs.set("cursor", String(pageParam));
       return api<TranscriptsPage>(`/api/transcripts?${qs.toString()}`, { signal });
@@ -204,7 +216,7 @@ function FolderSessionsList({
               />
             )}
             <Link
-              to={`/t/${t.id}`}
+              to={{ pathname: `/t/${t.id}`, search: location.search }}
               onClick={onSelectSession}
               title={tooltip}
               className="block min-w-0 flex-1 py-1.5 pl-2 pr-7"
@@ -278,6 +290,9 @@ export interface FolderSidebarProps {
   repo: string;
   search: string;
   meName: string;
+  loggedIn: boolean;
+  scopeState: SessionScopeState;
+  scopeSlot?: ReactNode;
   loading: boolean;
   error: boolean;
   onSelectAll: () => void;
@@ -301,6 +316,9 @@ export default function FolderSidebar({
   repo,
   search,
   meName,
+  loggedIn,
+  scopeState,
+  scopeSlot,
   loading,
   error,
   onSelectAll,
@@ -319,6 +337,7 @@ export default function FolderSidebar({
   return (
     <aside className={className}>
       <div className="sticky top-4 flex max-h-[calc(100vh-2rem)] flex-col rounded-xl border border-zinc-800 bg-zinc-900/30 p-2">
+        {scopeSlot}
         <div className="mb-1 flex items-center justify-between gap-1 px-2 py-1">
           <div className="flex items-center gap-1.5">
             <span className="text-[10px] font-medium uppercase tracking-wider text-zinc-500">
@@ -489,6 +508,8 @@ export default function FolderSidebar({
                         search={search}
                         folderNames={folderNames}
                         meName={meName}
+                        loggedIn={loggedIn}
+                        scopeState={scopeState}
                         activeTranscriptId={activeTranscriptId}
                         onSelectSession={onSelectSession}
                         onSessionContextMenu={onSessionContextMenu}

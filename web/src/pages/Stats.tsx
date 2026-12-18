@@ -16,7 +16,8 @@ import {
 import { inShell } from "../shell";
 import LoginPrompt from "../components/LoginPrompt";
 import { useLoginModal } from "../components/LoginModal";
-import type { ProjectSummary, UsageOverview } from "../types";
+import type { DepartmentsResponse, ProjectSummary, UsageOverview } from "../types";
+import { formatDeptSelectLabel } from "../lib/departments";
 import {
   USAGE_DAYS,
   drillKey,
@@ -63,6 +64,7 @@ export default function Stats() {
     const q = new URLSearchParams(rawSearch);
     const sc = q.get("scope");
     if (sc === "me") return true;
+    if (!inShell && sc === "department" && !!q.get("department")) return true;
     return !inShell && sc === "project" && !!q.get("project");
   }, [rawSearch]);
   // 范围缺省随角色：站点管理员进「全站」，其他人进「我的」；桌面壳未登录锁定 scope = "me"。
@@ -77,10 +79,16 @@ export default function Stats() {
   const [sortDir, setSortDir] = useState<"asc" | "desc">("desc");
   const [picked, setPicked] = useState<DrillTarget | null>(null);
 
-  // 范围下拉的候选：仅在已登录时拉取项目列表，未登录设备态跳过 /api/projects。
+  // 范围下拉的候选：仅在已登录时拉取项目与部门列表，未登录设备态跳过。
   const projectsQ = useQuery({
     queryKey: ["projects"],
     queryFn: ({ signal }) => api<{ projects: ProjectSummary[] }>("/api/projects", { signal }),
+    enabled: loggedIn,
+    retry: false,
+  });
+  const deptsQ = useQuery({
+    queryKey: ["departments"],
+    queryFn: ({ signal }) => api<DepartmentsResponse>("/api/departments", { signal }),
     enabled: loggedIn,
     retry: false,
   });
@@ -88,7 +96,13 @@ export default function Stats() {
     () => (projectsQ.data?.projects ?? []).filter((p) => isAdmin || p.role === "admin"),
     [projectsQ.data, isAdmin],
   );
-  const showScope = loggedIn && (isAdmin || manageable.length > 0);
+  const manageableDepts = useMemo(() => {
+    const all = deptsQ.data?.departments ?? [];
+    if (isAdmin) return all;
+    const managedSet = new Set(deptsQ.data?.managedDepartmentIds ?? []);
+    return all.filter((d) => managedSet.has(d.id));
+  }, [deptsQ.data, isAdmin]);
+  const showScope = loggedIn && (isAdmin || manageable.length > 0 || manageableDepts.length > 0);
   const isMe = params.scope === "me";
   // 按人筛选：管理范围里只看一个成员。只看一个人时（「我的」或按人筛选），趋势的活跃数是活跃天数。
   const filtering = !isMe && !!params.user;
@@ -105,7 +119,12 @@ export default function Stats() {
 
   const query = usageQuery(params);
   // 下钻明细点的是哪一行就带谁的 user，底下的查询串不能再带筛选的那个人。
-  const base = usageQuery({ scope: params.scope, project: params.project, days: params.days });
+  const base = usageQuery({
+    scope: params.scope,
+    project: params.project,
+    department: params.department,
+    days: params.days,
+  });
   const q = useQuery({
     queryKey: ["usage", query],
     queryFn: ({ signal }) => api<UsageOverview>(`/api/stats/usage?${query}`, { signal }),
@@ -153,17 +172,24 @@ export default function Stats() {
     q.error instanceof ApiError &&
     (q.error.status === 403 || q.error.status === 404) &&
     q.error.code !== "endpoint_missing";
-  const selectValue = params.scope === "project" ? `project:${params.project}` : params.scope;
-  // 网址里的项目不在候选里（例如已归档）：补一个占位选项，下拉才显示得出当前值。
+  const selectValue =
+    params.scope === "project"
+      ? `project:${params.project}`
+      : params.scope === "department"
+        ? `department:${params.department}`
+        : params.scope;
+  // 网址里的项目/部门不在候选里时补一个占位选项，下拉才显示得出当前值。
   const projectMissing =
     params.scope === "project" && !manageable.some((p) => p.id === params.project);
+  const deptMissing =
+    params.scope === "department" && !manageableDepts.some((d) => d.id === params.department);
 
   const drilldown = picked && (
     <Drilldown
       key={drillKey(picked)}
       query={base}
       target={picked}
-      showProject={params.scope === "team"}
+      showProject={params.scope === "team" || params.scope === "department"}
       onClose={closeDrilldown}
     />
   );
@@ -182,6 +208,12 @@ export default function Stats() {
                 const v = e.target.value;
                 if (v === "me" || v === "team") {
                   go({ scope: v, days: params.days });
+                } else if (v.startsWith("department:")) {
+                  go({
+                    scope: "department",
+                    department: v.slice("department:".length),
+                    days: params.days,
+                  });
                 } else {
                   go({ scope: "project", project: v.slice("project:".length), days: params.days });
                 }
@@ -191,11 +223,25 @@ export default function Stats() {
             >
               <option value="me">我的</option>
               {isAdmin && <option value="team">全站</option>}
-              {manageable.map((p) => (
-                <option key={p.id} value={`project:${p.id}`}>
-                  项目：{p.name}
-                </option>
-              ))}
+              {manageableDepts.length > 0 && (
+                <optgroup label="组织部门（含子部门）">
+                  {manageableDepts.map((d) => (
+                    <option key={d.id} value={`department:${d.id}`}>
+                      {formatDeptSelectLabel(d)}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
+              {deptMissing && <option value={selectValue}>指定部门</option>}
+              {manageable.length > 0 && (
+                <optgroup label="协作项目">
+                  {manageable.map((p) => (
+                    <option key={p.id} value={`project:${p.id}`}>
+                      项目：{p.name}
+                    </option>
+                  ))}
+                </optgroup>
+              )}
               {projectMissing && <option value={selectValue}>项目</option>}
             </select>
           )}
