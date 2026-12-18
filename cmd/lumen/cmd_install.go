@@ -1,109 +1,144 @@
 package main
 
 import (
-	"errors"
+	"bytes"
+	"encoding/xml"
 	"fmt"
 	"io"
+	"io/fs"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"strings"
 )
 
-const runKeyPath = `HKCU\Software\Microsoft\Windows\CurrentVersion\Run`
-const runValueName = "LumenWatcher"
+const launchAgentLabel = "com.lumen.watcher"
 
-// cmdInstall 实现 lumen install（Windows 自举三步，全部幂等）：
-// 1) 自复制到 %LOCALAPPDATA%\Programs\lumen\lumen.exe（Run 键需要稳定路径）
-// 2) reg add HKCU Run 键："<path>" watch --quiet
-// 3) 未运行时 detached 拉起一次
-func cmdInstall(_ []string) error {
-	if runtime.GOOS != "windows" {
-		return errors.New("lumen install 仅支持 Windows（自启动依赖注册表 HKCU Run 键）")
-	}
-
-	self, err := os.Executable()
-	if err != nil {
-		return err
-	}
-	if self, err = filepath.Abs(self); err != nil {
-		return err
-	}
-
-	localAppData := os.Getenv("LOCALAPPDATA")
-	if localAppData == "" {
-		return errors.New("未找到 %LOCALAPPDATA% 环境变量")
-	}
-	targetDir := filepath.Join(localAppData, "Programs", "lumen")
-	target := filepath.Join(targetDir, "lumen.exe")
-
-	// 1) 自复制（已在目标位置则跳过）
-	if err := os.MkdirAll(targetDir, 0o755); err != nil {
-		return err
-	}
-	// 包里的 defaults.json（默认服务器地址）跟着安装：只在目标还没有时拷贝，
-	// 设备上改过的配置不会被升级覆盖。
-	if src := filepath.Join(filepath.Dir(self), "defaults.json"); src != filepath.Join(targetDir, "defaults.json") {
-		if data, err := os.ReadFile(src); err == nil {
-			dst := filepath.Join(targetDir, "defaults.json")
-			if _, err := os.Stat(dst); os.IsNotExist(err) {
-				if err := os.WriteFile(dst, data, 0o644); err == nil {
-					fmt.Println("已安装默认配置：", dst)
-				}
-			}
-		}
-	}
-	if samePath(self, target) {
-		fmt.Println("已位于稳定路径：", target, "（跳过复制）")
-	} else {
-		if err := copyFile(self, target); err != nil {
-			return fmt.Errorf("复制到 %s 失败：%v（若 lumen.exe 正在运行，先执行 taskkill /IM lumen.exe /F 再 install）", target, err)
-		}
-		fmt.Println("已安装到：", target)
-	}
-
-	// 同步刷新已装 lumen MCP 的客户端命令路径指向稳定路径，避免原下载包删除后路径失效。
-	if refreshed, failed := refreshInstalledMCPPaths(target); len(refreshed) > 0 || len(failed) > 0 {
-		if len(refreshed) > 0 {
-			fmt.Printf("已将 %s 的 lumen MCP 路径更新为稳定路径：%s\n", strings.Join(refreshed, "、"), target)
-		}
-		if len(failed) > 0 {
-			fmt.Fprintf(os.Stderr, "提示：以下客户端的 lumen MCP 路径未能自动更新（可手动重跑 lumen mcp install）：%s\n", strings.Join(failed, "；"))
-		}
-	}
-
-	// 2) HKCU Run 自启动（/f 幂等覆盖）
-	runData := fmt.Sprintf(`"%s" watch --quiet --detach`, target) // --detach：登录拉起不弹控制台窗口
-	if out, err := exec.Command("reg", "add", runKeyPath, "/v", runValueName,
-		"/t", "REG_SZ", "/d", runData, "/f").CombinedOutput(); err != nil {
-		return fmt.Errorf("注册开机自启失败：%v\n%s", err, strings.TrimSpace(string(out)))
-	}
-	fmt.Printf("已注册开机自启：%s\\%s = %s\n", runKeyPath, runValueName, runData)
-
-	// 3) 立即拉起（已在运行则跳过——单例锁保证不重复）
-	if watcherRunning() {
-		fmt.Println("watcher 已在运行（跳过启动）")
-	} else {
-		cmd := exec.Command(target, "watch", "--quiet")
-		hideWindow(cmd)
-		if err := cmd.Start(); err != nil {
-			return fmt.Errorf("启动 watcher 失败：%v", err)
-		}
-		// 子进程错误监听：异常退出时留痕（父进程随后退出也不影响子进程运行）
-		go func() {
-			if err := cmd.Wait(); err != nil {
-				fmt.Fprintln(os.Stderr, "lumen watcher 进程退出：", err)
-			}
-		}()
-		fmt.Println("watcher 已在后台启动（watch --quiet）")
-	}
-
-	fmt.Println("\n完成。lumen status 查看状态。")
-	return nil
+// darwinInstallPlan 描述 macOS 下 lumen install 的落位方案（纯函数产出，便于跨平台单测）。
+type darwinInstallPlan struct {
+	IsBundle       bool   // 当前是否从 *.app/Contents/MacOS/<bin> 运行
+	NeedCopyBundle bool   // 是否需要把 .app 整包复制到 TargetBundle
+	SourceBundle   string // 源 .app 目录（IsBundle=true 时非空）
+	TargetBundle   string // 稳定 .app 目录（IsBundle=true 时非空）
+	TargetBin      string // 稳定可执行文件完整路径
+	CLISymlink     string // ~/.local/bin/lumen 软链路径（仅 IsBundle=true 时创建）
 }
 
-// samePath 判断两个路径是否指向同一文件（Windows 大小写不敏感）。
+// planDarwinInstall 根据当前可执行文件路径与用户家目录计算 macOS 稳定安装路径：
+//   - 若已在 ~/Applications/Lumen.app 或 /Applications/Lumen.app 内，则原地认定为稳定路径；
+//   - 若为其他位置的 .app（如 ~/Downloads/Lumen.app），则计划整包安装到 ~/Applications/Lumen.app；
+//   - 若为裸二进制，则计划复制到 ~/.local/bin/lumen。
+func planDarwinInstall(self, home string) darwinInstallPlan {
+	cleaned := filepath.Clean(self)
+	cliBin := filepath.Join(home, ".local", "bin", "lumen")
+	userApp := filepath.Join(home, "Applications", "Lumen.app")
+	systemApp := filepath.Clean("/Applications/Lumen.app")
+
+	if bundleRoot, ok := appBundleRoot(cleaned); ok {
+		binName := filepath.Base(cleaned)
+		if samePath(bundleRoot, userApp) || samePath(bundleRoot, systemApp) {
+			return darwinInstallPlan{
+				IsBundle:       true,
+				NeedCopyBundle: false,
+				SourceBundle:   bundleRoot,
+				TargetBundle:   bundleRoot,
+				TargetBin:      filepath.Join(bundleRoot, "Contents", "MacOS", binName),
+				CLISymlink:     cliBin,
+			}
+		}
+		return darwinInstallPlan{
+			IsBundle:       true,
+			NeedCopyBundle: true,
+			SourceBundle:   bundleRoot,
+			TargetBundle:   userApp,
+			TargetBin:      filepath.Join(userApp, "Contents", "MacOS", binName),
+			CLISymlink:     cliBin,
+		}
+	}
+
+	return darwinInstallPlan{
+		IsBundle:       false,
+		NeedCopyBundle: false,
+		TargetBin:      cliBin,
+	}
+}
+
+// appBundleRoot 判断 exePath 是否位于 <dir>/<Name>.app/Contents/MacOS/<bin> 结构中。
+func appBundleRoot(exePath string) (string, bool) {
+	cleaned := filepath.Clean(exePath)
+	macOSDir := filepath.Dir(cleaned)
+	if !strings.EqualFold(filepath.Base(macOSDir), "MacOS") {
+		return "", false
+	}
+	contentsDir := filepath.Dir(macOSDir)
+	if !strings.EqualFold(filepath.Base(contentsDir), "Contents") {
+		return "", false
+	}
+	bundleRoot := filepath.Dir(contentsDir)
+	base := filepath.Base(bundleRoot)
+	if len(base) <= len(".app") || !strings.EqualFold(filepath.Ext(base), ".app") {
+		return "", false
+	}
+	return bundleRoot, true
+}
+
+// findInstallDefaultsSource 按优先级查找待随 install 复制的 defaults.json 源文件。
+func findInstallDefaultsSource(self string, plan darwinInstallPlan) string {
+	var candidates []string
+	if plan.IsBundle {
+		candidates = append(candidates,
+			filepath.Join(filepath.Dir(plan.SourceBundle), "defaults.json"),
+			filepath.Join(plan.SourceBundle, "Contents", "Resources", "defaults.json"),
+		)
+	}
+	candidates = append(candidates, filepath.Join(filepath.Dir(self), "defaults.json"))
+	for _, p := range candidates {
+		if fi, err := os.Stat(p); err == nil && !fi.IsDir() {
+			return p
+		}
+	}
+	return ""
+}
+
+// renderLaunchAgentPlist 生成用户级 macOS LaunchAgent plist 内容。
+// KeepAlive 明确设为 false（与 Windows HKCU Run 一致）：登录拉起一次，避免未配置
+// 服务器时死循环重启，也不与 lumen logout / 自更新停 watcher 冲突。
+func renderLaunchAgentPlist(label, targetBin, logPath string) ([]byte, error) {
+	var buf bytes.Buffer
+	esc := func(s string) string {
+		var b bytes.Buffer
+		_ = xml.EscapeText(&b, []byte(s))
+		return b.String()
+	}
+	fmt.Fprintf(&buf, `<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>Label</key>
+	<string>%s</string>
+	<key>ProgramArguments</key>
+	<array>
+		<string>%s</string>
+		<string>watch</string>
+		<string>--quiet</string>
+	</array>
+	<key>RunAtLoad</key>
+	<true/>
+	<key>KeepAlive</key>
+	<false/>
+	<key>ProcessType</key>
+	<string>Background</string>
+	<key>StandardOutPath</key>
+	<string>%s</string>
+	<key>StandardErrorPath</key>
+	<string>%s</string>
+</dict>
+</plist>
+`, esc(label), esc(targetBin), esc(logPath), esc(logPath))
+	return buf.Bytes(), nil
+}
+
+// samePath 判断两个路径是否指向同一位置（Windows 与默认 macOS 大小写不敏感）。
 func samePath(a, b string) bool {
 	if aa, err := filepath.EvalSymlinks(a); err == nil {
 		a = aa
@@ -111,7 +146,11 @@ func samePath(a, b string) bool {
 	if bb, err := filepath.EvalSymlinks(b); err == nil {
 		b = bb
 	}
-	return strings.EqualFold(filepath.Clean(a), filepath.Clean(b))
+	ca, cb := filepath.Clean(a), filepath.Clean(b)
+	if runtime.GOOS == "linux" {
+		return ca == cb
+	}
+	return strings.EqualFold(ca, cb)
 }
 
 // copyFile 经临时文件复制（失败不破坏目标），Rename 覆盖旧版本。
@@ -145,4 +184,98 @@ func copyFile(src, dst string) error {
 		return err
 	}
 	return nil
+}
+
+// copyDirAtomic 将整个目录树经同级临时目录原子替换到 dst（保留权限位与符号链接）。
+// 覆盖已有 dst 时先移位备份，替换失败自动回滚，成功后再删旧备份。
+func copyDirAtomic(src, dst string) error {
+	parent := filepath.Dir(dst)
+	if err := os.MkdirAll(parent, 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.MkdirTemp(parent, "."+filepath.Base(dst)+".new-*")
+	if err != nil {
+		return err
+	}
+	cleanupTmp := true
+	defer func() {
+		if cleanupTmp {
+			_ = os.RemoveAll(tmp)
+		}
+	}()
+
+	if err := copyDirTree(src, tmp); err != nil {
+		return err
+	}
+
+	var backup string
+	if _, err := os.Lstat(dst); err == nil {
+		backup = fmt.Sprintf("%s.old-%d", dst, os.Getpid())
+		_ = os.RemoveAll(backup)
+		if err := os.Rename(dst, backup); err != nil {
+			return fmt.Errorf("移走旧目录 %s 失败：%w", dst, err)
+		}
+	}
+
+	if err := os.Rename(tmp, dst); err != nil {
+		if backup != "" {
+			_ = os.Rename(backup, dst)
+		}
+		return fmt.Errorf("换入目录 %s 失败：%w", dst, err)
+	}
+	cleanupTmp = false
+	if backup != "" {
+		_ = os.RemoveAll(backup)
+	}
+	return nil
+}
+
+func copyDirTree(src, dst string) error {
+	return filepath.WalkDir(src, func(p string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		target := dst
+		if rel != "." {
+			target = filepath.Join(dst, rel)
+		}
+		info, err := os.Lstat(p)
+		if err != nil {
+			return err
+		}
+		mode := info.Mode()
+		switch {
+		case mode&os.ModeSymlink != 0:
+			linkTarget, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			return os.Symlink(linkTarget, target)
+		case info.IsDir():
+			return os.MkdirAll(target, mode.Perm())
+		default:
+			return copyFileMode(p, target, mode.Perm())
+		}
+	})
+}
+
+func copyFileMode(src, dst string, perm fs.FileMode) error {
+	in, err := os.Open(src)
+	if err != nil {
+		return err
+	}
+	defer in.Close()
+	out, err := os.OpenFile(dst, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, perm)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		out.Close()
+		return err
+	}
+	return out.Close()
 }
