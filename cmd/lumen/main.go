@@ -59,11 +59,24 @@ func cleanupUpdateArtifacts() {
 	}
 }
 
+// normalizeArgs 过滤 macOS LaunchServices / Finder 启动 .app 时注入的 -psn_* 参数，
+// 避免双击启动进入无参数桌面壳前被误判为未知子命令。
+func normalizeArgs(args []string) []string {
+	var out []string
+	for _, a := range args {
+		if strings.HasPrefix(a, "-psn_") {
+			continue
+		}
+		out = append(out, a)
+	}
+	return out
+}
+
 func main() {
 	// 若由上一版本重启拉起，先报活并等待旧进程及其 WebView2 子进程彻底退出（无环境变量时零 I/O）。
 	update.AwaitPredecessor()
 
-	args := os.Args[1:]
+	args := normalizeArgs(os.Args[1:])
 
 	// 全局 --host：为无参数引导模式提供默认服务器地址
 	guidedHost := ""

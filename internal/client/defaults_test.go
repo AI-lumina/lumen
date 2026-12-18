@@ -71,6 +71,52 @@ func TestDefaultServerURLResolution(t *testing.T) {
 	}
 }
 
+// macOS .app Bundle 查找顺序：LUMEN_DEFAULT_HOST → 设备配置目录 → MacOS 同级 →
+// .app 同级外置 defaults.json → .app/Contents/Resources/defaults.json。
+func TestDefaultServerURLMacAppBundle(t *testing.T) {
+	oldExe, oldCfg := executablePath, configDirectory
+	t.Cleanup(func() {
+		executablePath, configDirectory = oldExe, oldCfg
+	})
+	rootDir, cfgDir := t.TempDir(), t.TempDir()
+	appDir := filepath.Join(rootDir, "Lumen.app")
+	exePath := filepath.Join(appDir, "Contents", "MacOS", "lumen")
+	executablePath = func() (string, error) { return exePath, nil }
+	configDirectory = func() (string, error) { return cfgDir, nil }
+	t.Setenv("LUMEN_DEFAULT_HOST", "")
+
+	// 1) 仅有 .app/Contents/Resources/defaults.json（拖走单独的 .app 也能生效）。
+	resDefaults := filepath.Join(appDir, "Contents", "Resources", "defaults.json")
+	writeDefaults(t, resDefaults, "https://bundle-resources.example.com")
+	if got := DefaultServerURL(); got != "https://bundle-resources.example.com" {
+		t.Fatalf("应读 .app/Contents/Resources/defaults.json，得到 %q", got)
+	}
+
+	// 2) .app 同级外置 defaults.json 优先于 Resources 内置配置。
+	siblingDefaults := filepath.Join(rootDir, "defaults.json")
+	writeDefaults(t, siblingDefaults, "https://bundle-sibling.example.com")
+	if got := DefaultServerURL(); got != "https://bundle-sibling.example.com" {
+		t.Fatalf(".app 同级 defaults.json 应优先于 Resources，得到 %q", got)
+	}
+
+	// 3) 设备配置目录覆盖 .app 外置与内置配置。
+	writeDefaults(t, filepath.Join(cfgDir, "defaults.json"), "https://user-config.example.com")
+	if got := DefaultServerURL(); got != "https://user-config.example.com" {
+		t.Fatalf("设备配置目录应覆盖 .app 配置，得到 %q", got)
+	}
+
+	// 4) 外置与配置目录均损坏时应回退到 Resources/defaults.json。
+	if err := os.WriteFile(filepath.Join(cfgDir, "defaults.json"), []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(siblingDefaults, []byte("{"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if got := DefaultServerURL(); got != "https://bundle-resources.example.com" {
+		t.Fatalf("上层损坏应回退到 Resources/defaults.json，得到 %q", got)
+	}
+}
+
 func writeDefaults(t *testing.T, path, url string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
